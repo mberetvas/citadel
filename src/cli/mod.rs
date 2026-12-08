@@ -309,6 +309,7 @@ pub fn run_cli_with_writer<W: Write>(cli: Cli, out: &mut W) -> anyhow::Result<()
             | Commands::Daemon { .. }
             | Commands::Doctor { .. }
             | Commands::List { json: true, .. }
+            | Commands::Show { json: true, .. }
             | Commands::Query {
                 format: QueryFormat::Json,
                 ..
