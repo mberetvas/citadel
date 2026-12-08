@@ -60,6 +60,7 @@ fn build_ui_routes(state: UiState) -> Router {
     Router::new()
         .route("/api/health", get(api::health))
         .route("/api/version", get(api::get_version))
+        .route("/api/totals", get(api::vault_totals))
         .route(
             "/api/sources",
             get(api::list_sources).post(api::create_source),
@@ -243,6 +244,36 @@ mod tests {
 
     use super::*;
     use crate::db::open_rw_db;
+
+    #[tokio::test]
+    async fn totals_endpoint_returns_sources_and_file_bytes() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let config = VaultConfig::new(vault_dir.path());
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, kind, origin) VALUES (1, 'docs', 'local', '/tmp/docs');
+             INSERT INTO pages (source_id, uri, title, content_md, content_hash)
+             VALUES (1, 'a.md', 'A', 'Alpha notes about the vault.', 'h1');",
+        )
+        .expect("seed");
+        drop(conn);
+
+        let resp = build_router(config)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/totals")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        let totals: Value = serde_json::from_slice(&body).expect("json");
+        let sources = totals["sources_bytes"].as_u64().expect("sources bytes");
+        let file = totals["database_file_bytes"].as_u64().expect("file bytes");
+        assert!(sources > 0 && file >= sources, "{totals}");
+    }
 
     #[tokio::test]
     async fn create_source_rejects_private_origin() {
