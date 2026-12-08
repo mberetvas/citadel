@@ -771,7 +771,7 @@
           <td data-label="Status">${renderStatusBadge(s.status)}</td>
           ${renderPagesCell(s)}
           <td class="num" data-label="Words">${formatNumber(s.total_words)}</td>
-          <td class="num" data-label="Size" title="${formatNumber(s.size_bytes)} bytes">${formatBytes(s.size_bytes)}</td>
+          <td class="num" data-label="Size"><button type="button" class="pages-count-btn pages-count-active" data-action="size" data-id="${s.id}" data-name="${escapeHtml(s.name)}" title="${formatNumber(s.size_bytes)} bytes. Show the breakdown">${formatBytes(s.size_bytes)}</button></td>
           <td data-label="Last Synced">${renderTimeCellContent(s.last_synced_at)}</td>
           <td class="actions-col" data-label="Actions">
             <div class="action-group">
@@ -856,6 +856,35 @@
     if (action === "ask-delete") {
       const name = btn.getAttribute("data-name") || String(id);
       openConfirmDeleteModal(id, name);
+      return;
+    }
+
+    if (action === "size") {
+      await openSizeBreakdown(id, btn.getAttribute("data-name") || String(id));
+    }
+  }
+
+  // Source detail: the Source's size split into its four parts.
+  async function openSizeBreakdown(id, name) {
+    try {
+      const detail = await apiRequest(`/api/sources/${id}`);
+      const size = detail.size || {};
+      const parts = [
+        ["Page text", size.page_text],
+        ["Sections", size.sections],
+        ["Search index", size.search_index],
+        ["Last changes", size.last_changes],
+      ];
+      const row = (label, bytes, cls = "") =>
+        `<tr class="${cls}"><th scope="row">${label}</th><td class="num" title="${formatNumber(bytes || 0)} bytes">${formatBytes(bytes || 0)}</td></tr>`;
+      el("size-breakdown-name").textContent = detail.source?.name || name;
+      el("size-breakdown-body").innerHTML =
+        parts.map(([label, bytes]) => row(label, bytes)).join("") +
+        row("Total", detail.source?.size_bytes, "size-breakdown-total");
+      const dialog = el("size-breakdown-dialog");
+      if (dialog && typeof dialog.showModal === "function") dialog.showModal();
+    } catch (err) {
+      showToast(err.message, true);
     }
   }
 
@@ -1597,8 +1626,10 @@
     el("btn-cancel-confirm-delete").addEventListener("click", closeConfirmDeleteModal);
     el("btn-confirm-delete-source").addEventListener("click", () => void executePendingDelete());
 
+    el("btn-close-size-breakdown").addEventListener("click", () => el("size-breakdown-dialog").close());
+
     // Backdrop light-dismiss fallback for browsers without native `closedby="any"`
-    [el("add-source-dialog"), el("confirm-delete-dialog")].forEach((dlg) => {
+    [el("add-source-dialog"), el("confirm-delete-dialog"), el("size-breakdown-dialog")].forEach((dlg) => {
       if (!dlg) return;
       dlg.addEventListener("click", (event) => {
         if (event.target === dlg) {

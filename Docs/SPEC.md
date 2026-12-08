@@ -442,7 +442,7 @@ citadel
                     [--max-pages <n>] [--max-depth <n>] [--include <pat>...]
                     [--exclude <pat>...] [--render-js] [--no-sync]
   list [--json]
-  show <name>                     # source details, sync history, stale/error pages
+  show <name> [--json]            # source details, size breakdown, sync history, stale/error pages
   sync [<name>] [--all] [--prune] # manual sync; --all reports every source, exits 1 if any failed
   rm <name> [--yes]               # remove source and cascade stored pages
                                   # add/sync refuse Private origins (loopback, RFC1918,
@@ -545,6 +545,7 @@ Running `citadel setup` in an interactive TTY launches a guided `cliclack` wizar
 |---|---|
 | `GET /api/sources` | List all sources with page/stale/error counts (`v_sources`) |
 | `POST /api/sources` | Add a web URL or local Markdown folder |
+| `GET /api/sources/:id` | Source detail: summary, size in four parts (bytes), recent Sync runs, Stale/Error pages |
 | `DELETE /api/sources/:id` | Delete a source |
 | `POST /api/sources/:id/sync` | Trigger async background sync for a source |
 | `GET /api/pages` | List Pages of every Source, or of one with `?source=<id or name>`; `?status=` takes a comma-separated subset of `active,stale,error`; `?q=` searches; `?order=checked` lists the newest check first (default `uri`: search rank, then URI), applied before the cut; `?limit=` caps the list (1–10000, default 1000) and the response header `X-Citadel-Truncated: true` marks a list cut at its limit. Each item carries `source_name`, `http_status` and `error_message` |

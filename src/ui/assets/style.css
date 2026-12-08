@@ -1965,3 +1965,27 @@ h4 {
     scroll-behavior: auto !important;
   }
 }
+
+/* Source size breakdown dialog */
+.size-breakdown {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.size-breakdown th,
+.size-breakdown td {
+  padding: 6px 0;
+  text-align: left;
+  font-weight: 400;
+}
+
+.size-breakdown td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.size-breakdown-total th,
+.size-breakdown-total td {
+  border-top: 1px solid var(--border);
+  font-weight: 600;
+}

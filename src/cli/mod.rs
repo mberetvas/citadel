@@ -80,6 +80,9 @@ pub enum Commands {
     Show {
         /// Source slug name.
         name: String,
+        /// Output as JSON (sizes in exact bytes).
+        #[arg(long)]
+        json: bool,
     },
 
     /// Sync one or all sources manually.
@@ -371,9 +374,14 @@ fn dispatch_command<W: Write>(
             }
             Ok(())
         }
-        Commands::Show { name } => {
+        Commands::Show { name, json } => {
             let detail = ingest::show_source(&config, &name)?;
-            write_source_detail(out, &detail)?;
+            if json {
+                serde_json::to_writer_pretty(&mut *out, &detail)?;
+                writeln!(out)?;
+            } else {
+                write_source_detail(out, &detail)?;
+            }
             Ok(())
         }
         Commands::Sync { name, all, prune } => {
@@ -763,6 +771,25 @@ fn write_sources_table<W: Write>(out: &mut W, sources: &[SourceSummary]) -> std:
     render_ascii_table(out, &headers, &rows)
 }
 
+/// The Source's size and its four parts, each in a fitting unit.
+fn write_size_breakdown<W: Write>(out: &mut W, detail: &SourceDetail) -> std::io::Result<()> {
+    let size = &detail.size;
+    writeln!(
+        out,
+        "Size:        {}",
+        ingest::format_bytes(detail.source.size_bytes)
+    )?;
+    for (label, bytes) in [
+        ("Page text:", size.page_text),
+        ("Sections:", size.sections),
+        ("Search index:", size.search_index),
+        ("Last changes:", size.last_changes),
+    ] {
+        writeln!(out, "  {label:<15}{}", ingest::format_bytes(bytes))?;
+    }
+    Ok(())
+}
+
 fn write_source_detail<W: Write>(out: &mut W, detail: &SourceDetail) -> std::io::Result<()> {
     let s = &detail.source;
     writeln!(out, "Name:        {}", s.name)?;
@@ -789,6 +816,7 @@ fn write_source_detail<W: Write>(out: &mut W, detail: &SourceDetail) -> std::io:
         "Pages:       {} active, {} stale, {} error ({} words)",
         s.active_pages, s.stale_pages, s.error_pages, s.total_words
     )?;
+    write_size_breakdown(out, detail)?;
     writeln!(
         out,
         "Last Synced: {}",
@@ -1225,6 +1253,54 @@ mod tests {
         let header = table.lines().find(|l| l.contains("NAME")).expect("header");
         assert!(header.contains("SIZE"), "{table}");
         assert!(table.contains(&ingest::format_bytes(size)), "{table}");
+    }
+
+    #[test]
+    fn show_prints_the_size_breakdown_and_json_carries_exact_bytes() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let docs = tempdir().expect("docs");
+        std::fs::write(docs.path().join("a.md"), "# A\n\nAlpha notes.\n").expect("write");
+        let docs_path = docs.path().to_string_lossy().into_owned();
+        run_args(vault_dir.path(), &["add", &docs_path, "--name", "notes"]).expect("add notes");
+
+        let json = run_args(vault_dir.path(), &["show", "notes", "--json"]).expect("show --json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        let part = |key: &str| value["size"][key].as_u64().expect("exact byte count");
+        let (page_text, sections, search_index, last_changes) = (
+            part("page_text"),
+            part("sections"),
+            part("search_index"),
+            part("last_changes"),
+        );
+        assert!(page_text > 0 && sections > 0 && search_index > 0, "{json}");
+        assert_eq!(last_changes, 0, "{json}");
+        let total = value["source"]["size_bytes"].as_u64().expect("size_bytes");
+        assert_eq!(page_text + sections + search_index + last_changes, total);
+
+        let text = run_args(vault_dir.path(), &["show", "notes"]).expect("show");
+        let line = |label: &str| {
+            text.lines()
+                .find(|l| l.trim_start().starts_with(label))
+                .unwrap_or_else(|| panic!("no '{label}' line in:\n{text}"))
+                .to_string()
+        };
+        assert!(
+            line("Size:").contains(&ingest::format_bytes(total)),
+            "{text}"
+        );
+        assert!(
+            line("Page text:").contains(&ingest::format_bytes(page_text)),
+            "{text}"
+        );
+        assert!(
+            line("Sections:").contains(&ingest::format_bytes(sections)),
+            "{text}"
+        );
+        assert!(
+            line("Search index:").contains(&ingest::format_bytes(search_index)),
+            "{text}"
+        );
+        assert!(line("Last changes:").contains("0 B"), "{text}");
     }
 
     #[test]

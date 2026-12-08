@@ -6,7 +6,7 @@ use axum::extract::{Path, Request};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rust_embed::RustEmbed;
 use serde_json::json;
@@ -64,7 +64,10 @@ fn build_ui_routes(state: UiState) -> Router {
             "/api/sources",
             get(api::list_sources).post(api::create_source),
         )
-        .route("/api/sources/{id}", delete(api::delete_source))
+        .route(
+            "/api/sources/{id}",
+            get(api::get_source).delete(api::delete_source),
+        )
         .route("/api/sources/{id}/sync", post(api::sync_source))
         .route("/api/sources/{id}/pages", get(api::list_source_pages))
         .route("/api/pages", get(api::list_pages))
@@ -414,6 +417,27 @@ mod tests {
             .as_u64()
             .expect("exact size in bytes");
         assert!(size > 0, "{sources}");
+
+        // 3b. GET /api/sources/{id}: the Source detail with its size in four parts
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/sources/{source_id}"))
+                    .body(Body::empty())
+                    .expect("build source detail request"),
+            )
+            .await
+            .expect("source detail response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let detail = read_json_body(resp).await;
+        assert_eq!(detail["source"]["name"], "local-guide");
+        let parts: u64 = ["page_text", "sections", "search_index", "last_changes"]
+            .iter()
+            .map(|key| detail["size"][key].as_u64().expect("exact part in bytes"))
+            .sum();
+        assert_eq!(parts, size, "{detail}");
 
         // 4. GET /api/sources/{id}/pages (with status and q filter)
         let resp = app

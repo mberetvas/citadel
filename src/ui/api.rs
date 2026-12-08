@@ -9,8 +9,8 @@ use serde_json::json;
 use crate::db::readonly::{execute_readonly_query, QueryResult};
 use crate::error::{Result, VaultError};
 use crate::ingest::{
-    self, PageListItem, PageOrder, PageQuery, PageStatuses, SourceRecord, SourceSummary,
-    SyncSummary,
+    self, PageListItem, PageOrder, PageQuery, PageStatuses, SourceDetail, SourceRecord,
+    SourceSummary, SyncSummary,
 };
 use crate::sources::{AddSourceParams, Removal, RemovedSource, SourceLifecycle};
 use crate::ui::UiState;
@@ -234,6 +234,21 @@ pub async fn create_source(
             summary: added.summary,
         }),
     ))
+}
+
+/// `GET /api/sources/{id}`: one Source with its size in four parts, its recent
+/// Sync runs and its Stale and Error pages.
+pub async fn get_source(
+    State(state): State<UiState>,
+    Path(id_or_slug): Path<String>,
+) -> ApiResult<Json<SourceDetail>> {
+    let config = state.config;
+    let detail = blocking(move || {
+        let name = ingest::find_source(&config, &id_or_slug)?.name;
+        ingest::show_source(&config, &name)
+    })
+    .await?;
+    Ok(Json(detail))
 }
 
 /// `DELETE /api/sources/{id}`

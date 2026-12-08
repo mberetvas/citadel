@@ -471,6 +471,25 @@
     </div>
   </dialog>
 
+  <dialog id="size-breakdown-dialog" class="modal modal-sm" closedby="any" aria-labelledby="size-breakdown-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="size-breakdown-title">Size of <span id="size-breakdown-name"></span></h2>
+        <button type="button" id="btn-close-size-breakdown" class="btn btn-ghost btn-sm btn-icon" aria-label="Close size breakdown">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18"></path>
+            <path d="m6 6 12 12"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <table class="size-breakdown">
+          <tbody id="size-breakdown-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </dialog>
+
   <script src="/app.js" defer></script>
 </body>
 </html>

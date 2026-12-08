@@ -122,6 +122,9 @@ pub struct SyncRunRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceDetail {
     pub source: SourceSummary,
+    /// The four parts of the Source's size in bytes; they add up to `source.size_bytes`.
+    #[serde(default)]
+    pub size: SourceSize,
     pub sync_runs: Vec<SyncRunRecord>,
     pub issue_pages: Vec<PageListItem>,
 }

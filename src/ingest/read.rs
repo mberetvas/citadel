@@ -280,13 +280,12 @@ fn select_source_detail(conn: &Connection, name: &str) -> Result<SourceDetail> {
         "SELECT {SOURCE_COLUMNS}, active_pages, stale_pages, error_pages, total_words
          FROM v_sources WHERE name = ?1"
     );
-    let source = conn
+    let mut source = conn
         .query_row(&sql, [name], map_source_summary)
         .optional()?
         .ok_or_else(not_found)?;
-    let source = with_sizes(conn, vec![source])?
-        .pop()
-        .ok_or_else(not_found)?;
+    let size = source_sizes(conn)?.remove(&source.id).unwrap_or_default();
+    source.size_bytes = size.total();
 
     let mut runs_stmt = conn.prepare(
         "SELECT id, source_id, started_at, finished_at, status,
@@ -327,6 +326,7 @@ fn select_source_detail(conn: &Connection, name: &str) -> Result<SourceDetail> {
 
     Ok(SourceDetail {
         source,
+        size,
         sync_runs,
         issue_pages,
     })
@@ -1017,6 +1017,52 @@ mod tests {
             ]
         );
         assert_eq!(detail.issue_pages[0].http_status, Some(404));
+    }
+
+    #[test]
+    fn source_detail_splits_the_size_into_four_parts_in_bytes() {
+        let (_dir, config) = seeded_vault();
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute(
+            "INSERT INTO sources (id, name, kind, origin) VALUES (3, 'gamma', 'local', '/tmp/gamma')",
+            [],
+        )
+        .expect("insert gamma");
+        drop(conn);
+        // uri 'page-60' (7) + title 'Page' (4) + body (11) = 22;
+        // heading 'Intro' (5) + heading path 'Intro' (5) + body (11) = 21; diff = body (11).
+        add_page(&config, 60, 3, "hello world");
+
+        let size = show_source(&config, "gamma").expect("show gamma").size;
+        assert_eq!(size.page_text, 22);
+        assert_eq!(size.sections, 21);
+        assert_eq!(size.last_changes, 11);
+        assert!(size.search_index > 0, "{size:?}");
+    }
+
+    #[test]
+    fn source_detail_parts_add_up_to_the_listed_size() {
+        let (_dir, config) = seeded_vault();
+        add_page(&config, 40, 1, &"Install the vault with cargo. ".repeat(50));
+        let listed = sizes(&config);
+        for name in ["alpha", "beta"] {
+            let detail = show_source(&config, name).expect("show");
+            assert_eq!(
+                detail.size.total(),
+                listed[name],
+                "{name}: {:?}",
+                detail.size
+            );
+            assert_eq!(detail.source.size_bytes, listed[name], "{name}");
+        }
+    }
+
+    #[test]
+    fn source_without_stored_changes_has_zero_last_changes() {
+        let (_dir, config) = seeded_vault();
+        let size = show_source(&config, "alpha").expect("show alpha").size;
+        assert_eq!(size.last_changes, 0);
+        assert!(size.page_text > 0 && size.search_index > 0, "{size:?}");
     }
 
     #[test]

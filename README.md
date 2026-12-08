@@ -261,7 +261,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 |---|---|
 | `citadel add <URL_OR_PATH> [--name SLUG] [OPTIONS]` | Register and sync a documentation URL or local Markdown directory. Options: `--tags`, `--interval` (e.g. `24h`, `30m`; `0` turns off scheduled Syncs), `--max-pages`, `--max-depth`, `--include`/`--exclude` (glob or prefix), `--render-js` (headless Chrome), `--no-sync`. |
 | `citadel list [--json]` | List configured sources, page counts, and health status. |
-| `citadel show <NAME>` | Inspect source details, recent sync runs, and stale/error pages. |
+| `citadel show <NAME> [--json]` | Inspect source details, size breakdown, recent sync runs, and stale/error pages. |
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
