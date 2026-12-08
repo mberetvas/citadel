@@ -49,6 +49,7 @@
     lastSqlResult: null,
     addSourceKind: "web",
     browserSearchSeq: 0,
+    totalsSeq: 0,
   };
 
   function el(id) {
@@ -550,26 +551,38 @@
       renderSourcesTable(sources);
       void loadVaultTotals(sources.length);
     } catch (err) {
+      hideVaultTotals();
       if (tbody) {
         tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">Failed to load sources: ${escapeHtml(err.message)}</td></tr>`;
       }
     }
   }
 
+  // Hide the total line and drop any /api/totals response still in flight.
+  function hideVaultTotals() {
+    state.totalsSeq += 1;
+    const line = el("sources-totals");
+    if (line) line.hidden = true;
+  }
+
   // Vault total line under the Source table; hidden for an empty vault or a failed read.
+  // Only the newest request may write the line: a slower, older response is dropped.
   async function loadVaultTotals(sourceCount) {
     const line = el("sources-totals");
     if (!line) return;
     if (sourceCount === 0) {
-      line.hidden = true;
+      hideVaultTotals();
       return;
     }
+    const seq = ++state.totalsSeq;
     try {
       const totals = await apiRequest("/api/totals");
+      if (seq !== state.totalsSeq) return;
       line.textContent = `Sources: ${formatBytes(totals.sources_bytes)} · database file: ${formatBytes(totals.database_file_bytes)}`;
       line.title = `${formatNumber(totals.sources_bytes)} bytes · ${formatNumber(totals.database_file_bytes)} bytes`;
       line.hidden = false;
     } catch (_err) {
+      if (seq !== state.totalsSeq) return;
       line.hidden = true;
     }
   }

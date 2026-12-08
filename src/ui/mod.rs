@@ -1041,6 +1041,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ui_assets_drop_superseded_or_failed_vault_totals() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let app = build_router(VaultConfig::new(vault_dir.path()));
+
+        let app_js = get_asset_text(&app, "/app.js").await;
+        // A slower, older /api/totals response cannot overwrite a newer one, and a
+        // failed Source list hides the total line instead of leaving the old one.
+        for expected in ["totalsSeq", "hideVaultTotals"] {
+            assert!(app_js.contains(expected), "app.js missing `{expected}`");
+        }
+    }
+
+    #[tokio::test]
     async fn ui_assets_read_page_lists_from_the_server() {
         let vault_dir = tempdir().expect("vault tempdir");
         let app = build_router(VaultConfig::new(vault_dir.path()));
