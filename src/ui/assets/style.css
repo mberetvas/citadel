@@ -1773,6 +1773,7 @@ h4 {
   touch-action: manipulation;
   text-decoration: underline dotted var(--border-strong);
   text-underline-offset: 3px;
+  white-space: nowrap;
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 

@@ -25,7 +25,7 @@ A Source's size is an estimate of what removing it would free. It counts every P
 5. As a user, I want large Sources shown in MB or GB, so that I can read them at a glance without counting digits.
 6. As a user, I want the size to count Stale and Error pages too, so that the number matches the space the Source really holds.
 7. As a user, I want the size of a Source to drop to about zero from the total when I remove it, so that the number predicts what removal frees.
-8. As a user, I want `citadel list <name>` to show the four parts of a Source's size, so that I can see why it is large.
+8. As a user, I want `citadel show <name>` to show the four parts of a Source's size, so that I can see why it is large.
 9. As a user, I want the four parts to add up to the Source's size, so that the breakdown is easy to trust.
 10. As a user, I want to see the search index share as its own part, so that I understand the index is a large part of the cost.
 11. As a user, I want to see the last-changes part, so that I can tell whether stored diffs take noticeable space.
@@ -33,7 +33,7 @@ A Source's size is an estimate of what removing it would free. It counts every P
 13. As a user, I want the Web UI to show the same total line with both numbers, so that the two screens agree.
 14. As a user, I want the Web UI Source detail to show the four parts, so that I can investigate a Source without the terminal.
 15. As a user, I want the terminal and the Web UI to show the same numbers for the same vault, so that I never wonder which is right.
-16. As a script author, I want `citadel list --json` to include exact byte counts per Source and per part, so that I can compute my own reports.
+16. As a script author, I want `citadel list --json` to include exact byte counts per Source, and `citadel show <name> --json` per part, so that I can compute my own reports.
 17. As a script author, I want exact bytes, not rounded strings, in JSON, so that sums and comparisons are precise.
 18. As a script author, I want the JSON vault totals as exact bytes too, so that I can track growth over time.
 19. As a user with an empty vault, I want the list to keep saying there are no Sources, with no misleading total, so that an empty vault reads clearly.

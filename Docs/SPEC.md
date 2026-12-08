@@ -441,7 +441,7 @@ citadel
   add <url-or-path> [--name <slug>] [--tags <a,b>] [--interval <duration>]
                     [--max-pages <n>] [--max-depth <n>] [--include <pat>...]
                     [--exclude <pat>...] [--render-js] [--no-sync]
-  list [--json]
+  list [--json] [--totals]        # sources table with SIZE column and a total line; --totals: total line only
   show <name> [--json]            # source details, size breakdown, sync history, stale/error pages
   sync [<name>] [--all] [--prune] # manual sync; --all reports every source, exits 1 if any failed
   rm <name> [--yes]               # remove source and cascade stored pages
@@ -466,6 +466,17 @@ citadel
   update [--check] [--yes]        # check for or install latest GitHub Release binary
   doctor [--json]                 # read-only health report; exits 1 if any check fails
 ```
+
+### Source Storage Size (`list`, `show`)
+How much storage each Source takes, read through `ingest::read` and `src/ingest/size.rs` (read-only, one aggregate query per part grouped by Source; `v_sources` and the MCP contracts do not change). Design: [source-storage-size-spec](./NewFeatures/source-storage-size-spec.md).
+- **Size reading:** a Source's size is the sum of four parts, in bytes, over every Page it keeps, whatever its status (active, Stale, Error):
+  - **page text:** byte length of each Page's `content_md`, `title` and `uri`;
+  - **sections:** byte length of each Section's `content_md`, `heading` and `heading_path`;
+  - **last changes:** byte length of each stored `page_revisions.unified_diff`;
+  - **search index:** a share of the two FTS5 indexes, the summed `block` bytes of `pages_fts_data` and `sections_fts_data`, split by the Source's share of indexed text bytes (integer math; the four parts add up exactly to the size).
+- **Estimate:** the bundled SQLite has no `dbstat`, so sizes are stored bytes plus an index share. SQLite page and B-tree overhead is not assigned to Sources, and FTS5 keeps delete markers until it merges, so the sum of Source sizes stays below the database file size.
+- **Vault totals:** `sources_bytes` (sum of every Source's size) and `database_file_bytes` (`PRAGMA page_count` × `page_size`, plus the `-wal` file when it is not empty). A missing vault reads as no Sources and zero totals.
+- **Display:** one formatter, base 1024, `B`/`KB`/`MB`/`GB` with one decimal above bytes. `citadel list` adds a `SIZE` column and prints the total line `Sources: 412.0 MB · database file: 530.4 MB` under the table. `citadel list --json` stays a plain array and adds `size_bytes` to each Source; `citadel list --totals` prints only the total line, and `--totals --json` prints `{ "sources_bytes", "database_file_bytes" }`. `citadel show <name>` prints the size and its four parts; `show <name> --json` carries `size` as `{ "page_text", "sections", "search_index", "last_changes" }` in bytes.
 
 ### Health Report (`citadel doctor`)
 One read-only report in four sections. It never writes a file, creates the data directory, opens `vault.db` or starts a process, and it skips the automatic update notice. Design: [doctor-command](./superpowers/specs/2026-11-25-doctor-command-design.md).
@@ -543,9 +554,10 @@ Running `citadel setup` in an interactive TTY launches a guided `cliclack` wizar
 ### REST API Endpoints
 | Method & Path | Purpose |
 |---|---|
-| `GET /api/sources` | List all sources with page/stale/error counts (`v_sources`) |
+| `GET /api/sources` | List all sources with page/stale/error counts (`v_sources`) and `size_bytes` per source; still a plain array |
+| `GET /api/totals` | Vault storage totals in bytes: `{ sources_bytes, database_file_bytes }` (see Source Storage Size, §6) |
 | `POST /api/sources` | Add a web URL or local Markdown folder |
-| `GET /api/sources/:id` | Source detail: summary, size in four parts (bytes), recent Sync runs, Stale/Error pages |
+| `GET /api/sources/:id` | Source detail: `source` summary, `size` in four parts (`page_text`, `sections`, `search_index`, `last_changes`, bytes; they add up to `source.size_bytes`), recent `sync_runs`, Stale/Error `issue_pages` |
 | `DELETE /api/sources/:id` | Delete a source |
 | `POST /api/sources/:id/sync` | Trigger async background sync for a source |
 | `GET /api/pages` | List Pages of every Source, or of one with `?source=<id or name>`; `?status=` takes a comma-separated subset of `active,stale,error`; `?q=` searches; `?order=checked` lists the newest check first (default `uri`: search rank, then URI), applied before the cut; `?limit=` caps the list (1–10000, default 1000) and the response header `X-Citadel-Truncated: true` marks a list cut at its limit. Each item carries `source_name`, `http_status` and `error_message` |
@@ -564,7 +576,7 @@ Page lists come from `ingest::read` (`src/ingest/read.rs`), which the CLI (`list
 - **Blocking:** every UI read runs in `spawn_blocking`, so a slow query does not hold an async worker that `serve` shares with `/mcp` and the scheduler. Reads open the vault read-only and skip the schema batch.
 
 ### UI Views (Lightweight Vanilla JS / Minimal CSS)
-1. **Sources:** Table of web + local sources, status badges, last-synced time, quick Add modal, Sync/Delete actions (with a subtle header badge when `GET /api/version` reports an update available).
+1. **Sources:** Table of web + local sources, status badges, last-synced time, a Size column with the total line from `GET /api/totals` under the table (clicking a size opens a dialog with its four parts from `GET /api/sources/:id`), quick Add modal, Sync/Delete actions (with a subtle header badge when `GET /api/version` reports an update available).
 2. **Knowledge Browser:** Filter by source (or All sources), status or search through `GET /api/pages` (a count of `1000+` means the list was cut; a superseded search's response is dropped), inspect rendered/raw Markdown and heading sections.
 3. **Changes & Health:** Recent diffs (`v_recent_changes`) with colored unified diff viewer + list of `stale`/`error` pages (`GET /api/pages?status=stale,error&order=checked`, newest check first).
 4. **SQL Explorer:** Interactive read-only query box using the exact same `query` engine as the MCP server.

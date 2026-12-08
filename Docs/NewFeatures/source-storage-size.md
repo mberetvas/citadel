@@ -25,7 +25,7 @@ Show how much storage each Source takes, and how much the vault takes in total.
 | 2 | What one Source's size counts | Page text, sections, page revisions, and an estimated share of the two FTS5 indexes. It counts every Page the Source keeps (active, stale and error). It is close to what removing the Source would free. |
 | 3 | What the total shows | Both numbers: `Sources: 412 MB · database file: 530 MB`. |
 | 4 | Units | The fitting unit per value (B, KB, MB, GB). `--json` and the UI API return exact bytes. |
-| 5 | Single-Source view | `citadel list <name>` and the UI detail show the four parts: page text, sections, search index, last changes. |
+| 5 | Single-Source view | `citadel show <name>` and the UI detail show the four parts: page text, sections, search index, last changes. |
 | 6 | Out of scope | No compact/`VACUUM` command. A later feature can add it once the totals show it is worth doing. |
 
 ## 5. Approach (to be settled in SPEC)
@@ -41,7 +41,7 @@ Keep this read-only and in the read path (`src/ingest/read.rs`), not in the `v_s
 
 ## 6. Acceptance criteria
 - `citadel list` has a `SIZE` column and a total line with the Sources' sum and the database file size.
-- `citadel list --json` includes exact byte counts per Source and per part.
+- `citadel list --json` includes exact byte counts per Source; `citadel show <name> --json` per part.
 - The Web UI Source table has a size column and a total.
 - The detail view of one Source shows the four parts, and they add up to its size.
 - Removing a Source lowers the Sources' sum by about that Source's size.

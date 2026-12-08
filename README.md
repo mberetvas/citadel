@@ -102,7 +102,7 @@ citadel daemon install
 Every [GitHub Release](https://github.com/mberetvas/citadel/releases) ships a `citadel` binary built with the default features (including `chrome`) for macOS (Apple Silicon `aarch64-apple-darwin`, Intel `x86_64-apple-darwin`) and Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`; glibc 2.35+), plus a `checksums.sha256` manifest. No Rust toolchain needed:
 
 ```bash
-V=v0.6.0                  # release tag
+V=v0.7.0                  # release tag
 T=aarch64-apple-darwin    # your target, from the list above
 curl -LO https://github.com/mberetvas/citadel/releases/download/$V/citadel-$V-$T.tar.gz
 curl -LO https://github.com/mberetvas/citadel/releases/download/$V/checksums.sha256
@@ -260,8 +260,8 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | Command | Description |
 |---|---|
 | `citadel add <URL_OR_PATH> [--name SLUG] [OPTIONS]` | Register and sync a documentation URL or local Markdown directory. Options: `--tags`, `--interval` (e.g. `24h`, `30m`; `0` turns off scheduled Syncs), `--max-pages`, `--max-depth`, `--include`/`--exclude` (glob or prefix), `--render-js` (headless Chrome), `--no-sync`. |
-| `citadel list [--json]` | List configured sources, page counts, and health status. |
-| `citadel show <NAME> [--json]` | Inspect source details, size breakdown, recent sync runs, and stale/error pages. |
+| `citadel list [--json] [--totals]` | List configured sources, page counts, health status, and the storage size of each source (`SIZE` column, an estimate in B/KB/MB/GB), with a total line under the table: `Sources: 412.0 MB · database file: 530.4 MB`. `--json` adds `size_bytes` per source; `--totals` prints only the total line (`--totals --json`: `sources_bytes`, `database_file_bytes`). |
+| `citadel show <NAME> [--json]` | Inspect source details, size breakdown (page text, sections, search index, last changes), recent sync runs, and stale/error pages. |
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
