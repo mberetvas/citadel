@@ -37,7 +37,7 @@ impl SourceSize {
 pub struct VaultTotals {
     /// Sum of every Source's size ([`SourceSize::total`]).
     pub sources_bytes: u64,
-    /// Database page count times page size, plus the write-ahead log when not empty.
+    /// What the vault takes on disk: the size of `vault.db` plus its `-wal` file.
     pub database_file_bytes: u64,
 }
 
@@ -46,12 +46,14 @@ pub(crate) fn sources_total(conn: &Connection) -> Result<u64> {
     Ok(source_sizes(conn)?.values().map(SourceSize::total).sum())
 }
 
-/// Database page count times page size, plus `wal_path`'s size when it is not empty.
-pub(crate) fn database_file_bytes(conn: &Connection, wal_path: &Path) -> Result<u64> {
-    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-    let wal = std::fs::metadata(wal_path).map_or(0, |meta| meta.len());
-    Ok(to_u64(page_count).saturating_mul(to_u64(page_size)) + wal)
+/// What the vault takes on disk: the size of the database file at `db_path` plus its
+/// `-wal` file. A missing file counts as 0. Pages that live only in the write-ahead log
+/// count once, in the log, not again through `PRAGMA page_count`.
+pub(crate) fn database_file_bytes(db_path: &Path) -> u64 {
+    let mut wal_path = db_path.as_os_str().to_owned();
+    wal_path.push("-wal");
+    let len = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
+    len(db_path) + len(Path::new(&wal_path))
 }
 
 /// Size of every Source that stores anything, keyed by Source id. A Source missing

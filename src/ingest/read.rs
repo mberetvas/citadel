@@ -268,15 +268,14 @@ fn with_sizes(conn: &Connection, mut summaries: Vec<SourceSummary>) -> Result<Ve
 /// Vault storage totals: the sum of all Source sizes and the database file size.
 /// A missing vault has zero totals.
 pub fn vault_totals(config: &VaultConfig) -> Result<VaultTotals> {
-    let mut wal_path = config.db_path().into_os_string();
-    wal_path.push("-wal");
+    let db_path = config.db_path();
     read_vault(
         config,
         || Ok(VaultTotals::default()),
         |conn| {
             Ok(VaultTotals {
                 sources_bytes: sources_total(conn)?,
-                database_file_bytes: database_file_bytes(conn, wal_path.as_ref())?,
+                database_file_bytes: database_file_bytes(&db_path),
             })
         },
     )
@@ -1038,6 +1037,25 @@ mod tests {
         let totals = vault_totals(&config).expect("totals");
         assert!(wal > 0, "test setup left no WAL");
         assert!(totals.database_file_bytes >= wal, "{totals:?} wal {wal}");
+        drop(writer);
+    }
+
+    #[test]
+    fn database_file_size_is_what_the_vault_file_and_its_log_hold_on_disk() {
+        let (_dir, config) = seeded_vault();
+        // Keep a writer open so new pages live only in the WAL, not yet in vault.db.
+        let writer = open_rw_db(&config.db_path()).expect("open_rw_db");
+        writer
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .expect("no autocheckpoint");
+        add_page(&config, 40, 1, &"wal bytes ".repeat(20_000));
+        let totals = vault_totals(&config).expect("totals");
+        let on_disk = |ext: &str| {
+            std::fs::metadata(config.db_path().with_extension(ext)).map_or(0, |m| m.len())
+        };
+        let wal = on_disk("db-wal");
+        assert!(wal > 0, "test setup left no WAL");
+        assert_eq!(totals.database_file_bytes, on_disk("db") + wal);
         drop(writer);
     }
 

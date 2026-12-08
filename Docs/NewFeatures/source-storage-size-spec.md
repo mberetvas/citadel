@@ -61,7 +61,7 @@ A Source's size is an estimate of what removing it would free. It counts every P
   - Search index share: the total size of the two FTS5 indexes, measured from their stored index blocks, split across Sources by each Source's share of indexed text bytes.
   - Every Page counts, whatever its status (active, Stale, Error).
 - **Why an estimate.** The bundled SQLite build has no table that reports exact per-table disk use. Stored bytes plus an index share come close to what removing a Source frees. SQLite's own page and B-tree overhead is not assigned to Sources. On the author's vault, the parts summed to about 265 MB against a 336 MB file.
-- **Database file size.** Page count times page size, plus the write-ahead log file size when it is not empty.
+- **Database file size.** What the vault takes on disk: the size of the database file plus the size of its write-ahead log file (0 when there is none). Page count times page size is not used: it already counts pages that live only in the write-ahead log, so adding the log would count them twice.
 - **Display.** A shared formatter turns bytes into a fitting unit: B, KB, MB or GB, base 1024, one decimal above bytes. The terminal table gets a `SIZE` column. A total line under the table reads like `Sources: 412.0 MB · database file: 530.4 MB`. The single-Source text view lists the four parts. The Web UI shows the same column, total line and breakdown, using the same rules.
 - **MCP contract unchanged.** The `v_sources` view, the MCP `query` and `manage` contracts, the MCP prompt and the bundled skill do not change.
 - **Read-only boundary.** Size reads use the existing read path and need no writes. The MCP read-only allowlist is not involved.

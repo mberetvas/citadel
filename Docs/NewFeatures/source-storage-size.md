@@ -35,7 +35,7 @@ The bundled SQLite build has no `dbstat` table, so exact per-table disk use is n
 - **Sections:** the same over `sections` (`content_md`, `heading_path`, `heading`).
 - **Last changes:** `SUM(length(unified_diff))` over `page_revisions` joined to the Source's pages.
 - **Search index share:** the total FTS5 index size (`SUM(length(block))` from `pages_fts_data` and `sections_fts_data`), split across Sources by their share of indexed text bytes.
-- **Database file:** `page_count * page_size` plus the `-wal` file size, if present.
+- **Database file:** the size of `vault.db` on disk plus the `-wal` file size, if present (`page_count * page_size` would count WAL-only pages twice).
 
 Keep this read-only and in the read path (`src/ingest/read.rs`), not in the `v_sources` view, so the MCP `query` contract stays the same.
 

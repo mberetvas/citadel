@@ -475,7 +475,7 @@ How much storage each Source takes, read through `ingest::read` and `src/ingest/
   - **last changes:** byte length of each stored `page_revisions.unified_diff`;
   - **search index:** a share of the two FTS5 indexes, the summed `block` bytes of `pages_fts_data` and `sections_fts_data`, split by the Source's share of indexed text bytes (integer math; the four parts add up exactly to the size).
 - **Estimate:** the bundled SQLite has no `dbstat`, so sizes are stored bytes plus an index share. SQLite page and B-tree overhead is not assigned to Sources, and FTS5 keeps delete markers until it merges, so the sum of Source sizes stays below the database file size.
-- **Vault totals:** `sources_bytes` (sum of every Source's size) and `database_file_bytes` (`PRAGMA page_count` × `page_size`, plus the `-wal` file when it is not empty). A missing vault reads as no Sources and zero totals.
+- **Vault totals:** `sources_bytes` (sum of every Source's size) and `database_file_bytes` (what the vault takes on disk: the size of `vault.db` plus the size of `vault.db-wal`, 0 when missing). A missing vault reads as no Sources and zero totals.
 - **Display:** one formatter, base 1024, `B`/`KB`/`MB`/`GB` with one decimal above bytes. `citadel list` adds a `SIZE` column and prints the total line `Sources: 412.0 MB · database file: 530.4 MB` under the table. `citadel list --json` stays a plain array and adds `size_bytes` to each Source; `citadel list --totals` prints only the total line, and `--totals --json` prints `{ "sources_bytes", "database_file_bytes" }`. `citadel show <name>` prints the size and its four parts; `show <name> --json` carries `size` as `{ "page_text", "sections", "search_index", "last_changes" }` in bytes.
 
 ### Health Report (`citadel doctor`)
