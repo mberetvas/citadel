@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, ToSql};
 use serde::{Deserialize, Serialize};
 
-use super::size::{database_file_bytes, sources_total, VaultTotals};
+use super::size::{database_file_bytes, source_size, VaultTotals};
 use super::{
     source_sizes, SourceDetail, SourceKind, SourceRecord, SourceSize, SourceSummary, SyncRunRecord,
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES,
@@ -239,9 +239,50 @@ fn map_page_list_item(row: &Row<'_>) -> rusqlite::Result<PageListItem> {
     })
 }
 
+/// The Source list and the vault storage totals, read together so they agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceListing {
+    pub sources: Vec<SourceSummary>,
+    /// `sources_bytes` is the sum of the listed `size_bytes`.
+    pub totals: VaultTotals,
+}
+
 /// List all Sources with live Page and word counts from `v_sources`, by name.
 pub fn list_sources(config: &VaultConfig) -> Result<Vec<SourceSummary>> {
-    read_vault(config, || Ok(Vec::new()), select_source_summaries)
+    Ok(list_sources_with_totals(config)?.sources)
+}
+
+/// Vault storage totals: the sum of all Source sizes and the database file size.
+/// A missing vault has zero totals.
+pub fn vault_totals(config: &VaultConfig) -> Result<VaultTotals> {
+    Ok(list_sources_with_totals(config)?.totals)
+}
+
+/// The Source list and its storage totals from one vault read. When the sizes cannot be
+/// read (an error or the read timeout), every size and the Sources' sum read as 0 and a
+/// warning goes to the log; the list itself still returns.
+pub fn list_sources_with_totals(config: &VaultConfig) -> Result<SourceListing> {
+    let db_path = config.db_path();
+    read_vault(
+        config,
+        || {
+            Ok(SourceListing {
+                sources: Vec::new(),
+                totals: VaultTotals::default(),
+            })
+        },
+        |conn| {
+            let sources = select_source_summaries(conn)?;
+            let sources_bytes = sources.iter().map(|s| s.size_bytes).sum();
+            Ok(SourceListing {
+                sources,
+                totals: VaultTotals {
+                    sources_bytes,
+                    database_file_bytes: database_file_bytes(&db_path),
+                },
+            })
+        },
+    )
 }
 
 fn select_source_summaries(conn: &Connection) -> Result<Vec<SourceSummary>> {
@@ -250,35 +291,24 @@ fn select_source_summaries(conn: &Connection) -> Result<Vec<SourceSummary>> {
          FROM v_sources ORDER BY name ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
+    let mut summaries = stmt
         .query_map([], map_source_summary)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    with_sizes(conn, rows)
-}
-
-/// Fill `size_bytes` on each summary from one vault-wide size reading.
-fn with_sizes(conn: &Connection, mut summaries: Vec<SourceSummary>) -> Result<Vec<SourceSummary>> {
-    let sizes = source_sizes(conn)?;
+    // Sizes last: a size read that times out leaves the connection interrupted.
+    let sizes = size_or_zero(source_sizes(conn));
     for summary in &mut summaries {
         summary.size_bytes = sizes.get(&summary.id).map_or(0, SourceSize::total);
     }
     Ok(summaries)
 }
 
-/// Vault storage totals: the sum of all Source sizes and the database file size.
-/// A missing vault has zero totals.
-pub fn vault_totals(config: &VaultConfig) -> Result<VaultTotals> {
-    let db_path = config.db_path();
-    read_vault(
-        config,
-        || Ok(VaultTotals::default()),
-        |conn| {
-            Ok(VaultTotals {
-                sources_bytes: sources_total(conn)?,
-                database_file_bytes: database_file_bytes(&db_path),
-            })
-        },
-    )
+/// A size reading, or its default (zero) after logging why it failed. Sizes are an
+/// estimate next to the data; they must not take the Source list or detail down.
+fn size_or_zero<T: Default>(reading: Result<T>) -> T {
+    reading.unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "could not read Source storage sizes; showing 0");
+        T::default()
+    })
 }
 
 /// One Source by name, with its last 10 Sync runs and its Stale and Error pages.
@@ -301,9 +331,6 @@ fn select_source_detail(conn: &Connection, name: &str) -> Result<SourceDetail> {
         .query_row(&sql, [name], map_source_summary)
         .optional()?
         .ok_or_else(not_found)?;
-    let size = source_sizes(conn)?.remove(&source.id).unwrap_or_default();
-    source.size_bytes = size.total();
-
     let mut runs_stmt = conn.prepare(
         "SELECT id, source_id, started_at, finished_at, status,
                 pages_added, pages_updated, pages_unchanged, pages_stale, pages_failed, error_message
@@ -341,6 +368,10 @@ fn select_source_detail(conn: &Connection, name: &str) -> Result<SourceDetail> {
         },
     )?;
 
+    // Sizes last: a size read that times out leaves the connection interrupted.
+    let size = size_or_zero(source_size(conn, source.id));
+    source.size_bytes = size.total();
+
     Ok(SourceDetail {
         source,
         size,
@@ -363,6 +394,15 @@ pub fn find_source(config: &VaultConfig, key: &str) -> Result<SourceRecord> {
             }
             select_one_source(conn, "name = ?1", key)?.ok_or_else(not_found)
         },
+    )
+}
+
+/// One Source by its exact name, without counts or sizes.
+pub fn find_source_by_name(config: &VaultConfig, name: &str) -> Result<SourceRecord> {
+    read_vault(
+        config,
+        || Err(VaultError::NotFound(format!("source '{name}' not found"))),
+        |conn| load_source_by_name(conn, name),
     )
 }
 
@@ -1038,6 +1078,48 @@ mod tests {
         assert!(wal > 0, "test setup left no WAL");
         assert!(totals.database_file_bytes >= wal, "{totals:?} wal {wal}");
         drop(writer);
+    }
+
+    #[test]
+    fn listing_totals_sum_the_listed_sizes() {
+        let (_dir, config) = seeded_vault();
+        add_page(&config, 40, 1, &"Install the vault with cargo. ".repeat(50));
+        let listing = list_sources_with_totals(&config).expect("listing");
+        let listed: u64 = listing.sources.iter().map(|s| s.size_bytes).sum();
+        assert_eq!(listing.sources.len(), 2);
+        assert_eq!(listing.totals.sources_bytes, listed);
+        assert!(listed > 1_500, "{listing:?}");
+        assert!(listing.totals.database_file_bytes >= listed, "{listing:?}");
+    }
+
+    #[test]
+    fn finds_a_source_by_exact_name_only() {
+        let (_dir, config) = seeded_vault();
+        assert_eq!(find_source_by_name(&config, "beta").expect("beta").id, 2);
+        assert!(matches!(
+            find_source_by_name(&config, "2"),
+            Err(VaultError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_failing_size_reading_does_not_fail_the_list_or_the_detail() {
+        let (_dir, config) = seeded_vault();
+        // Break only what the size reading needs: one search index's stored blocks.
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute_batch("DROP TABLE pages_fts_data;")
+            .expect("drop index blocks");
+        drop(conn);
+
+        let listed = list_sources(&config).expect("list without sizes");
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|s| s.size_bytes == 0), "{listed:?}");
+        let totals = vault_totals(&config).expect("totals without sizes");
+        assert_eq!(totals.sources_bytes, 0);
+        assert!(totals.database_file_bytes > 0, "{totals:?}");
+        let detail = show_source(&config, "alpha").expect("show without sizes");
+        assert_eq!(detail.size, SourceSize::default());
+        assert_eq!(detail.issue_pages.len(), 2);
     }
 
     #[test]

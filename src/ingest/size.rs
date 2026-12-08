@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -41,11 +41,6 @@ pub struct VaultTotals {
     pub database_file_bytes: u64,
 }
 
-/// Sum of every Source's size.
-pub(crate) fn sources_total(conn: &Connection) -> Result<u64> {
-    Ok(source_sizes(conn)?.values().map(SourceSize::total).sum())
-}
-
 /// What the vault takes on disk: the size of the database file at `db_path` plus its
 /// `-wal` file. A missing file counts as 0. Pages that live only in the write-ahead log
 /// count once, in the log, not again through `PRAGMA page_count`.
@@ -56,6 +51,20 @@ pub(crate) fn database_file_bytes(db_path: &Path) -> u64 {
     len(db_path) + len(Path::new(&wal_path))
 }
 
+/// Stored bytes of Pages: `(source_id, stored, indexed)` rows, grouped by Source.
+const PAGE_BYTES: &str = "SELECT source_id,
+        SUM(octet_length(content_md) + octet_length(title) + octet_length(uri)),
+        SUM(octet_length(content_md) + octet_length(title))
+     FROM pages";
+/// Stored bytes of Sections: `(source_id, stored, indexed)` rows, grouped by Source.
+const SECTION_BYTES: &str = "SELECT source_id,
+        SUM(octet_length(content_md) + octet_length(heading) + octet_length(heading_path)),
+        SUM(octet_length(content_md) + octet_length(heading_path))
+     FROM sections";
+/// Stored diff bytes: `(source_id, stored, 0)` rows, grouped by Source.
+const CHANGE_BYTES: &str = "SELECT p.source_id, SUM(octet_length(r.unified_diff)), 0
+     FROM page_revisions r JOIN pages p ON p.id = r.page_id";
+
 /// Size of every Source that stores anything, keyed by Source id. A Source missing
 /// from the map stores nothing (size 0). One aggregate query per table, no per-row
 /// subqueries; `octet_length` reads lengths without loading the text.
@@ -64,52 +73,100 @@ pub(crate) fn source_sizes(conn: &Connection) -> Result<HashMap<i64, SourceSize>
     // Indexed text bytes per Source: the weight of its search index share.
     let mut indexed: HashMap<i64, u64> = HashMap::new();
 
-    for (source_id, stored, weight) in grouped_sums(
-        conn,
-        "SELECT source_id,
-                SUM(octet_length(content_md) + octet_length(title) + octet_length(uri)),
-                SUM(octet_length(content_md) + octet_length(title))
-         FROM pages GROUP BY source_id",
-    )? {
+    for (source_id, stored, weight) in sums(conn, &format!("{PAGE_BYTES} GROUP BY source_id"))? {
         sizes.entry(source_id).or_default().page_text = stored;
         *indexed.entry(source_id).or_default() += weight;
     }
-
-    for (source_id, stored, weight) in grouped_sums(
-        conn,
-        "SELECT source_id,
-                SUM(octet_length(content_md) + octet_length(heading) + octet_length(heading_path)),
-                SUM(octet_length(content_md) + octet_length(heading_path))
-         FROM sections GROUP BY source_id",
-    )? {
+    for (source_id, stored, weight) in sums(conn, &format!("{SECTION_BYTES} GROUP BY source_id"))? {
         sizes.entry(source_id).or_default().sections = stored;
         *indexed.entry(source_id).or_default() += weight;
     }
-
-    for (source_id, stored, _) in grouped_sums(
-        conn,
-        "SELECT p.source_id, SUM(octet_length(r.unified_diff)), 0
-         FROM page_revisions r JOIN pages p ON p.id = r.page_id
-         GROUP BY p.source_id",
-    )? {
+    for (source_id, stored, _) in sums(conn, &format!("{CHANGE_BYTES} GROUP BY p.source_id"))? {
         sizes.entry(source_id).or_default().last_changes = stored;
     }
 
-    let index_bytes: i64 = conn.query_row(
+    let scale = IndexScale {
+        index_bytes: index_bytes(conn)?,
+        indexed_bytes: indexed.values().sum(),
+    };
+    for (source_id, weight) in indexed {
+        sizes.entry(source_id).or_default().search_index = scale.share(weight);
+    }
+    Ok(sizes)
+}
+
+/// Size of one Source, equal to its entry in [`source_sizes`]. Its stored parts read
+/// only that Source's rows; its index share needs two vault-wide scalar totals.
+pub(crate) fn source_size(conn: &Connection, source_id: i64) -> Result<SourceSize> {
+    let one = |sql: &str, column: &str| -> Result<(u64, u64)> {
+        let sql = format!("{sql} WHERE {column} = ?1");
+        let row = conn
+            .query_row(&sql, [source_id], |row| {
+                Ok((
+                    to_u64(row.get::<_, Option<i64>>(1)?.unwrap_or(0)),
+                    to_u64(row.get::<_, Option<i64>>(2)?.unwrap_or(0)),
+                ))
+            })
+            .optional()?;
+        Ok(row.unwrap_or((0, 0)))
+    };
+    let (page_text, page_weight) = one(PAGE_BYTES, "source_id")?;
+    let (sections, section_weight) = one(SECTION_BYTES, "source_id")?;
+    let (last_changes, _) = one(CHANGE_BYTES, "p.source_id")?;
+
+    let indexed_bytes: i64 = conn.query_row(
+        "SELECT (SELECT COALESCE(SUM(octet_length(content_md) + octet_length(title)), 0)
+                 FROM pages)
+              + (SELECT COALESCE(SUM(octet_length(content_md) + octet_length(heading_path)), 0)
+                 FROM sections)",
+        [],
+        |row| row.get(0),
+    )?;
+    let scale = IndexScale {
+        index_bytes: index_bytes(conn)?,
+        indexed_bytes: to_u64(indexed_bytes),
+    };
+    Ok(SourceSize {
+        page_text,
+        sections,
+        search_index: scale.share(page_weight + section_weight),
+        last_changes,
+    })
+}
+
+/// Summed `block` bytes of both FTS5 indexes.
+fn index_bytes(conn: &Connection) -> Result<u64> {
+    let bytes: i64 = conn.query_row(
         "SELECT (SELECT COALESCE(SUM(length(block)), 0) FROM pages_fts_data)
               + (SELECT COALESCE(SUM(length(block)), 0) FROM sections_fts_data)",
         [],
         |row| row.get(0),
     )?;
-    for (source_id, share) in split_proportionally(to_u64(index_bytes), &indexed) {
-        sizes.entry(source_id).or_default().search_index = share;
-    }
+    Ok(to_u64(bytes))
+}
 
-    Ok(sizes)
+/// The search index split by indexed text bytes.
+struct IndexScale {
+    /// Size of both search indexes.
+    index_bytes: u64,
+    /// Indexed text bytes of every Source together.
+    indexed_bytes: u64,
+}
+
+impl IndexScale {
+    /// The index share of a Source holding `weight` indexed text bytes, rounded down so
+    /// each Source's share depends only on its own weight and the two vault totals.
+    fn share(&self, weight: u64) -> u64 {
+        if self.indexed_bytes == 0 {
+            return 0;
+        }
+        let scaled = u128::from(self.index_bytes) * u128::from(weight);
+        u64::try_from(scaled / u128::from(self.indexed_bytes)).unwrap_or(u64::MAX)
+    }
 }
 
 /// Rows of `(source_id, SUM, SUM)`; NULL sums read as 0.
-fn grouped_sums(conn: &Connection, sql: &str) -> Result<Vec<(i64, u64, u64)>> {
+fn sums(conn: &Connection, sql: &str) -> Result<Vec<(i64, u64, u64)>> {
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt
         .query_map([], |row| {
@@ -125,33 +182,6 @@ fn grouped_sums(conn: &Connection, sql: &str) -> Result<Vec<(i64, u64, u64)>> {
 
 fn to_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
-}
-
-/// Split `total` across keys by weight with integer math. The shares add up to
-/// `total` exactly (largest remainders get the leftover bytes, ties by key).
-fn split_proportionally(total: u64, weights: &HashMap<i64, u64>) -> Vec<(i64, u64)> {
-    let weight_sum: u128 = weights.values().map(|&w| u128::from(w)).sum();
-    if weight_sum == 0 {
-        return Vec::new();
-    }
-    let mut shares: Vec<(i64, u64, u128)> = weights
-        .iter()
-        .map(|(&key, &weight)| {
-            let scaled = u128::from(total) * u128::from(weight);
-            let share = u64::try_from(scaled / weight_sum).unwrap_or(u64::MAX);
-            (key, share, scaled % weight_sum)
-        })
-        .collect();
-    let assigned: u64 = shares.iter().map(|(_, share, _)| share).sum();
-    let leftover = usize::try_from(total.saturating_sub(assigned)).unwrap_or(usize::MAX);
-    shares.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
-    for entry in shares.iter_mut().take(leftover) {
-        entry.1 += 1;
-    }
-    shares
-        .into_iter()
-        .map(|(key, share, _)| (key, share))
-        .collect()
 }
 
 /// Bytes in a fitting unit: `B`, `KB`, `MB` or `GB`, base 1024, one decimal above bytes.
@@ -201,10 +231,18 @@ mod tests {
     }
 
     #[test]
-    fn index_shares_add_up_to_the_index_size() {
-        let weights = HashMap::from([(1, 1), (2, 1), (3, 1)]);
-        let shares = split_proportionally(100, &weights);
-        assert_eq!(shares.iter().map(|(_, s)| s).sum::<u64>(), 100);
-        assert!(split_proportionally(100, &HashMap::new()).is_empty());
+    fn index_shares_never_exceed_the_index_size() {
+        let scale = IndexScale {
+            index_bytes: 100,
+            indexed_bytes: 3,
+        };
+        // Three equal Sources: 33 bytes each, rounded down; 1 byte stays unassigned.
+        assert_eq!(scale.share(1), 33);
+        assert_eq!(scale.share(3), 100);
+        let empty = IndexScale {
+            index_bytes: 100,
+            indexed_bytes: 0,
+        };
+        assert_eq!(empty.share(0), 0);
     }
 }

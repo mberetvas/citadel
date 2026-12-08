@@ -379,14 +379,15 @@ fn dispatch_command<W: Write>(
                 }
                 return Ok(());
             }
-            let sources = ingest::list_sources(&config)?;
+            // One read for the table and its total line, so they always agree.
+            let listing = ingest::list_sources_with_totals(&config)?;
             if json {
-                serde_json::to_writer_pretty(&mut *out, &sources)?;
+                serde_json::to_writer_pretty(&mut *out, &listing.sources)?;
                 writeln!(out)?;
             } else {
-                write_sources_table(out, &sources)?;
-                if !sources.is_empty() {
-                    write_totals_line(out, &ingest::vault_totals(&config)?)?;
+                write_sources_table(out, &listing.sources)?;
+                if !listing.sources.is_empty() {
+                    write_totals_line(out, &listing.totals)?;
                 }
             }
             Ok(())
@@ -442,7 +443,7 @@ fn dispatch_command<W: Write>(
         Commands::Rm { name, yes } => {
             if !yes {
                 // Verify the source exists before prompting so missing names fail fast.
-                let _ = ingest::show_source(&config, &name)?;
+                let _ = ingest::find_source_by_name(&config, &name)?;
                 if !std::io::stdin().is_terminal() {
                     anyhow::bail!(
                         "refusing to remove source '{name}' without confirmation; pass --yes to skip prompt"
