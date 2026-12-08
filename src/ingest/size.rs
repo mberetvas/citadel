@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -93,45 +93,6 @@ pub(crate) fn source_sizes(conn: &Connection) -> Result<HashMap<i64, SourceSize>
         sizes.entry(source_id).or_default().search_index = scale.share(weight);
     }
     Ok(sizes)
-}
-
-/// Size of one Source, equal to its entry in [`source_sizes`]. Its stored parts read
-/// only that Source's rows; its index share needs two vault-wide scalar totals.
-pub(crate) fn source_size(conn: &Connection, source_id: i64) -> Result<SourceSize> {
-    let one = |sql: &str, column: &str| -> Result<(u64, u64)> {
-        let sql = format!("{sql} WHERE {column} = ?1");
-        let row = conn
-            .query_row(&sql, [source_id], |row| {
-                Ok((
-                    to_u64(row.get::<_, Option<i64>>(1)?.unwrap_or(0)),
-                    to_u64(row.get::<_, Option<i64>>(2)?.unwrap_or(0)),
-                ))
-            })
-            .optional()?;
-        Ok(row.unwrap_or((0, 0)))
-    };
-    let (page_text, page_weight) = one(PAGE_BYTES, "source_id")?;
-    let (sections, section_weight) = one(SECTION_BYTES, "source_id")?;
-    let (last_changes, _) = one(CHANGE_BYTES, "p.source_id")?;
-
-    let indexed_bytes: i64 = conn.query_row(
-        "SELECT (SELECT COALESCE(SUM(octet_length(content_md) + octet_length(title)), 0)
-                 FROM pages)
-              + (SELECT COALESCE(SUM(octet_length(content_md) + octet_length(heading_path)), 0)
-                 FROM sections)",
-        [],
-        |row| row.get(0),
-    )?;
-    let scale = IndexScale {
-        index_bytes: index_bytes(conn)?,
-        indexed_bytes: to_u64(indexed_bytes),
-    };
-    Ok(SourceSize {
-        page_text,
-        sections,
-        search_index: scale.share(page_weight + section_weight),
-        last_changes,
-    })
 }
 
 /// Summed `block` bytes of both FTS5 indexes.

@@ -736,20 +736,6 @@ h4 {
   container-type: inline-size;
 }
 
-.table-totals {
-  margin: 0;
-  padding: 10px 16px;
-  border-top: 1px solid var(--border);
-  font-size: 13px;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-.table-totals[hidden] {
-  display: none;
-}
-
 .changes-table-wrap {
   max-height: 440px;
   overflow-y: auto;
@@ -1997,6 +1983,7 @@ h4 {
 .size-breakdown td.num {
   text-align: right;
   font-variant-numeric: tabular-nums;
+  font-family: var(--font-mono);
 }
 
 .size-breakdown-total th,

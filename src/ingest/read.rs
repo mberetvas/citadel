@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, ToSql};
 use serde::{Deserialize, Serialize};
 
-use super::size::{database_file_bytes, source_size, VaultTotals};
+use super::size::{database_file_bytes, VaultTotals};
 use super::{
     source_sizes, SourceDetail, SourceKind, SourceRecord, SourceSize, SourceSummary, SyncRunRecord,
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES,
@@ -253,9 +253,23 @@ pub fn list_sources(config: &VaultConfig) -> Result<Vec<SourceSummary>> {
 }
 
 /// Vault storage totals: the sum of all Source sizes and the database file size.
-/// A missing vault has zero totals.
+/// A missing vault has zero totals. Reads only the sizes, not the Source list; the sum
+/// equals the sum of the listed `size_bytes`, since both come from [`source_sizes`].
 pub fn vault_totals(config: &VaultConfig) -> Result<VaultTotals> {
-    Ok(list_sources_with_totals(config)?.totals)
+    let db_path = config.db_path();
+    read_vault(
+        config,
+        || Ok(VaultTotals::default()),
+        |conn| {
+            Ok(VaultTotals {
+                sources_bytes: size_or_zero(source_sizes(conn))
+                    .values()
+                    .map(SourceSize::total)
+                    .sum(),
+                database_file_bytes: database_file_bytes(&db_path),
+            })
+        },
+    )
 }
 
 /// The Source list and its storage totals from one vault read. When the sizes cannot be
@@ -369,7 +383,10 @@ fn select_source_detail(conn: &Connection, name: &str) -> Result<SourceDetail> {
     )?;
 
     // Sizes last: a size read that times out leaves the connection interrupted.
-    let size = size_or_zero(source_size(conn, source.id));
+    // The index share needs the vault-wide weights, so this costs the same scan as `list`.
+    let size = size_or_zero(source_sizes(conn))
+        .remove(&source.id)
+        .unwrap_or_default();
     source.size_bytes = size.total();
 
     Ok(SourceDetail {

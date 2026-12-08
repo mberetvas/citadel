@@ -549,7 +549,7 @@
       const sources = await fetchSources();
       renderSourcesKpis(sources);
       renderSourcesTable(sources);
-      void loadVaultTotals(sources.length);
+      void loadVaultTotals(sources);
     } catch (err) {
       hideVaultTotals();
       if (tbody) {
@@ -566,20 +566,22 @@
   }
 
   // Vault total line under the Source table; hidden for an empty vault or a failed read.
-  // Only the newest request may write the line: a slower, older response is dropped.
-  async function loadVaultTotals(sourceCount) {
+  // The Sources' sum comes from the listed sizes, so it always matches the Size column;
+  // /api/totals only adds the database file size. A slower, older response is dropped.
+  async function loadVaultTotals(sources) {
     const line = el("sources-totals");
     if (!line) return;
-    if (sourceCount === 0) {
+    if (sources.length === 0) {
       hideVaultTotals();
       return;
     }
+    const sourcesBytes = sources.reduce((acc, s) => acc + Number(s.size_bytes || 0), 0);
     const seq = ++state.totalsSeq;
     try {
-      const totals = await apiRequest("/api/totals");
+      const { database_file_bytes: fileBytes } = await apiRequest("/api/totals");
       if (seq !== state.totalsSeq) return;
-      line.textContent = `Sources: ${formatBytes(totals.sources_bytes)} · database file: ${formatBytes(totals.database_file_bytes)}`;
-      line.title = `${formatNumber(totals.sources_bytes)} bytes · ${formatNumber(totals.database_file_bytes)} bytes`;
+      line.textContent = `Sources: ${formatBytes(sourcesBytes)} · database file: ${formatBytes(fileBytes)}`;
+      line.title = `${formatNumber(sourcesBytes)} bytes · ${formatNumber(fileBytes)} bytes`;
       line.hidden = false;
     } catch (_err) {
       if (seq !== state.totalsSeq) return;

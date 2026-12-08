@@ -249,12 +249,9 @@ pub async fn get_source(
     State(state): State<UiState>,
     Path(id_or_slug): Path<String>,
 ) -> ApiResult<Json<SourceDetail>> {
+    let name = resolve_source_name(&state, id_or_slug).await?;
     let config = state.config;
-    let detail = blocking(move || {
-        let name = ingest::find_source(&config, &id_or_slug)?.name;
-        ingest::show_source(&config, &name)
-    })
-    .await?;
+    let detail = blocking(move || ingest::show_source(&config, &name)).await?;
     Ok(Json(detail))
 }
 

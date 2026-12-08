@@ -26,8 +26,7 @@ pub use read::{
 pub(crate) use read::{load_all_sources, load_source_by_id, load_source_by_name, read_vault};
 pub use sections::{split_sections, SectionChunk};
 pub(crate) use size::source_sizes;
-pub use size::VaultTotals;
-pub use size::{format_bytes, SourceSize};
+pub use size::{format_bytes, SourceSize, VaultTotals};
 
 pub(crate) const DEFAULT_MAX_PAGES: u32 = 500;
 pub(crate) const DEFAULT_MAX_DEPTH: u32 = 5;
