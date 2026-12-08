@@ -410,6 +410,10 @@ mod tests {
         assert_eq!(sources_arr.len(), 1);
         assert_eq!(sources_arr[0]["id"], source_id);
         assert_eq!(sources_arr[0]["active_pages"], 1);
+        let size = sources_arr[0]["size_bytes"]
+            .as_u64()
+            .expect("exact size in bytes");
+        assert!(size > 0, "{sources}");
 
         // 4. GET /api/sources/{id}/pages (with status and q filter)
         let resp = app

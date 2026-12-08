@@ -6,16 +6,16 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Red tests first, at the vault read layer, on a temporary vault.
-- [ ] A Source with no Pages has size 0; an empty or missing vault lists no Sources without error.
-- [ ] Adding Pages to one Source raises its size and leaves other Sources unchanged.
-- [ ] Stale and Error pages count toward the size.
-- [ ] Removing a Source lowers the sum of the remaining sizes by that Source's size.
-- [ ] Byte formatter tests: zero, unit boundaries (base 1024), one decimal above bytes.
-- [ ] `citadel list` shows a `SIZE` column; `citadel list --json` stays a plain array and gains an exact byte field per Source.
-- [ ] The Web UI Source table shows the size; the Source list response keeps its shape plus the new field.
-- [ ] `v_sources`, the MCP contracts, the MCP prompt and the bundled skill are unchanged.
-- [ ] `citadel list` stays fast on the real vault (thousands of Pages).
-- [ ] Checks gate passes, including the `--no-default-features` build.
+- [x] Red tests first, at the vault read layer, on a temporary vault.
+- [x] A Source with no Pages has size 0; an empty or missing vault lists no Sources without error.
+- [x] Adding Pages to one Source raises its size and leaves other Sources unchanged.
+- [x] Stale and Error pages count toward the size.
+- [x] Removing a Source lowers the sum of the remaining sizes by that Source's size.
+- [x] Byte formatter tests: zero, unit boundaries (base 1024), one decimal above bytes.
+- [x] `citadel list` shows a `SIZE` column; `citadel list --json` stays a plain array and gains an exact byte field per Source.
+- [x] The Web UI Source table shows the size; the Source list response keeps its shape plus the new field.
+- [x] `v_sources`, the MCP contracts, the MCP prompt and the bundled skill are unchanged.
+- [x] `citadel list` stays fast on the real vault (thousands of Pages).
+- [x] Checks gate passes, including the `--no-default-features` build.

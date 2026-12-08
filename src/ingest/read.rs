@@ -10,8 +10,8 @@ use rusqlite::{params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExten
 use serde::{Deserialize, Serialize};
 
 use super::{
-    SourceDetail, SourceKind, SourceRecord, SourceSummary, SyncRunRecord, DEFAULT_MAX_DEPTH,
-    DEFAULT_MAX_PAGES,
+    source_sizes, SourceDetail, SourceKind, SourceRecord, SourceSize, SourceSummary, SyncRunRecord,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES,
 };
 use crate::config::VaultConfig;
 use crate::db::DEFAULT_QUERY_TIMEOUT_MS;
@@ -252,7 +252,16 @@ fn select_source_summaries(conn: &Connection) -> Result<Vec<SourceSummary>> {
     let rows = stmt
         .query_map([], map_source_summary)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    with_sizes(conn, rows)
+}
+
+/// Fill `size_bytes` on each summary from one vault-wide size reading.
+fn with_sizes(conn: &Connection, mut summaries: Vec<SourceSummary>) -> Result<Vec<SourceSummary>> {
+    let sizes = source_sizes(conn)?;
+    for summary in &mut summaries {
+        summary.size_bytes = sizes.get(&summary.id).map_or(0, SourceSize::total);
+    }
+    Ok(summaries)
 }
 
 /// One Source by name, with its last 10 Sync runs and its Stale and Error pages.
@@ -274,6 +283,9 @@ fn select_source_detail(conn: &Connection, name: &str) -> Result<SourceDetail> {
     let source = conn
         .query_row(&sql, [name], map_source_summary)
         .optional()?
+        .ok_or_else(not_found)?;
+    let source = with_sizes(conn, vec![source])?
+        .pop()
         .ok_or_else(not_found)?;
 
     let mut runs_stmt = conn.prepare(
@@ -500,6 +512,7 @@ fn map_source_summary(row: &Row<'_>) -> rusqlite::Result<SourceSummary> {
         stale_pages: row.get("stale_pages")?,
         error_pages: row.get("error_pages")?,
         total_words: row.get("total_words")?,
+        size_bytes: 0,
     })
 }
 
@@ -836,6 +849,141 @@ mod tests {
             Err(VaultError::NotFound(_))
         ));
         assert!(!config.db_path().exists(), "a read created the vault");
+    }
+
+    fn sizes(config: &VaultConfig) -> std::collections::BTreeMap<String, u64> {
+        list_sources(config)
+            .expect("list")
+            .into_iter()
+            .map(|s| (s.name, s.size_bytes))
+            .collect()
+    }
+
+    #[test]
+    fn a_source_without_pages_has_size_zero() {
+        let (_dir, config) = seeded_vault();
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute(
+            "INSERT INTO sources (name, kind, origin) VALUES ('gamma', 'web', 'https://g.example.com/')",
+            [],
+        )
+        .expect("insert gamma");
+        drop(conn);
+
+        let sizes = sizes(&config);
+        assert_eq!(sizes["gamma"], 0);
+        assert!(sizes["alpha"] > 0, "{sizes:?}");
+        assert!(sizes["beta"] > 0, "{sizes:?}");
+    }
+
+    #[test]
+    fn an_empty_vault_lists_no_sources() {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        drop(open_rw_db(&config.db_path()).expect("open_rw_db"));
+        assert!(list_sources(&config).expect("list").is_empty());
+    }
+
+    #[test]
+    fn stale_and_error_pages_count_toward_the_size() {
+        let (_dir, config) = seeded_vault();
+        let before = sizes(&config)["alpha"];
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute(
+            "DELETE FROM pages WHERE source_id = 1 AND status IN ('stale', 'error')",
+            [],
+        )
+        .expect("drop issue pages");
+        drop(conn);
+        let after = sizes(&config)["alpha"];
+        // The two issue pages hold well over 60 bytes of uri, title and body text.
+        assert!(before >= after + 60, "before {before}, after {after}");
+    }
+
+    /// Store a Page with one Section and one last change, each holding `body`.
+    fn add_page(config: &VaultConfig, id: i64, source_id: i64, body: &str) {
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute(
+            "INSERT INTO pages (id, source_id, uri, title, content_md, content_hash)
+             VALUES (?1, ?2, 'page-' || ?1, 'Page', ?3, 'h' || ?1)",
+            rusqlite::params![id, source_id, body],
+        )
+        .expect("insert page");
+        conn.execute(
+            "INSERT INTO sections (page_id, source_id, ordinal, heading, heading_path, content_md)
+             VALUES (?1, ?2, 0, 'Intro', 'Intro', ?3)",
+            rusqlite::params![id, source_id, body],
+        )
+        .expect("insert section");
+        conn.execute(
+            "INSERT INTO page_revisions (page_id, previous_hash, new_hash, unified_diff)
+             VALUES (?1, 'h0', 'h' || ?1, ?2)",
+            rusqlite::params![id, body],
+        )
+        .expect("insert revision");
+    }
+
+    /// `a` and `b` differ by at most 5 % of `a`. The search index share is an
+    /// estimate: it follows the index's total size, which every write moves a little.
+    fn close(a: u64, b: u64) -> bool {
+        a.abs_diff(b) * 20 <= a
+    }
+
+    #[test]
+    fn adding_pages_raises_that_source_and_leaves_others_alone() {
+        let (_dir, config) = seeded_vault();
+        add_page(
+            &config,
+            40,
+            1,
+            &"Install the vault with cargo. ".repeat(300),
+        );
+        let before = sizes(&config);
+        let body = "Tokio runtime notes and scheduler. ".repeat(300);
+        add_page(&config, 50, 2, &body);
+        let after = sizes(&config);
+
+        // Page text, its section and its last change: three copies of the body at least.
+        let grown = after["beta"] - before["beta"];
+        assert!(grown >= 3 * body.len() as u64, "beta grew by {grown}");
+        assert!(
+            close(before["alpha"], after["alpha"]),
+            "{before:?} -> {after:?}"
+        );
+    }
+
+    #[test]
+    fn removing_a_source_lowers_the_sum_by_its_size() {
+        let (_dir, config) = seeded_vault();
+        add_page(
+            &config,
+            40,
+            1,
+            &"Install the vault with cargo. ".repeat(300),
+        );
+        add_page(
+            &config,
+            50,
+            2,
+            &"Tokio runtime notes and scheduler. ".repeat(300),
+        );
+        let before = sizes(&config);
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute("DELETE FROM sources WHERE name = 'alpha'", [])
+            .expect("remove alpha");
+        drop(conn);
+        let after = sizes(&config);
+
+        let sum_before: u64 = before.values().sum();
+        let sum_after: u64 = after.values().sum();
+        assert!(!after.contains_key("alpha"));
+        // The stored parts leave with the Source. The FTS5 index keeps delete markers
+        // until a merge, so the remaining Sources' index share takes up a little of it.
+        let freed = sum_before - sum_after;
+        assert!(
+            freed <= before["alpha"] && freed * 10 >= before["alpha"] * 8,
+            "{before:?} -> {after:?}"
+        );
     }
 
     #[test]

@@ -69,6 +69,20 @@
     return Number.isFinite(num) ? num.toLocaleString() : "0";
   }
 
+  // Same rules as `ingest::format_bytes`: B, KB, MB, GB, base 1024, one decimal above bytes.
+  function formatBytes(n) {
+    const bytes = Math.max(0, Math.floor(Number(n || 0)));
+    if (!Number.isFinite(bytes) || bytes < 1024) return `${Number.isFinite(bytes) ? bytes : 0} B`;
+    const units = ["KB", "MB", "GB"];
+    let value = bytes / 1024;
+    let unit = 0;
+    while (value >= 1023.95 && unit + 1 < units.length) {
+      value /= 1024;
+      unit += 1;
+    }
+    return `${value.toFixed(1)} ${units[unit]}`;
+  }
+
   function formatTimestamp(iso) {
     if (!iso) return "Never";
     const parsed = new Date(iso);
@@ -536,7 +550,7 @@
       renderSourcesTable(sources);
     } catch (err) {
       if (tbody) {
-        tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">Failed to load sources: ${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">Failed to load sources: ${escapeHtml(err.message)}</td></tr>`;
       }
     }
   }
@@ -736,7 +750,7 @@
     if (!tbody) return;
     if (!sources.length) {
       tbody.innerHTML =
-        '<tr><td colspan="7" class="empty-cell">No sources indexed yet. Click <strong>+ Add Source</strong> to index a website or local Markdown folder.</td></tr>';
+        '<tr><td colspan="8" class="empty-cell">No sources indexed yet. Click <strong>+ Add Source</strong> to index a website or local Markdown folder.</td></tr>';
       return;
     }
 
@@ -757,6 +771,7 @@
           <td data-label="Status">${renderStatusBadge(s.status)}</td>
           ${renderPagesCell(s)}
           <td class="num" data-label="Words">${formatNumber(s.total_words)}</td>
+          <td class="num" data-label="Size" title="${formatNumber(s.size_bytes)} bytes">${formatBytes(s.size_bytes)}</td>
           <td data-label="Last Synced">${renderTimeCellContent(s.last_synced_at)}</td>
           <td class="actions-col" data-label="Actions">
             <div class="action-group">

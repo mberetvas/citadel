@@ -737,6 +737,7 @@ fn write_sources_table<W: Write>(out: &mut W, sources: &[SourceSummary]) -> std:
         "STALE".to_string(),
         "ERROR".to_string(),
         "WORDS".to_string(),
+        "SIZE".to_string(),
         "LAST_SYNCED".to_string(),
         "ORIGIN".to_string(),
     ];
@@ -752,6 +753,7 @@ fn write_sources_table<W: Write>(out: &mut W, sources: &[SourceSummary]) -> std:
                 s.stale_pages.to_string(),
                 s.error_pages.to_string(),
                 s.total_words.to_string(),
+                ingest::format_bytes(s.size_bytes),
                 s.last_synced_at.as_deref().unwrap_or("-").to_string(),
                 s.origin.clone(),
             ]
@@ -1203,6 +1205,26 @@ mod tests {
 
         let show = run_args(vault_dir.path(), &["show", "good"]).expect("show good");
         assert!(show.contains("ok"), "good source still synced: {show}");
+    }
+
+    #[test]
+    fn list_shows_a_size_per_source_and_json_carries_exact_bytes() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let docs = tempdir().expect("docs");
+        std::fs::write(docs.path().join("a.md"), "# A\n\nAlpha notes.\n").expect("write");
+        let docs_path = docs.path().to_string_lossy().into_owned();
+        run_args(vault_dir.path(), &["add", &docs_path, "--name", "notes"]).expect("add notes");
+
+        let json = run_args(vault_dir.path(), &["list", "--json"]).expect("list --json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        let sources = value.as_array().expect("plain array");
+        let size = sources[0]["size_bytes"].as_u64().expect("exact byte count");
+        assert!(size > 0, "{json}");
+
+        let table = run_args(vault_dir.path(), &["list"]).expect("list");
+        let header = table.lines().find(|l| l.contains("NAME")).expect("header");
+        assert!(header.contains("SIZE"), "{table}");
+        assert!(table.contains(&ingest::format_bytes(size)), "{table}");
     }
 
     #[test]
