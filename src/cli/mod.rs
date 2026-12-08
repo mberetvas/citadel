@@ -74,6 +74,10 @@ pub enum Commands {
         /// Output as JSON.
         #[arg(long)]
         json: bool,
+
+        /// Print only the vault storage totals (Sources' sum and database file size).
+        #[arg(long)]
+        totals: bool,
     },
 
     /// Show source details, sync history, and stale/error pages.
@@ -304,7 +308,7 @@ pub fn run_cli_with_writer<W: Write>(cli: Cli, out: &mut W) -> anyhow::Result<()
             | Commands::Ui { .. }
             | Commands::Daemon { .. }
             | Commands::Doctor { .. }
-            | Commands::List { json: true }
+            | Commands::List { json: true, .. }
             | Commands::Query {
                 format: QueryFormat::Json,
                 ..
@@ -364,13 +368,26 @@ fn dispatch_command<W: Write>(
             }
             Ok(())
         }
-        Commands::List { json } => {
+        Commands::List { json, totals } => {
+            if totals {
+                let totals = ingest::vault_totals(&config)?;
+                if json {
+                    serde_json::to_writer_pretty(&mut *out, &totals)?;
+                    writeln!(out)?;
+                } else {
+                    write_totals_line(out, &totals)?;
+                }
+                return Ok(());
+            }
             let sources = ingest::list_sources(&config)?;
             if json {
                 serde_json::to_writer_pretty(&mut *out, &sources)?;
                 writeln!(out)?;
             } else {
                 write_sources_table(out, &sources)?;
+                if !sources.is_empty() {
+                    write_totals_line(out, &ingest::vault_totals(&config)?)?;
+                }
             }
             Ok(())
         }
@@ -788,6 +805,16 @@ fn write_size_breakdown<W: Write>(out: &mut W, detail: &SourceDetail) -> std::io
         writeln!(out, "  {label:<15}{}", ingest::format_bytes(bytes))?;
     }
     Ok(())
+}
+
+/// The vault total line: the Sources' sum next to the database file size.
+fn write_totals_line<W: Write>(out: &mut W, totals: &ingest::VaultTotals) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Sources: {} · database file: {}",
+        ingest::format_bytes(totals.sources_bytes),
+        ingest::format_bytes(totals.database_file_bytes)
+    )
 }
 
 fn write_source_detail<W: Write>(out: &mut W, detail: &SourceDetail) -> std::io::Result<()> {
@@ -1253,6 +1280,52 @@ mod tests {
         let header = table.lines().find(|l| l.contains("NAME")).expect("header");
         assert!(header.contains("SIZE"), "{table}");
         assert!(table.contains(&ingest::format_bytes(size)), "{table}");
+    }
+
+    #[test]
+    fn list_prints_a_total_line_and_totals_json_carries_exact_bytes() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let docs = tempdir().expect("docs");
+        std::fs::write(docs.path().join("a.md"), "# A\n\nAlpha notes.\n").expect("write");
+        let docs_path = docs.path().to_string_lossy().into_owned();
+        run_args(vault_dir.path(), &["add", &docs_path, "--name", "notes"]).expect("add notes");
+
+        let json = run_args(vault_dir.path(), &["list", "--totals", "--json"]).expect("totals");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        let sources = value["sources_bytes"]
+            .as_u64()
+            .expect("exact sources bytes");
+        let file = value["database_file_bytes"]
+            .as_u64()
+            .expect("exact file bytes");
+        assert!(sources > 0 && file >= sources, "{json}");
+
+        let plain = run_args(vault_dir.path(), &["list", "--json"]).expect("list --json");
+        let plain: serde_json::Value = serde_json::from_str(&plain).expect("json");
+        assert!(plain.is_array(), "list --json stays a plain array");
+
+        let table = run_args(vault_dir.path(), &["list"]).expect("list");
+        let last = table.lines().last().expect("total line");
+        assert_eq!(
+            last,
+            format!(
+                "Sources: {} · database file: {}",
+                ingest::format_bytes(sources),
+                ingest::format_bytes(file)
+            ),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn list_of_an_empty_vault_has_no_total_line() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let table = run_args(vault_dir.path(), &["list"]).expect("list");
+        assert_eq!(table.trim(), "No sources registered.");
+        let json = run_args(vault_dir.path(), &["list", "--totals", "--json"]).expect("totals");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["sources_bytes"], 0);
+        assert_eq!(value["database_file_bytes"], 0);
     }
 
     #[test]

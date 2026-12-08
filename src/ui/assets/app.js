@@ -548,10 +548,29 @@
       const sources = await fetchSources();
       renderSourcesKpis(sources);
       renderSourcesTable(sources);
+      void loadVaultTotals(sources.length);
     } catch (err) {
       if (tbody) {
         tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">Failed to load sources: ${escapeHtml(err.message)}</td></tr>`;
       }
+    }
+  }
+
+  // Vault total line under the Source table; hidden for an empty vault or a failed read.
+  async function loadVaultTotals(sourceCount) {
+    const line = el("sources-totals");
+    if (!line) return;
+    if (sourceCount === 0) {
+      line.hidden = true;
+      return;
+    }
+    try {
+      const totals = await apiRequest("/api/totals");
+      line.textContent = `Sources: ${formatBytes(totals.sources_bytes)} · database file: ${formatBytes(totals.database_file_bytes)}`;
+      line.title = `${formatNumber(totals.sources_bytes)} bytes · ${formatNumber(totals.database_file_bytes)} bytes`;
+      line.hidden = false;
+    } catch (_err) {
+      line.hidden = true;
     }
   }
 

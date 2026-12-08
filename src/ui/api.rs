@@ -207,6 +207,13 @@ pub async fn list_sources(State(state): State<UiState>) -> ApiResult<Json<Vec<So
     Ok(Json(sources))
 }
 
+/// `GET /api/totals`: the Sources' total size and the database file size, in bytes.
+pub async fn vault_totals(State(state): State<UiState>) -> ApiResult<Json<ingest::VaultTotals>> {
+    let config = state.config;
+    let totals = blocking(move || ingest::vault_totals(&config)).await?;
+    Ok(Json(totals))
+}
+
 /// `POST /api/sources`
 pub async fn create_source(
     State(state): State<UiState>,

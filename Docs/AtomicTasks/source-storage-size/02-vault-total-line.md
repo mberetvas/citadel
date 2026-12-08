@@ -6,14 +6,14 @@
 
 **Blocked by:** 01 (Size per Source in the list).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Red tests first, at the vault read layer: a new read call returns both totals in bytes.
-- [ ] The Sources' total equals the sum of the per-Source sizes from ticket 01.
-- [ ] The database file size is at least the Sources' total.
-- [ ] An empty or missing vault returns zero totals without error; the terminal keeps saying there are no Sources, with no misleading total line.
-- [ ] `citadel list` prints the total line under the table.
-- [ ] `citadel list --totals --json` prints only the totals, as exact bytes; `citadel list --json` is unchanged.
-- [ ] One UI API test: the totals endpoint returns both numbers.
-- [ ] The Web UI shows the total line under the Source table.
-- [ ] Checks gate passes, including the `--no-default-features` build.
+- [x] Red tests first, at the vault read layer: a new read call returns both totals in bytes.
+- [x] The Sources' total equals the sum of the per-Source sizes from ticket 01.
+- [x] The database file size is at least the Sources' total.
+- [x] An empty or missing vault returns zero totals without error; the terminal keeps saying there are no Sources, with no misleading total line.
+- [x] `citadel list` prints the total line under the table.
+- [x] `citadel list --totals --json` prints only the totals, as exact bytes; `citadel list --json` is unchanged.
+- [x] One UI API test: the totals endpoint returns both numbers.
+- [x] The Web UI shows the total line under the Source table.
+- [x] Checks gate passes, including the `--no-default-features` build.

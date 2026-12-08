@@ -6,6 +6,7 @@
 //! status. SQLite's own page and B-tree overhead is not assigned to Sources.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,28 @@ impl SourceSize {
     pub fn total(&self) -> u64 {
         self.page_text + self.sections + self.search_index + self.last_changes
     }
+}
+
+/// Vault storage totals, in bytes: what the Sources explain next to what the file holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultTotals {
+    /// Sum of every Source's size ([`SourceSize::total`]).
+    pub sources_bytes: u64,
+    /// Database page count times page size, plus the write-ahead log when not empty.
+    pub database_file_bytes: u64,
+}
+
+/// Sum of every Source's size.
+pub(crate) fn sources_total(conn: &Connection) -> Result<u64> {
+    Ok(source_sizes(conn)?.values().map(SourceSize::total).sum())
+}
+
+/// Database page count times page size, plus `wal_path`'s size when it is not empty.
+pub(crate) fn database_file_bytes(conn: &Connection, wal_path: &Path) -> Result<u64> {
+    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let wal = std::fs::metadata(wal_path).map_or(0, |meta| meta.len());
+    Ok(to_u64(page_count).saturating_mul(to_u64(page_size)) + wal)
 }
 
 /// Size of every Source that stores anything, keyed by Source id. A Source missing

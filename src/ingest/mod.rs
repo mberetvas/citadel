@@ -18,6 +18,7 @@ pub use normalize::{
     strip_volatile_frontmatter, unified_diff, NormalizedDocument, MAX_DIFF_BYTES,
 };
 pub use persist::SyncSummary;
+pub use read::vault_totals;
 pub use read::{
     all_sources, due_web_sources, find_source, list_pages, list_sources, show_source, PageListItem,
     PageOrder, PageQuery, PageStatuses,
@@ -25,6 +26,7 @@ pub use read::{
 pub(crate) use read::{load_all_sources, load_source_by_id, load_source_by_name, read_vault};
 pub use sections::{split_sections, SectionChunk};
 pub(crate) use size::source_sizes;
+pub use size::VaultTotals;
 pub use size::{format_bytes, SourceSize};
 
 pub(crate) const DEFAULT_MAX_PAGES: u32 = 500;

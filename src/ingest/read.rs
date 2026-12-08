@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, ToSql};
 use serde::{Deserialize, Serialize};
 
+use super::size::{database_file_bytes, sources_total, VaultTotals};
 use super::{
     source_sizes, SourceDetail, SourceKind, SourceRecord, SourceSize, SourceSummary, SyncRunRecord,
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES,
@@ -262,6 +263,23 @@ fn with_sizes(conn: &Connection, mut summaries: Vec<SourceSummary>) -> Result<Ve
         summary.size_bytes = sizes.get(&summary.id).map_or(0, SourceSize::total);
     }
     Ok(summaries)
+}
+
+/// Vault storage totals: the sum of all Source sizes and the database file size.
+/// A missing vault has zero totals.
+pub fn vault_totals(config: &VaultConfig) -> Result<VaultTotals> {
+    let mut wal_path = config.db_path().into_os_string();
+    wal_path.push("-wal");
+    read_vault(
+        config,
+        || Ok(VaultTotals::default()),
+        |conn| {
+            Ok(VaultTotals {
+                sources_bytes: sources_total(conn)?,
+                database_file_bytes: database_file_bytes(conn, wal_path.as_ref())?,
+            })
+        },
+    )
 }
 
 /// One Source by name, with its last 10 Sync runs and its Stale and Error pages.
@@ -984,6 +1002,58 @@ mod tests {
             freed <= before["alpha"] && freed * 10 >= before["alpha"] * 8,
             "{before:?} -> {after:?}"
         );
+    }
+
+    #[test]
+    fn vault_totals_sum_the_sources_and_measure_the_file() {
+        let (_dir, config) = seeded_vault();
+        add_page(
+            &config,
+            40,
+            1,
+            &"Install the vault with cargo. ".repeat(300),
+        );
+        let totals = vault_totals(&config).expect("totals");
+        let sum: u64 = sizes(&config).values().sum();
+        assert_eq!(totals.sources_bytes, sum);
+        assert!(totals.sources_bytes > 9_000, "{totals:?}");
+        assert!(
+            totals.database_file_bytes >= totals.sources_bytes,
+            "{totals:?}"
+        );
+    }
+
+    #[test]
+    fn vault_totals_count_a_non_empty_write_ahead_log() {
+        let (_dir, config) = seeded_vault();
+        // Keep a writer open so its WAL is not checkpointed away on close.
+        let writer = open_rw_db(&config.db_path()).expect("open_rw_db");
+        writer
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .expect("no autocheckpoint");
+        add_page(&config, 40, 1, &"wal bytes ".repeat(2000));
+        let wal = std::fs::metadata(config.db_path().with_extension("db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let totals = vault_totals(&config).expect("totals");
+        assert!(wal > 0, "test setup left no WAL");
+        assert!(totals.database_file_bytes >= wal, "{totals:?} wal {wal}");
+        drop(writer);
+    }
+
+    #[test]
+    fn empty_or_missing_vault_has_zero_sources_total() {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        assert_eq!(
+            vault_totals(&config).expect("missing"),
+            VaultTotals::default()
+        );
+        assert!(!config.db_path().exists(), "a read created the vault");
+
+        drop(open_rw_db(&config.db_path()).expect("open_rw_db"));
+        let totals = vault_totals(&config).expect("empty");
+        assert_eq!(totals.sources_bytes, 0);
     }
 
     #[test]
