@@ -49,6 +49,7 @@
     lastSqlResult: null,
     addSourceKind: "web",
     browserSearchSeq: 0,
+    totalsSeq: 0,
   };
 
   function el(id) {
@@ -67,6 +68,20 @@
   function formatNumber(n) {
     const num = Number(n || 0);
     return Number.isFinite(num) ? num.toLocaleString() : "0";
+  }
+
+  // Same rules as `ingest::format_bytes`: B, KB, MB, GB, base 1024, one decimal above bytes.
+  function formatBytes(n) {
+    const bytes = Math.max(0, Math.floor(Number(n || 0)));
+    if (!Number.isFinite(bytes) || bytes < 1024) return `${Number.isFinite(bytes) ? bytes : 0} B`;
+    const units = ["KB", "MB", "GB"];
+    let value = bytes / 1024;
+    let unit = 0;
+    while (value >= 1023.95 && unit + 1 < units.length) {
+      value /= 1024;
+      unit += 1;
+    }
+    return `${value.toFixed(1)} ${units[unit]}`;
   }
 
   function formatTimestamp(iso) {
@@ -534,10 +549,43 @@
       const sources = await fetchSources();
       renderSourcesKpis(sources);
       renderSourcesTable(sources);
+      void loadVaultTotals(sources);
     } catch (err) {
+      hideVaultTotals();
       if (tbody) {
-        tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">Failed to load sources: ${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">Failed to load sources: ${escapeHtml(err.message)}</td></tr>`;
       }
+    }
+  }
+
+  // Hide the total line and drop any /api/totals response still in flight.
+  function hideVaultTotals() {
+    state.totalsSeq += 1;
+    const line = el("sources-totals");
+    if (line) line.hidden = true;
+  }
+
+  // Vault total line under the Source table; hidden for an empty vault or a failed read.
+  // The Sources' sum comes from the listed sizes, so it always matches the Size column;
+  // /api/totals only adds the database file size. A slower, older response is dropped.
+  async function loadVaultTotals(sources) {
+    const line = el("sources-totals");
+    if (!line) return;
+    if (sources.length === 0) {
+      hideVaultTotals();
+      return;
+    }
+    const sourcesBytes = sources.reduce((acc, s) => acc + Number(s.size_bytes || 0), 0);
+    const seq = ++state.totalsSeq;
+    try {
+      const { database_file_bytes: fileBytes } = await apiRequest("/api/totals");
+      if (seq !== state.totalsSeq) return;
+      line.textContent = `Sources: ${formatBytes(sourcesBytes)} · database file: ${formatBytes(fileBytes)}`;
+      line.title = `${formatNumber(sourcesBytes)} bytes · ${formatNumber(fileBytes)} bytes`;
+      line.hidden = false;
+    } catch (_err) {
+      if (seq !== state.totalsSeq) return;
+      line.hidden = true;
     }
   }
 
@@ -736,7 +784,7 @@
     if (!tbody) return;
     if (!sources.length) {
       tbody.innerHTML =
-        '<tr><td colspan="7" class="empty-cell">No sources indexed yet. Click <strong>+ Add Source</strong> to index a website or local Markdown folder.</td></tr>';
+        '<tr><td colspan="8" class="empty-cell">No sources indexed yet. Click <strong>+ Add Source</strong> to index a website or local Markdown folder.</td></tr>';
       return;
     }
 
@@ -757,6 +805,7 @@
           <td data-label="Status">${renderStatusBadge(s.status)}</td>
           ${renderPagesCell(s)}
           <td class="num" data-label="Words">${formatNumber(s.total_words)}</td>
+          <td class="num" data-label="Size"><button type="button" class="pages-count-btn pages-count-active" data-action="size" data-id="${s.id}" data-name="${escapeHtml(s.name)}" title="${formatNumber(s.size_bytes)} bytes. Show the breakdown">${formatBytes(s.size_bytes)}</button></td>
           <td data-label="Last Synced">${renderTimeCellContent(s.last_synced_at)}</td>
           <td class="actions-col" data-label="Actions">
             <div class="action-group">
@@ -841,6 +890,35 @@
     if (action === "ask-delete") {
       const name = btn.getAttribute("data-name") || String(id);
       openConfirmDeleteModal(id, name);
+      return;
+    }
+
+    if (action === "size") {
+      await openSizeBreakdown(id, btn.getAttribute("data-name") || String(id));
+    }
+  }
+
+  // Source detail: the Source's size split into its four parts.
+  async function openSizeBreakdown(id, name) {
+    try {
+      const detail = await apiRequest(`/api/sources/${id}`);
+      const size = detail.size || {};
+      const parts = [
+        ["Page text", size.page_text],
+        ["Sections", size.sections],
+        ["Search index", size.search_index],
+        ["Last changes", size.last_changes],
+      ];
+      const row = (label, bytes, cls = "") =>
+        `<tr class="${cls}"><th scope="row">${label}</th><td class="num" title="${formatNumber(bytes || 0)} bytes">${formatBytes(bytes || 0)}</td></tr>`;
+      el("size-breakdown-name").textContent = detail.source?.name || name;
+      el("size-breakdown-body").innerHTML =
+        parts.map(([label, bytes]) => row(label, bytes)).join("") +
+        row("Total", detail.source?.size_bytes, "size-breakdown-total");
+      const dialog = el("size-breakdown-dialog");
+      if (dialog && typeof dialog.showModal === "function") dialog.showModal();
+    } catch (err) {
+      showToast(err.message, true);
     }
   }
 
@@ -1582,8 +1660,10 @@
     el("btn-cancel-confirm-delete").addEventListener("click", closeConfirmDeleteModal);
     el("btn-confirm-delete-source").addEventListener("click", () => void executePendingDelete());
 
+    el("btn-close-size-breakdown").addEventListener("click", () => el("size-breakdown-dialog").close());
+
     // Backdrop light-dismiss fallback for browsers without native `closedby="any"`
-    [el("add-source-dialog"), el("confirm-delete-dialog")].forEach((dlg) => {
+    [el("add-source-dialog"), el("confirm-delete-dialog"), el("size-breakdown-dialog")].forEach((dlg) => {
       if (!dlg) return;
       dlg.addEventListener("click", (event) => {
         if (event.target === dlg) {

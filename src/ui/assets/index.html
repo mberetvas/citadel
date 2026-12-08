@@ -22,7 +22,7 @@
             <path fill="var(--accent)" d="M128,71 A17,17 0 1 0 128,105 A17,17 0 1 0 128,71 Z"/>
           </svg>
           <span class="brand-name">Citadel</span>
-          <span id="app-version" class="version-pill">v0.6.0</span>
+          <span id="app-version" class="version-pill">v0.7.0</span>
         </a>
 
         <nav class="nav-tabs" aria-label="Primary views">
@@ -141,17 +141,19 @@
                   <th>Status</th>
                   <th class="num">Pages (active)</th>
                   <th class="num">Words</th>
+                  <th class="num">Size</th>
                   <th>Last Synced</th>
                   <th class="actions-col">Actions</th>
                 </tr>
               </thead>
               <tbody id="sources-tbody">
                 <tr>
-                  <td colspan="7" class="empty-cell">Loading sources&hellip;</td>
+                  <td colspan="8" class="empty-cell">Loading sources&hellip;</td>
                 </tr>
               </tbody>
             </table>
           </div>
+          <div id="sources-totals" class="pagination-bar muted-meta" hidden></div>
         </div>
       </section>
 
@@ -466,6 +468,25 @@
       <div class="modal-footer">
         <button type="button" id="btn-cancel-confirm-delete" class="btn btn-secondary">Cancel</button>
         <button type="button" id="btn-confirm-delete-source" class="btn btn-danger-solid">Remove Source</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="size-breakdown-dialog" class="modal modal-sm" closedby="any" aria-labelledby="size-breakdown-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="size-breakdown-title">Size of <span id="size-breakdown-name"></span></h2>
+        <button type="button" id="btn-close-size-breakdown" class="btn btn-ghost btn-sm btn-icon" aria-label="Close size breakdown">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18"></path>
+            <path d="m6 6 12 12"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <table class="size-breakdown">
+          <tbody id="size-breakdown-body"></tbody>
+        </table>
       </div>
     </div>
   </dialog>

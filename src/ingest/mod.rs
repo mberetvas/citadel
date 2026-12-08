@@ -5,6 +5,7 @@ pub mod normalize;
 pub(crate) mod persist;
 mod read;
 pub mod sections;
+mod size;
 pub mod web;
 
 use serde::{Deserialize, Serialize};
@@ -18,11 +19,14 @@ pub use normalize::{
 };
 pub use persist::SyncSummary;
 pub use read::{
-    all_sources, due_web_sources, find_source, list_pages, list_sources, show_source, PageListItem,
-    PageOrder, PageQuery, PageStatuses,
+    all_sources, due_web_sources, find_source, find_source_by_name, list_pages, list_sources,
+    list_sources_with_totals, show_source, vault_totals, PageListItem, PageOrder, PageQuery,
+    PageStatuses, SourceListing,
 };
 pub(crate) use read::{load_all_sources, load_source_by_id, load_source_by_name, read_vault};
 pub use sections::{split_sections, SectionChunk};
+pub(crate) use size::source_sizes;
+pub use size::{format_bytes, SourceSize, VaultTotals};
 
 pub(crate) const DEFAULT_MAX_PAGES: u32 = 500;
 pub(crate) const DEFAULT_MAX_DEPTH: u32 = 5;
@@ -94,6 +98,9 @@ pub struct SourceSummary {
     pub stale_pages: i64,
     pub error_pages: i64,
     pub total_words: i64,
+    /// Estimated bytes the Source stores, every Page counted (see [`SourceSize`]).
+    #[serde(default)]
+    pub size_bytes: u64,
 }
 
 /// A single row from `sync_runs`.
@@ -116,6 +123,9 @@ pub struct SyncRunRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceDetail {
     pub source: SourceSummary,
+    /// The four parts of the Source's size in bytes; they add up to `source.size_bytes`.
+    #[serde(default)]
+    pub size: SourceSize,
     pub sync_runs: Vec<SyncRunRecord>,
     pub issue_pages: Vec<PageListItem>,
 }

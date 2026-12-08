@@ -76,3 +76,13 @@ fn readme_prebuilt_install_works_on_a_fresh_mac() {
         "README must show the Linux checksum command"
     );
 }
+
+#[test]
+fn readme_install_line_names_the_crate_version() {
+    let readme = read_repo_file("README.md");
+    let line = format!("V=v{}", env!("CARGO_PKG_VERSION"));
+    assert!(
+        readme.contains(&line),
+        "README.md must install the current release with {line:?} (Release Process step 1)"
+    );
+}

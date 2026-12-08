@@ -1759,6 +1759,7 @@ h4 {
   touch-action: manipulation;
   text-decoration: underline dotted var(--border-strong);
   text-underline-offset: 3px;
+  white-space: nowrap;
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
@@ -1964,4 +1965,29 @@ h4 {
     animation: none !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Source size breakdown dialog */
+.size-breakdown {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.size-breakdown th,
+.size-breakdown td {
+  padding: 6px 0;
+  text-align: left;
+  font-weight: 400;
+}
+
+.size-breakdown td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-family: var(--font-mono);
+}
+
+.size-breakdown-total th,
+.size-breakdown-total td {
+  border-top: 1px solid var(--border);
+  font-weight: 600;
 }

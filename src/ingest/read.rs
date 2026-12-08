@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use rusqlite::{params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, ToSql};
 use serde::{Deserialize, Serialize};
 
+use super::size::{database_file_bytes, VaultTotals};
 use super::{
-    SourceDetail, SourceKind, SourceRecord, SourceSummary, SyncRunRecord, DEFAULT_MAX_DEPTH,
-    DEFAULT_MAX_PAGES,
+    source_sizes, SourceDetail, SourceKind, SourceRecord, SourceSize, SourceSummary, SyncRunRecord,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES,
 };
 use crate::config::VaultConfig;
 use crate::db::DEFAULT_QUERY_TIMEOUT_MS;
@@ -238,9 +239,64 @@ fn map_page_list_item(row: &Row<'_>) -> rusqlite::Result<PageListItem> {
     })
 }
 
+/// The Source list and the vault storage totals, read together so they agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceListing {
+    pub sources: Vec<SourceSummary>,
+    /// `sources_bytes` is the sum of the listed `size_bytes`.
+    pub totals: VaultTotals,
+}
+
 /// List all Sources with live Page and word counts from `v_sources`, by name.
 pub fn list_sources(config: &VaultConfig) -> Result<Vec<SourceSummary>> {
-    read_vault(config, || Ok(Vec::new()), select_source_summaries)
+    Ok(list_sources_with_totals(config)?.sources)
+}
+
+/// Vault storage totals: the sum of all Source sizes and the database file size.
+/// A missing vault has zero totals. Reads only the sizes, not the Source list; the sum
+/// equals the sum of the listed `size_bytes`, since both come from [`source_sizes`].
+pub fn vault_totals(config: &VaultConfig) -> Result<VaultTotals> {
+    let db_path = config.db_path();
+    read_vault(
+        config,
+        || Ok(VaultTotals::default()),
+        |conn| {
+            Ok(VaultTotals {
+                sources_bytes: size_or_zero(source_sizes(conn))
+                    .values()
+                    .map(SourceSize::total)
+                    .sum(),
+                database_file_bytes: database_file_bytes(&db_path),
+            })
+        },
+    )
+}
+
+/// The Source list and its storage totals from one vault read. When the sizes cannot be
+/// read (an error or the read timeout), every size and the Sources' sum read as 0 and a
+/// warning goes to the log; the list itself still returns.
+pub fn list_sources_with_totals(config: &VaultConfig) -> Result<SourceListing> {
+    let db_path = config.db_path();
+    read_vault(
+        config,
+        || {
+            Ok(SourceListing {
+                sources: Vec::new(),
+                totals: VaultTotals::default(),
+            })
+        },
+        |conn| {
+            let sources = select_source_summaries(conn)?;
+            let sources_bytes = sources.iter().map(|s| s.size_bytes).sum();
+            Ok(SourceListing {
+                sources,
+                totals: VaultTotals {
+                    sources_bytes,
+                    database_file_bytes: database_file_bytes(&db_path),
+                },
+            })
+        },
+    )
 }
 
 fn select_source_summaries(conn: &Connection) -> Result<Vec<SourceSummary>> {
@@ -249,10 +305,24 @@ fn select_source_summaries(conn: &Connection) -> Result<Vec<SourceSummary>> {
          FROM v_sources ORDER BY name ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
+    let mut summaries = stmt
         .query_map([], map_source_summary)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    // Sizes last: a size read that times out leaves the connection interrupted.
+    let sizes = size_or_zero(source_sizes(conn));
+    for summary in &mut summaries {
+        summary.size_bytes = sizes.get(&summary.id).map_or(0, SourceSize::total);
+    }
+    Ok(summaries)
+}
+
+/// A size reading, or its default (zero) after logging why it failed. Sizes are an
+/// estimate next to the data; they must not take the Source list or detail down.
+fn size_or_zero<T: Default>(reading: Result<T>) -> T {
+    reading.unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "could not read Source storage sizes; showing 0");
+        T::default()
+    })
 }
 
 /// One Source by name, with its last 10 Sync runs and its Stale and Error pages.
@@ -271,11 +341,10 @@ fn select_source_detail(conn: &Connection, name: &str) -> Result<SourceDetail> {
         "SELECT {SOURCE_COLUMNS}, active_pages, stale_pages, error_pages, total_words
          FROM v_sources WHERE name = ?1"
     );
-    let source = conn
+    let mut source = conn
         .query_row(&sql, [name], map_source_summary)
         .optional()?
         .ok_or_else(not_found)?;
-
     let mut runs_stmt = conn.prepare(
         "SELECT id, source_id, started_at, finished_at, status,
                 pages_added, pages_updated, pages_unchanged, pages_stale, pages_failed, error_message
@@ -313,8 +382,16 @@ fn select_source_detail(conn: &Connection, name: &str) -> Result<SourceDetail> {
         },
     )?;
 
+    // Sizes last: a size read that times out leaves the connection interrupted.
+    // The index share needs the vault-wide weights, so this costs the same scan as `list`.
+    let size = size_or_zero(source_sizes(conn))
+        .remove(&source.id)
+        .unwrap_or_default();
+    source.size_bytes = size.total();
+
     Ok(SourceDetail {
         source,
+        size,
         sync_runs,
         issue_pages,
     })
@@ -334,6 +411,15 @@ pub fn find_source(config: &VaultConfig, key: &str) -> Result<SourceRecord> {
             }
             select_one_source(conn, "name = ?1", key)?.ok_or_else(not_found)
         },
+    )
+}
+
+/// One Source by its exact name, without counts or sizes.
+pub fn find_source_by_name(config: &VaultConfig, name: &str) -> Result<SourceRecord> {
+    read_vault(
+        config,
+        || Err(VaultError::NotFound(format!("source '{name}' not found"))),
+        |conn| load_source_by_name(conn, name),
     )
 }
 
@@ -500,6 +586,7 @@ fn map_source_summary(row: &Row<'_>) -> rusqlite::Result<SourceSummary> {
         stale_pages: row.get("stale_pages")?,
         error_pages: row.get("error_pages")?,
         total_words: row.get("total_words")?,
+        size_bytes: 0,
     })
 }
 
@@ -838,6 +925,254 @@ mod tests {
         assert!(!config.db_path().exists(), "a read created the vault");
     }
 
+    fn sizes(config: &VaultConfig) -> std::collections::BTreeMap<String, u64> {
+        list_sources(config)
+            .expect("list")
+            .into_iter()
+            .map(|s| (s.name, s.size_bytes))
+            .collect()
+    }
+
+    #[test]
+    fn a_source_without_pages_has_size_zero() {
+        let (_dir, config) = seeded_vault();
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute(
+            "INSERT INTO sources (name, kind, origin) VALUES ('gamma', 'web', 'https://g.example.com/')",
+            [],
+        )
+        .expect("insert gamma");
+        drop(conn);
+
+        let sizes = sizes(&config);
+        assert_eq!(sizes["gamma"], 0);
+        assert!(sizes["alpha"] > 0, "{sizes:?}");
+        assert!(sizes["beta"] > 0, "{sizes:?}");
+    }
+
+    #[test]
+    fn an_empty_vault_lists_no_sources() {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        drop(open_rw_db(&config.db_path()).expect("open_rw_db"));
+        assert!(list_sources(&config).expect("list").is_empty());
+    }
+
+    #[test]
+    fn stale_and_error_pages_count_toward_the_size() {
+        let (_dir, config) = seeded_vault();
+        let before = sizes(&config)["alpha"];
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute(
+            "DELETE FROM pages WHERE source_id = 1 AND status IN ('stale', 'error')",
+            [],
+        )
+        .expect("drop issue pages");
+        drop(conn);
+        let after = sizes(&config)["alpha"];
+        // The two issue pages hold well over 60 bytes of uri, title and body text.
+        assert!(before >= after + 60, "before {before}, after {after}");
+    }
+
+    /// Store a Page with one Section and one last change, each holding `body`.
+    fn add_page(config: &VaultConfig, id: i64, source_id: i64, body: &str) {
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute(
+            "INSERT INTO pages (id, source_id, uri, title, content_md, content_hash)
+             VALUES (?1, ?2, 'page-' || ?1, 'Page', ?3, 'h' || ?1)",
+            rusqlite::params![id, source_id, body],
+        )
+        .expect("insert page");
+        conn.execute(
+            "INSERT INTO sections (page_id, source_id, ordinal, heading, heading_path, content_md)
+             VALUES (?1, ?2, 0, 'Intro', 'Intro', ?3)",
+            rusqlite::params![id, source_id, body],
+        )
+        .expect("insert section");
+        conn.execute(
+            "INSERT INTO page_revisions (page_id, previous_hash, new_hash, unified_diff)
+             VALUES (?1, 'h0', 'h' || ?1, ?2)",
+            rusqlite::params![id, body],
+        )
+        .expect("insert revision");
+    }
+
+    /// `a` and `b` differ by at most 5 % of `a`. The search index share is an
+    /// estimate: it follows the index's total size, which every write moves a little.
+    fn close(a: u64, b: u64) -> bool {
+        a.abs_diff(b) * 20 <= a
+    }
+
+    #[test]
+    fn adding_pages_raises_that_source_and_leaves_others_alone() {
+        let (_dir, config) = seeded_vault();
+        add_page(
+            &config,
+            40,
+            1,
+            &"Install the vault with cargo. ".repeat(300),
+        );
+        let before = sizes(&config);
+        let body = "Tokio runtime notes and scheduler. ".repeat(300);
+        add_page(&config, 50, 2, &body);
+        let after = sizes(&config);
+
+        // Page text, its section and its last change: three copies of the body at least.
+        let grown = after["beta"] - before["beta"];
+        assert!(grown >= 3 * body.len() as u64, "beta grew by {grown}");
+        assert!(
+            close(before["alpha"], after["alpha"]),
+            "{before:?} -> {after:?}"
+        );
+    }
+
+    #[test]
+    fn removing_a_source_lowers_the_sum_by_its_size() {
+        let (_dir, config) = seeded_vault();
+        add_page(
+            &config,
+            40,
+            1,
+            &"Install the vault with cargo. ".repeat(300),
+        );
+        add_page(
+            &config,
+            50,
+            2,
+            &"Tokio runtime notes and scheduler. ".repeat(300),
+        );
+        let before = sizes(&config);
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute("DELETE FROM sources WHERE name = 'alpha'", [])
+            .expect("remove alpha");
+        drop(conn);
+        let after = sizes(&config);
+
+        let sum_before: u64 = before.values().sum();
+        let sum_after: u64 = after.values().sum();
+        assert!(!after.contains_key("alpha"));
+        // The stored parts leave with the Source. The FTS5 index keeps delete markers
+        // until a merge, so the remaining Sources' index share takes up a little of it.
+        let freed = sum_before - sum_after;
+        assert!(
+            freed <= before["alpha"] && freed * 10 >= before["alpha"] * 8,
+            "{before:?} -> {after:?}"
+        );
+    }
+
+    #[test]
+    fn vault_totals_sum_the_sources_and_measure_the_file() {
+        let (_dir, config) = seeded_vault();
+        add_page(
+            &config,
+            40,
+            1,
+            &"Install the vault with cargo. ".repeat(300),
+        );
+        let totals = vault_totals(&config).expect("totals");
+        let sum: u64 = sizes(&config).values().sum();
+        assert_eq!(totals.sources_bytes, sum);
+        assert!(totals.sources_bytes > 9_000, "{totals:?}");
+        assert!(
+            totals.database_file_bytes >= totals.sources_bytes,
+            "{totals:?}"
+        );
+    }
+
+    #[test]
+    fn vault_totals_count_a_non_empty_write_ahead_log() {
+        let (_dir, config) = seeded_vault();
+        // Keep a writer open so its WAL is not checkpointed away on close.
+        let writer = open_rw_db(&config.db_path()).expect("open_rw_db");
+        writer
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .expect("no autocheckpoint");
+        add_page(&config, 40, 1, &"wal bytes ".repeat(2000));
+        let wal = std::fs::metadata(config.db_path().with_extension("db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let totals = vault_totals(&config).expect("totals");
+        assert!(wal > 0, "test setup left no WAL");
+        assert!(totals.database_file_bytes >= wal, "{totals:?} wal {wal}");
+        drop(writer);
+    }
+
+    #[test]
+    fn listing_totals_sum_the_listed_sizes() {
+        let (_dir, config) = seeded_vault();
+        add_page(&config, 40, 1, &"Install the vault with cargo. ".repeat(50));
+        let listing = list_sources_with_totals(&config).expect("listing");
+        let listed: u64 = listing.sources.iter().map(|s| s.size_bytes).sum();
+        assert_eq!(listing.sources.len(), 2);
+        assert_eq!(listing.totals.sources_bytes, listed);
+        assert!(listed > 1_500, "{listing:?}");
+        assert!(listing.totals.database_file_bytes >= listed, "{listing:?}");
+    }
+
+    #[test]
+    fn finds_a_source_by_exact_name_only() {
+        let (_dir, config) = seeded_vault();
+        assert_eq!(find_source_by_name(&config, "beta").expect("beta").id, 2);
+        assert!(matches!(
+            find_source_by_name(&config, "2"),
+            Err(VaultError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_failing_size_reading_does_not_fail_the_list_or_the_detail() {
+        let (_dir, config) = seeded_vault();
+        // Break only what the size reading needs: one search index's stored blocks.
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute_batch("DROP TABLE pages_fts_data;")
+            .expect("drop index blocks");
+        drop(conn);
+
+        let listed = list_sources(&config).expect("list without sizes");
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|s| s.size_bytes == 0), "{listed:?}");
+        let totals = vault_totals(&config).expect("totals without sizes");
+        assert_eq!(totals.sources_bytes, 0);
+        assert!(totals.database_file_bytes > 0, "{totals:?}");
+        let detail = show_source(&config, "alpha").expect("show without sizes");
+        assert_eq!(detail.size, SourceSize::default());
+        assert_eq!(detail.issue_pages.len(), 2);
+    }
+
+    #[test]
+    fn database_file_size_is_what_the_vault_file_and_its_log_hold_on_disk() {
+        let (_dir, config) = seeded_vault();
+        // Keep a writer open so new pages live only in the WAL, not yet in vault.db.
+        let writer = open_rw_db(&config.db_path()).expect("open_rw_db");
+        writer
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .expect("no autocheckpoint");
+        add_page(&config, 40, 1, &"wal bytes ".repeat(20_000));
+        let totals = vault_totals(&config).expect("totals");
+        let on_disk = |ext: &str| {
+            std::fs::metadata(config.db_path().with_extension(ext)).map_or(0, |m| m.len())
+        };
+        let wal = on_disk("db-wal");
+        assert!(wal > 0, "test setup left no WAL");
+        assert_eq!(totals.database_file_bytes, on_disk("db") + wal);
+        drop(writer);
+    }
+
+    #[test]
+    fn empty_or_missing_vault_has_zero_sources_total() {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        assert_eq!(
+            vault_totals(&config).expect("missing"),
+            VaultTotals::default()
+        );
+        assert!(!config.db_path().exists(), "a read created the vault");
+
+        drop(open_rw_db(&config.db_path()).expect("open_rw_db"));
+        let totals = vault_totals(&config).expect("empty");
+        assert_eq!(totals.sources_bytes, 0);
+    }
+
     #[test]
     fn finds_sources_by_id_then_name() {
         let (_dir, config) = seeded_vault();
@@ -869,6 +1204,52 @@ mod tests {
             ]
         );
         assert_eq!(detail.issue_pages[0].http_status, Some(404));
+    }
+
+    #[test]
+    fn source_detail_splits_the_size_into_four_parts_in_bytes() {
+        let (_dir, config) = seeded_vault();
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute(
+            "INSERT INTO sources (id, name, kind, origin) VALUES (3, 'gamma', 'local', '/tmp/gamma')",
+            [],
+        )
+        .expect("insert gamma");
+        drop(conn);
+        // uri 'page-60' (7) + title 'Page' (4) + body (11) = 22;
+        // heading 'Intro' (5) + heading path 'Intro' (5) + body (11) = 21; diff = body (11).
+        add_page(&config, 60, 3, "hello world");
+
+        let size = show_source(&config, "gamma").expect("show gamma").size;
+        assert_eq!(size.page_text, 22);
+        assert_eq!(size.sections, 21);
+        assert_eq!(size.last_changes, 11);
+        assert!(size.search_index > 0, "{size:?}");
+    }
+
+    #[test]
+    fn source_detail_parts_add_up_to_the_listed_size() {
+        let (_dir, config) = seeded_vault();
+        add_page(&config, 40, 1, &"Install the vault with cargo. ".repeat(50));
+        let listed = sizes(&config);
+        for name in ["alpha", "beta"] {
+            let detail = show_source(&config, name).expect("show");
+            assert_eq!(
+                detail.size.total(),
+                listed[name],
+                "{name}: {:?}",
+                detail.size
+            );
+            assert_eq!(detail.source.size_bytes, listed[name], "{name}");
+        }
+    }
+
+    #[test]
+    fn source_without_stored_changes_has_zero_last_changes() {
+        let (_dir, config) = seeded_vault();
+        let size = show_source(&config, "alpha").expect("show alpha").size;
+        assert_eq!(size.last_changes, 0);
+        assert!(size.page_text > 0 && size.search_index > 0, "{size:?}");
     }
 
     #[test]

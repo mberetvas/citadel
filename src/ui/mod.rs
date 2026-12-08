@@ -6,7 +6,7 @@ use axum::extract::{Path, Request};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rust_embed::RustEmbed;
 use serde_json::json;
@@ -60,11 +60,15 @@ fn build_ui_routes(state: UiState) -> Router {
     Router::new()
         .route("/api/health", get(api::health))
         .route("/api/version", get(api::get_version))
+        .route("/api/totals", get(api::vault_totals))
         .route(
             "/api/sources",
             get(api::list_sources).post(api::create_source),
         )
-        .route("/api/sources/{id}", delete(api::delete_source))
+        .route(
+            "/api/sources/{id}",
+            get(api::get_source).delete(api::delete_source),
+        )
         .route("/api/sources/{id}/sync", post(api::sync_source))
         .route("/api/sources/{id}/pages", get(api::list_source_pages))
         .route("/api/pages", get(api::list_pages))
@@ -245,6 +249,36 @@ mod tests {
     use crate::db::open_rw_db;
 
     #[tokio::test]
+    async fn totals_endpoint_returns_sources_and_file_bytes() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let config = VaultConfig::new(vault_dir.path());
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, kind, origin) VALUES (1, 'docs', 'local', '/tmp/docs');
+             INSERT INTO pages (source_id, uri, title, content_md, content_hash)
+             VALUES (1, 'a.md', 'A', 'Alpha notes about the vault.', 'h1');",
+        )
+        .expect("seed");
+        drop(conn);
+
+        let resp = build_router(config)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/totals")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        let totals: Value = serde_json::from_slice(&body).expect("json");
+        let sources = totals["sources_bytes"].as_u64().expect("sources bytes");
+        let file = totals["database_file_bytes"].as_u64().expect("file bytes");
+        assert!(sources > 0 && file >= sources, "{totals}");
+    }
+
+    #[tokio::test]
     async fn create_source_rejects_private_origin() {
         let vault_dir = tempdir().expect("vault tempdir");
         let app = build_router(VaultConfig::new(vault_dir.path()));
@@ -410,6 +444,31 @@ mod tests {
         assert_eq!(sources_arr.len(), 1);
         assert_eq!(sources_arr[0]["id"], source_id);
         assert_eq!(sources_arr[0]["active_pages"], 1);
+        let size = sources_arr[0]["size_bytes"]
+            .as_u64()
+            .expect("exact size in bytes");
+        assert!(size > 0, "{sources}");
+
+        // 3b. GET /api/sources/{id}: the Source detail with its size in four parts
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/sources/{source_id}"))
+                    .body(Body::empty())
+                    .expect("build source detail request"),
+            )
+            .await
+            .expect("source detail response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let detail = read_json_body(resp).await;
+        assert_eq!(detail["source"]["name"], "local-guide");
+        let parts: u64 = ["page_text", "sections", "search_index", "last_changes"]
+            .iter()
+            .map(|key| detail["size"][key].as_u64().expect("exact part in bytes"))
+            .sum();
+        assert_eq!(parts, size, "{detail}");
 
         // 4. GET /api/sources/{id}/pages (with status and q filter)
         let resp = app
@@ -977,6 +1036,19 @@ mod tests {
             "error_message",
             "status === \"error\"",
         ] {
+            assert!(app_js.contains(expected), "app.js missing `{expected}`");
+        }
+    }
+
+    #[tokio::test]
+    async fn ui_assets_drop_superseded_or_failed_vault_totals() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let app = build_router(VaultConfig::new(vault_dir.path()));
+
+        let app_js = get_asset_text(&app, "/app.js").await;
+        // A slower, older /api/totals response cannot overwrite a newer one, and a
+        // failed Source list hides the total line instead of leaving the old one.
+        for expected in ["totalsSeq", "hideVaultTotals"] {
             assert!(app_js.contains(expected), "app.js missing `{expected}`");
         }
     }
