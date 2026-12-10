@@ -77,12 +77,22 @@ fn readme_prebuilt_install_works_on_a_fresh_mac() {
     );
 }
 
+/// The prebuilt install resolves the latest release itself, so a release never leaves the
+/// README pointing at an old version.
 #[test]
-fn readme_install_line_names_the_crate_version() {
+fn readme_install_resolves_the_latest_release() {
     let readme = read_repo_file("README.md");
-    let line = format!("V=v{}", env!("CARGO_PKG_VERSION"));
     assert!(
-        readme.contains(&line),
-        "README.md must install the current release with {line:?} (Release Process step 1)"
+        readme.contains(
+            "V=$(curl -fsSLo /dev/null -w '%{url_effective}' \
+             https://github.com/mberetvas/citadel/releases/latest)"
+        ),
+        "README.md must look up the latest release tag"
+    );
+    assert!(
+        !readme
+            .lines()
+            .any(|line| line.trim_start().starts_with("V=v")),
+        "README.md must not hard-code a release tag"
     );
 }

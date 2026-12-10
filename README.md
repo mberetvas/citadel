@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/mberetvas/citadel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/mberetvas/citadel/ci.yml?branch=main&label=CI" alt="CI status" /></a>
-  <a href="https://github.com/mberetvas/citadel/releases/latest"><img src="https://img.shields.io/github/v/release/mberetvas/citadel" alt="Latest release" /></a>
+  <a href="https://github.com/mberetvas/citadel/releases/latest"><img src="https://img.shields.io/github/v/release/mberetvas/citadel?sort=semver&label=release" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/mberetvas/citadel" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="Platforms: macOS and Linux" />
 </p>
@@ -102,7 +102,8 @@ citadel daemon install
 Every [GitHub Release](https://github.com/mberetvas/citadel/releases) ships a `citadel` binary built with the default features (including `chrome`) for macOS (Apple Silicon `aarch64-apple-darwin`, Intel `x86_64-apple-darwin`) and Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`; glibc 2.35+), plus a `checksums.sha256` manifest. No Rust toolchain needed:
 
 ```bash
-V=v0.8.0                  # release tag
+V=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/mberetvas/citadel/releases/latest)
+V=${V##*/}                # latest release tag, e.g. v0.8.0 (or set one yourself)
 T=aarch64-apple-darwin    # your target, from the list above
 curl -LO https://github.com/mberetvas/citadel/releases/download/$V/citadel-$V-$T.tar.gz
 curl -LO https://github.com/mberetvas/citadel/releases/download/$V/checksums.sha256
