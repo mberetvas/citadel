@@ -72,6 +72,9 @@ pub(crate) struct SyncPages {
     pub warnings: Vec<String>,
     /// The driver's own report of the write, e.g. the web `web_sync_summary` line.
     pub on_written: Option<OnWritten>,
+    /// Set when the crawl stopped before it finished (it stalled): the pages are still written,
+    /// but the Sync fails with this message and does not count as a completed Sync.
+    pub stopped_early: Option<String>,
 }
 
 impl std::fmt::Debug for SyncPages {
@@ -80,6 +83,7 @@ impl std::fmt::Debug for SyncPages {
             .field("outcomes", &self.outcomes.len())
             .field("missing_policy", &self.missing_policy)
             .field("warnings", &self.warnings)
+            .field("stopped_early", &self.stopped_early)
             .finish_non_exhaustive()
     }
 }
@@ -91,6 +95,7 @@ impl SyncPages {
             missing_policy,
             warnings: Vec::new(),
             on_written: None,
+            stopped_early: None,
         }
     }
 }

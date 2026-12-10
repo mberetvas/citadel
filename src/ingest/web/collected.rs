@@ -54,6 +54,31 @@ pub(crate) struct PageCounts {
     pub redirect_source_results: usize,
     /// Whether the Sync is a Cut-off Sync. Decided only when it has results to write.
     pub cut_off: bool,
+    /// Whether a crawl stalled (no page finished for the stall limit) and was stopped.
+    pub stalled: bool,
+}
+
+/// How the crawls of a Sync ended, which decides what happens to stored pages they did not see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CrawlEnd {
+    /// Every crawl ran to its end within the page budget.
+    Complete,
+    /// The page budget ran out (a Cut-off Sync).
+    CutOff,
+    /// A crawl stalled and was stopped before it finished.
+    Stalled,
+}
+
+/// What [`write_pages`](crate::ingest::persist::write_pages) does with stored pages a Sync did
+/// not see. `prune` deletes them after a full crawl or a cut-off one; a stalled crawl stopped
+/// before reaching them, so it never retires a page.
+pub(super) fn missing_page_policy(end: CrawlEnd, prune: bool) -> MissingPagePolicy {
+    match (end, prune) {
+        (CrawlEnd::Stalled, _) => MissingPagePolicy::Preserve,
+        (_, true) => MissingPagePolicy::Prune,
+        (CrawlEnd::CutOff, false) => MissingPagePolicy::Preserve,
+        (CrawlEnd::Complete, false) => MissingPagePolicy::MarkStale,
+    }
 }
 
 /// What the next later crawl may do.
@@ -73,6 +98,8 @@ pub(super) struct Collected {
     pub outcomes: Vec<PageIngestOutcome>,
     pub missing_policy: MissingPagePolicy,
     pub warnings: Vec<String>,
+    /// Set when a crawl stalled: the Sync writes the pages, then fails with this message.
+    pub stopped_early: Option<String>,
 }
 
 /// The Collected pages of one web Sync. Hand it the first crawl's pages, then each later
@@ -144,6 +171,17 @@ impl<'a> CollectedPages<'a> {
         self.visited.documents.insert(document_key(seed));
     }
 
+    /// Record that a crawl stalled and was stopped: start no more crawls, keep the pages so far,
+    /// and retire no stored page (see [`missing_page_policy`]).
+    pub(super) fn mark_stalled(&mut self) {
+        self.counts.stalled = true;
+    }
+
+    /// Whether a crawl stalled.
+    pub(super) fn stalled(&self) -> bool {
+        self.counts.stalled
+    }
+
     /// The counts so far, for the summary line of a Sync whose crawl failed.
     pub(super) fn counts(&self) -> &PageCounts {
         &self.counts
@@ -184,13 +222,14 @@ impl<'a> CollectedPages<'a> {
             outcomes.len() - self.counts.redirect_source_results,
             max_pages,
         );
-        let missing_policy = if prune {
-            MissingPagePolicy::Prune
+        let end = if self.counts.stalled {
+            CrawlEnd::Stalled
         } else if self.counts.cut_off {
-            MissingPagePolicy::Preserve
+            CrawlEnd::CutOff
         } else {
-            MissingPagePolicy::MarkStale
+            CrawlEnd::Complete
         };
+        let missing_policy = missing_page_policy(end, prune);
         let warnings = budget_warning(&self.counts, &self.redirect_examples, max_pages)
             .into_iter()
             .collect();
@@ -198,6 +237,7 @@ impl<'a> CollectedPages<'a> {
             outcomes,
             missing_policy,
             warnings,
+            stopped_early: None,
         };
         (Ok(collected), self.counts)
     }
@@ -310,7 +350,10 @@ fn build_page_outcomes(
         // failed (a maintenance page, say), that row is marked `error` instead, keeping its
         // content, but no row is inserted for it.
         let status_u16 = page.status_code.as_u16();
-        let is_transport = status_u16 == 0 || status_u16 >= 520 || page.error_status.is_some();
+        let is_transport = status_u16 == 0
+            || status_u16 >= 520
+            || page.error_status.is_some()
+            || page.content_truncated;
         if requested != canonical_url {
             if fetched_ok(page) {
                 outcomes.push(PageIngestOutcome::Retired {
@@ -414,9 +457,12 @@ fn redirected_out_of_scope(page: &Page, scope: &WebScope) -> bool {
 }
 
 /// A page whose fetch failed: an HTTP error status, no status at all, or a transport error.
+/// A page whose fetch failed: an error status, a transport error, or a body spider cut off (a
+/// stalled stream, a stream error or a short Content-Length; issue #38). Storing a cut-off body
+/// would replace a good copy with half a page.
 fn page_failed(page: &Page) -> bool {
     let status = page.status_code.as_u16();
-    status >= 400 || status == 0 || page.error_status.is_some()
+    status >= 400 || status == 0 || page.error_status.is_some() || page.content_truncated
 }
 
 /// A page that fetched cleanly with text content.
@@ -665,6 +711,9 @@ fn markdown_twin_urls(url: &Url) -> Vec<Url> {
 }
 
 fn format_page_error(page: &Page, status_u16: u16) -> String {
+    if page.content_truncated && (1..400).contains(&status_u16) {
+        return format!("HTTP {status_u16}: page body was cut off; any earlier copy was kept");
+    }
     let reason = page.status_code.canonical_reason().unwrap_or("Error");
     match page.error_status.as_deref() {
         Some(err) if !err.trim().is_empty() => {
@@ -1213,6 +1262,99 @@ mod tests {
         let mut collected = CollectedPages::new(&scope, max_pages);
         collected.add_first_crawl(pages, lost);
         collected.finish(prune)
+    }
+
+    /// Issue #37: what happens to stored pages a Sync did not see, for every way a crawl ends.
+    /// A crawl that stopped early never retires a page, even with `--prune`.
+    #[test]
+    fn missing_page_policy_for_every_crawl_end() {
+        use super::{missing_page_policy, CrawlEnd};
+        use MissingPagePolicy::{MarkStale, Preserve, Prune};
+
+        for (end, prune, want) in [
+            (CrawlEnd::Complete, false, MarkStale),
+            (CrawlEnd::Complete, true, Prune),
+            (CrawlEnd::CutOff, false, Preserve),
+            (CrawlEnd::CutOff, true, Prune),
+            (CrawlEnd::Stalled, false, Preserve),
+            (CrawlEnd::Stalled, true, Preserve),
+        ] {
+            assert_eq!(
+                missing_page_policy(end, prune),
+                want,
+                "{end:?}, prune={prune}"
+            );
+        }
+    }
+
+    /// A stalled crawl's finished pages are kept and nothing else is retired, even with `--prune`.
+    #[test]
+    fn stalled_crawl_keeps_its_pages_and_preserves_the_rest() {
+        let scope = scope();
+        let mut collected = CollectedPages::new(&scope, 100);
+        collected.add_first_crawl(vec![page("https://docs.example/docs/done")], 0);
+        collected.mark_stalled();
+
+        let (result, _) = collected.finish(true);
+
+        let collected = result.expect("the finished page is kept");
+        assert_eq!(
+            results(&collected),
+            [("ready", "https://docs.example/docs/done")]
+        );
+        assert_eq!(collected.missing_policy, MissingPagePolicy::Preserve);
+    }
+
+    /// Issue #38: spider returns what arrived when a body stalls, errors or is shorter than its
+    /// Content-Length, and flags it. Such a page must fail, so the stored copy is kept.
+    #[test]
+    fn truncated_page_fails_instead_of_being_stored() {
+        let mut cut_off = typed_page(
+            "https://docs.example/docs/cut",
+            "text/html",
+            "<html><head><title>Cut</title></head><body><p>First half",
+        );
+        cut_off.content_truncated = true;
+
+        let (result, counts) = first_crawl(
+            vec![page("https://docs.example/docs/whole"), cut_off],
+            0,
+            100,
+            false,
+        );
+
+        let collected = result.expect("the whole page is stored");
+        assert_eq!(
+            results(&collected),
+            [
+                ("ready", "https://docs.example/docs/whole"),
+                ("failed", "https://docs.example/docs/cut"),
+            ]
+        );
+        let message = collected
+            .outcomes
+            .iter()
+            .find_map(|outcome| match outcome {
+                PageIngestOutcome::Failed { error_message, .. } => Some(error_message.as_str()),
+                _ => None,
+            })
+            .expect("failed outcome");
+        assert_eq!(
+            message,
+            "HTTP 200: page body was cut off; any earlier copy was kept"
+        );
+        assert_eq!(counts.results_failed, 1);
+    }
+
+    /// A Sync whose every page was cut off fails, like one whose every page failed to load.
+    #[test]
+    fn sync_of_only_truncated_pages_fails() {
+        let mut cut_off = page("https://docs.example/docs/cut");
+        cut_off.content_truncated = true;
+
+        let (result, _) = first_crawl(vec![cut_off], 0, 100, false);
+
+        assert!(result.is_err(), "nothing must be stored");
     }
 
     #[test]

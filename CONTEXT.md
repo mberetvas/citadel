@@ -39,6 +39,10 @@ _Avoid_: lock, lease, in-flight
 **Cut-off Sync**:
 A Sync whose first crawl used up the page budget (`max_pages`), or that collected as many distinct storable pages as the budget, or recorded as many results. A result is a stored Page, an Error page, or a copy merged into another Page (a Markdown twin or Canonical duplicate). Pages count whether or not they were stored.
 
+**Stalled Sync**:
+A Sync whose crawl was stopped because no page finished for 5 minutes. It writes the Pages it finished, leaves unvisited Pages as they were (even with `--prune`), and is recorded as failed.
+_Avoid_: hung sync, timed-out sync
+
 ### Daemon
 
 **Supervised daemon**:
@@ -69,4 +73,4 @@ Another URL of a collected document: a redirect source, or a `/` or `/index` var
 _Avoid_: duplicate URL
 
 **Error page**:
-A Page whose latest fetch or parse failed.
+A Page whose latest fetch or parse failed, including a body that was cut off (truncated). It keeps its last good content.

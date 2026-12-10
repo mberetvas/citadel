@@ -154,10 +154,20 @@ fn finish(
     };
     let db_path = lifecycle.config.db_path();
     lifecycle.probe.at(Stage::Finishing);
+    // A crawl that stopped early is written and its run closed in the same transaction, so the
+    // failure it returns is already recorded.
+    let mut run_closed = false;
     let (result, conn) = match open_rw_db(&db_path) {
         Ok(mut conn) => {
-            let result =
-                pages.and_then(|pages| write(lifecycle, &mut conn, source, run, pages, report));
+            let result = pages
+                .and_then(|pages| write(lifecycle, &mut conn, source, run, pages, report))
+                .and_then(|written| match written {
+                    Written::Synced(summary) => Ok(summary),
+                    Written::Stopped(message) => {
+                        run_closed = true;
+                        Err(VaultError::Other(message))
+                    }
+                });
             (result, Some(conn))
         }
         Err(open_err) => {
@@ -178,7 +188,7 @@ fn finish(
     };
     match conn {
         Some(conn) => {
-            if let Err(err) = &result {
+            if let (Err(err), false) = (&result, run_closed) {
                 if let Err(record_err) = run.fail(&conn, &err.to_string()) {
                     tracing::warn!(source = %source.name, error = %record_err, "failed to record sync failure");
                 }
@@ -199,22 +209,41 @@ fn finish(
     result
 }
 
-/// Write the pages and close the run as `'ok'` in one transaction, then tell the driver.
+/// How a successful page write closed the run.
+enum Written {
+    /// The run closed as `'ok'`.
+    Synced(SyncSummary),
+    /// The crawl stopped early: the run closed as `'error'` with this message.
+    Stopped(String),
+}
+
+/// Write the pages and close the run in one transaction (as `'ok'`, or as `'error'` when the
+/// crawl stopped early), then tell the driver how the write went.
 fn write(
     lifecycle: &SourceLifecycle,
     conn: &mut Connection,
     source: &SourceRecord,
     run: SyncRun,
-    pages: SyncPages,
+    mut pages: SyncPages,
     report: WriteReport,
-) -> Result<SyncSummary> {
+) -> Result<Written> {
     lifecycle.probe.at(Stage::Writing);
     let report = report.started();
+    let stopped_early = pages.stopped_early.take();
     let written = conn.transaction().map_err(VaultError::from).and_then(|tx| {
         let summary = write_pages(&tx, source.id, &source.name, pages)?;
-        run.succeed(&tx, &summary)?;
+        let written = match stopped_early {
+            None => {
+                run.succeed(&tx, &summary)?;
+                Written::Synced(summary)
+            }
+            Some(message) => {
+                run.stop(&tx, &summary, &message)?;
+                Written::Stopped(message)
+            }
+        };
         tx.commit()?;
-        Ok(summary)
+        Ok(written)
     });
     report.done(written.is_ok());
     written
