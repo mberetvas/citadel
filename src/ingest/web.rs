@@ -68,9 +68,10 @@ const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
     wrapper.appendChild(menu);
   });
 })();"#;
-/// A `render_js` crawl is stopped when no page finishes for this long (spider's own per-request
-/// timeout is 120 s, so a healthy crawl always produces pages well within it).
-const RENDER_STALL_LIMIT: Duration = Duration::from_secs(300);
+/// A crawl is stopped when no page finishes for this long, static or rendered (spider's own
+/// per-request timeout is 120 s and a robots `Crawl-delay` is capped at 60 s, so a healthy crawl
+/// always produces pages well within it). The pages it finished are kept.
+const CRAWL_STALL_LIMIT: Duration = Duration::from_secs(300);
 /// Per-page cap on waiting for a JS-rendered page to settle before links are read.
 const RENDER_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEED_FETCH_TIMEOUT_SECS: u64 = 10;
@@ -535,6 +536,7 @@ async fn collect_with_accounting(
             missing_policy: collected.missing_policy,
             warnings: collected.warnings,
             on_written: None,
+            stopped_early: collected.stopped_early,
         });
     (result, acc)
 }
@@ -611,10 +613,29 @@ async fn execute_web_crawl(
         return Err(err);
     }
 
+    let stalled = collected.stalled();
     let conversion_start = std::time::Instant::now();
     let (result, counts) = collected.finish(prune);
     acc.pages = counts;
-    let mut to_write = finish_step(&mut acc.conversion_ms, conversion_start, result)?;
+    let result = finish_step(&mut acc.conversion_ms, conversion_start, result);
+    let stall_limit_minutes = CRAWL_STALL_LIMIT.as_secs() / 60;
+    let mut to_write = match (result, stalled) {
+        (Ok(to_write), _) => to_write,
+        (Err(_), true) => {
+            return Err(VaultError::Other(format!(
+                "crawl stalled: no page finished for {stall_limit_minutes} minutes, so the Sync \
+                 was stopped before it saved any page; the previously stored pages were kept"
+            )))
+        }
+        (Err(err), false) => return Err(err),
+    };
+    if stalled {
+        let saved = acc.pages.results_stored;
+        to_write.stopped_early = Some(format!(
+            "crawl stalled: no page finished for {stall_limit_minutes} minutes, so the Sync was \
+             stopped; {saved} page(s) saved, pages it did not reach were left as they were"
+        ));
+    }
     warnings.append(&mut to_write.warnings);
     to_write.warnings = warnings;
     Ok(to_write)
@@ -637,13 +658,17 @@ async fn run_crawls(
         source.render_js,
     );
     let first_crawl_start = std::time::Instant::now();
-    let (pages, lost) = finish_step(
+    let first = finish_step(
         &mut acc.first_crawl_ms,
         first_crawl_start,
-        run_website_crawl(&mut primary, source.render_js, origin).await,
+        run_website_crawl(&mut primary, source.render_js, origin, CRAWL_STALL_LIMIT).await,
     )?;
     acc.delay_ms = Some(millis(primary.get_delay()));
-    collected.add_first_crawl(pages, lost);
+    collected.add_first_crawl(first.pages, first.lost);
+    if first.stalled {
+        collected.mark_stalled();
+        return Ok(());
+    }
 
     let later_crawls_start = std::time::Instant::now();
     let later_crawls = run_later_crawls(source, origin, scope, seed_urls, collected).await;
@@ -667,8 +692,13 @@ async fn run_later_crawls(
         };
         let mut seed_site =
             configure_website(&seed, scope, budget, source.max_depth, source.render_js);
-        let (pages, lost) = run_website_crawl(&mut seed_site, source.render_js, origin).await?;
-        collected.add_later_crawl(&seed, pages, lost);
+        let crawl =
+            run_website_crawl(&mut seed_site, source.render_js, origin, CRAWL_STALL_LIMIT).await?;
+        collected.add_later_crawl(&seed, crawl.pages, crawl.lost);
+        if crawl.stalled {
+            collected.mark_stalled();
+            break;
+        }
     }
     Ok(())
 }
@@ -705,6 +735,9 @@ fn configure_website(
         // `render_js` crawl it also reconnects to the browser and can report its sitemap 404
         // against the origin page.
         .with_ignore_sitemap(true)
+        // A page whose fetch failed or whose body was cut off (a one-off slow read, usually) is
+        // fetched once more before it is recorded as an error (issue #38).
+        .with_retry(1)
         .with_whitelist_url(Some(scope.whitelist_regexes()))
         .with_blacklist_url(Some(scope.blacklist_regexes()))
         .with_user_agent(Some(USER_AGENT));
@@ -794,16 +827,30 @@ impl CrawlActivity {
     }
 }
 
-/// Run one crawler and return the pages it delivered with the number the receiving task missed
-/// because it fell behind.
-/// Run one crawl and return the pages it delivered and the number the receiving task lost. On a
-/// rendered crawl, a browser-reported 4xx is checked against the server (`origin` builds the
-/// client) before the pages are returned.
+/// What one crawl delivered.
+struct CrawlOutput {
+    /// The pages the crawl finished.
+    pages: Vec<Page>,
+    /// Pages the receiving task missed because it fell behind.
+    lost: usize,
+    /// Whether the stall guard stopped the crawl before it finished.
+    stalled: bool,
+}
+
+/// How long the collector may keep draining pages already sent after a stalled crawl stops.
+const STALL_DRAIN: Duration = Duration::from_secs(2);
+
+/// Run one crawl and return the pages it delivered. A crawl in which no page finishes for
+/// `stall_limit` is stopped (a page or connection that never answers, or a loop inside spider),
+/// and the pages finished so far are returned with `stalled` set. On a rendered crawl, a
+/// browser-reported 4xx is checked against the server (`origin` builds the client) before the
+/// pages are returned.
 async fn run_website_crawl(
     website: &mut Website,
     render_js: bool,
     origin: &Url,
-) -> Result<(Vec<Page>, usize)> {
+    stall_limit: Duration,
+) -> Result<CrawlOutput> {
     #[cfg(feature = "chrome")]
     let render_browser = if render_js {
         prepare_render_browser(website).await?
@@ -811,39 +858,48 @@ async fn run_website_crawl(
         None
     };
 
+    // The collector keeps pages here, not in its return value, so a stalled crawl's pages
+    // survive the collector being stopped.
+    let delivered: std::sync::Arc<std::sync::Mutex<(Vec<Page>, usize)>> = std::sync::Arc::default();
     let mut rx = website.subscribe(256);
     let activity = CrawlActivity::start();
     let collector_activity = activity.clone();
-    let collector = tokio::spawn(async move {
-        let mut pages = Vec::new();
-        let mut lost = 0usize;
+    let collector_pages = std::sync::Arc::clone(&delivered);
+    let mut collector = tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(page) => {
                     collector_activity.touch();
-                    pages.push(page);
+                    if let Ok(mut delivered) = collector_pages.lock() {
+                        delivered.0.push(page);
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "spider broadcast channel lagged during crawl");
-                    lost = lost.saturating_add(usize::try_from(skipped).unwrap_or(usize::MAX));
+                    if let Ok(mut delivered) = collector_pages.lock() {
+                        delivered.1 = delivered
+                            .1
+                            .saturating_add(usize::try_from(skipped).unwrap_or(usize::MAX));
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
-        (pages, lost)
     });
 
-    let mut stalled = false;
-    if render_js && cfg!(feature = "chrome") {
-        // A browser crawl can wait forever on a page or connection that never answers. Stop it
-        // once no page has finished for `RENDER_STALL_LIMIT` instead of hanging the Sync.
-        tokio::select! {
-            () = website.crawl() => {}
-            () = activity.stalled_for(RENDER_STALL_LIMIT) => stalled = true,
+    let rendered = render_js && cfg!(feature = "chrome");
+    let crawl = async {
+        if rendered {
+            website.crawl().await;
+        } else {
+            website.crawl_raw().await;
         }
-    } else {
-        website.crawl_raw().await;
-    }
+    };
+    // Dropping the crawl future stops it, including spider's own tasks inside it.
+    let stalled = tokio::select! {
+        () = crawl => false,
+        () = activity.stalled_for(stall_limit) => true,
+    };
     website.unsubscribe();
 
     #[cfg(feature = "chrome")]
@@ -852,22 +908,33 @@ async fn run_website_crawl(
     }
 
     if stalled {
-        collector.abort();
-        tracing::warn!(url = %website.get_url(), "render_js crawl stalled; Sync stopped");
-        return Err(VaultError::Other(format!(
-            "render_js crawl stalled: no page finished for {} minutes, so the Sync was stopped \
-             and the previously stored pages were kept",
-            RENDER_STALL_LIMIT.as_secs() / 60
-        )));
+        tracing::warn!(url = %website.get_url(), "crawl stalled; stopped it and kept its finished pages");
+        // Pages already sent are still received; a sender spider leaked keeps the channel open,
+        // so stop waiting after a short drain.
+        if tokio::time::timeout(STALL_DRAIN, &mut collector)
+            .await
+            .is_err()
+        {
+            collector.abort();
+        }
+    } else {
+        collector
+            .await
+            .map_err(|err| VaultError::Other(format!("crawler collector task panicked: {err}")))?;
     }
 
-    let (mut pages, lost) = collector
-        .await
-        .map_err(|err| VaultError::Other(format!("crawler collector task panicked: {err}")))?;
-    if render_js && cfg!(feature = "chrome") {
+    let (mut pages, lost) = delivered
+        .lock()
+        .map(|mut delivered| std::mem::take(&mut *delivered))
+        .map_err(|_| VaultError::Other("crawler collector task panicked".to_string()))?;
+    if rendered {
         confirm_render_failures(&mut pages, origin).await;
     }
-    Ok((pages, lost))
+    Ok(CrawlOutput {
+        pages,
+        lost,
+        stalled,
+    })
 }
 
 /// Re-check rendered pages that the browser reported as HTTP 4xx. A browser crawl occasionally
@@ -2258,11 +2325,22 @@ setTimeout(function () {
         );
     }
 
-    /// Serve `/docs/` as a small page and answer `/` with half a body, then hold the connection
-    /// open forever. Every other path is a 404. Returns the address and the paths requested.
-    async fn spawn_stalled_root_server() -> (SocketAddr, Arc<RwLock<Vec<String>>>) {
+    /// A raw HTTP site: each of `pages` is served as HTML; a request for `stall` gets half a body,
+    /// then the connection is held open forever; anything else is a 404. Returns the address and
+    /// the paths requested.
+    async fn spawn_raw_site(
+        pages: &[(&str, &str)],
+        stall: &str,
+    ) -> (SocketAddr, Arc<RwLock<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let pages: Arc<HashMap<String, String>> = Arc::new(
+            pages
+                .iter()
+                .map(|(path, html)| ((*path).to_string(), (*html).to_string()))
+                .collect(),
+        );
+        let stall = stall.to_string();
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback listener");
@@ -2271,36 +2349,31 @@ setTimeout(function () {
         let log = Arc::clone(&requested);
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let log = Arc::clone(&log);
+                let (log, pages, stall) = (Arc::clone(&log), Arc::clone(&pages), stall.clone());
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let n = socket.read(&mut buf).await.unwrap_or(0);
                     let head = String::from_utf8_lossy(&buf[..n]);
                     let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
                     log.write().expect("lock requested").push(path.clone());
-                    let reply = match path.as_str() {
-                        "/" => {
-                            let _ = socket
-                                .write_all(
-                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
-                                      Content-Length: 100000\r\n\r\n<html><head><title>Root",
-                                )
-                                .await;
-                            // Never send the rest: the body stalls with the connection open.
-                            std::future::pending::<()>().await;
-                            return;
-                        }
-                        "/docs/" => {
-                            let body = "<html><head><title>Docs</title></head><body><main>\
-                                        <h1>Docs</h1><p>The only page of this fixture site.</p>\
-                                        </main></body></html>";
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
-                                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
+                    if path == stall {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                                  Content-Length: 100000\r\n\r\n<html><head><title>Half",
                             )
-                        }
-                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .await;
+                        // Never send the rest: the body stalls with the connection open.
+                        std::future::pending::<()>().await;
+                    }
+                    let reply = match pages.get(&path) {
+                        Some(body) => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        ),
+                        None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
+                                 Connection: close\r\n\r\n"
                             .to_string(),
                     };
                     let _ = socket.write_all(reply.as_bytes()).await;
@@ -2310,13 +2383,76 @@ setTimeout(function () {
         (addr, requested)
     }
 
+    /// One page of a raw fixture site, linking to `links`.
+    fn raw_page(title: &str, links: &[&str]) -> String {
+        let links: String = links
+            .iter()
+            .map(|href| format!(r#"<li><a href="{href}">{href}</a></li>"#))
+            .collect();
+        format!(
+            "<html><head><title>{title}</title></head><body><main><h1>{title}</h1>\
+             <p>Fixture page {title}.</p><ul>{links}</ul></main></body></html>"
+        )
+    }
+
+    /// Issue #37: a static crawl in which no page finishes for the stall limit is stopped, and
+    /// the pages that finished before the stall are returned, not thrown away.
+    #[tokio::test]
+    async fn stalled_static_crawl_stops_and_keeps_finished_pages() {
+        let docs = raw_page("Docs", &["/docs/ready", "/docs/stuck"]);
+        let ready = raw_page("Ready", &[]);
+        let (addr, requested) =
+            spawn_raw_site(&[("/docs/", &docs), ("/docs/ready", &ready)], "/docs/stuck").await;
+        let origin = url::Url::parse(&format!("http://{addr}/docs/")).expect("origin");
+        let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
+        let mut site = super::configure_website(&origin, &scope, 100, 5, false);
+
+        let crawl = super::run_website_crawl(&mut site, false, &origin, Duration::from_secs(2));
+        let output = tokio::time::timeout(Duration::from_secs(20), crawl)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the stall guard did not stop the crawl; requested: {:?}",
+                    requested.read().expect("lock requested")
+                )
+            })
+            .expect("crawl");
+
+        assert!(output.stalled, "the crawl must report the stall");
+        let mut urls: Vec<String> = output
+            .pages
+            .iter()
+            .map(|page| {
+                page.get_url()
+                    .trim_start_matches(&format!("http://{addr}"))
+                    .to_string()
+            })
+            .collect();
+        urls.sort();
+        assert_eq!(urls, ["/docs/", "/docs/ready"], "finished pages are kept");
+    }
+
+    /// Every crawl skips spider's own sitemap pass (issue #23) and fetches a failed or cut-off
+    /// page once more (issue #38), static or rendered.
+    #[test]
+    fn every_crawl_skips_spiders_sitemap_pass_and_retries_once() {
+        let origin = url::Url::parse("https://docs.example/docs/").expect("origin");
+        let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
+        for render_js in [false, true] {
+            let site = super::configure_website(&origin, &scope, 100, 5, render_js);
+            assert!(site.configuration.ignore_sitemap, "render_js={render_js}");
+            assert_eq!(site.configuration.retry, 1, "render_js={render_js}");
+        }
+    }
+
     /// Issue #23: when `sitemap.xml` is missing, spider's own sitemap pass reads the site root to
     /// look for `<link rel="sitemap">`, and a root body that stalls makes it spin forever
     /// (spider 2.54 ignores the timeout errors of that body). Citadel seeds from sitemaps itself,
     /// so a static Sync must finish without ever requesting the root.
     #[tokio::test]
     async fn static_sync_finishes_when_the_site_root_stalls() {
-        let (addr, requested) = spawn_stalled_root_server().await;
+        let docs = raw_page("Docs", &[]);
+        let (addr, requested) = spawn_raw_site(&[("/docs/", &docs)], "/").await;
         let vault_dir = tempdir().expect("vault tempdir");
         let cfg = VaultConfig::new(vault_dir.path()).allowing_private_origins();
         let lifecycle = SourceLifecycle::new(cfg);

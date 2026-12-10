@@ -839,6 +839,86 @@ async fn successful_sync_opens_and_closes_exactly_one_run() {
     );
 }
 
+/// Issue #37: a crawl that stopped early (it stalled) keeps the pages it finished. They are
+/// written, pages it did not reach stay as they were, and the run is still an error that does not
+/// count as a completed Sync.
+#[tokio::test]
+async fn stopped_crawl_writes_its_pages_and_records_an_error_run() {
+    use crate::ingest::persist::{MissingPagePolicy, PageIngestOutcome, SyncPages};
+    use crate::ingest::{normalize_markdown, split_sections};
+
+    let (_vault, config, lifecycle) = vault_with_docs().await;
+    synced(
+        lifecycle
+            .clone()
+            .with_driver(FakeDriver::one_page())
+            .sync("docs", false)
+            .await
+            .expect("first sync"),
+    );
+    let synced_at = crate::ingest::show_source(&config, "docs")
+        .expect("show")
+        .source
+        .last_synced_at;
+
+    let doc = normalize_markdown("# Q\n\nFinished before the stall.\n", "q");
+    let chunks = split_sections(&doc.content_md);
+    let mut pages = SyncPages::new(
+        vec![PageIngestOutcome::Ready {
+            uri: "q.md".into(),
+            doc,
+            chunks,
+            etag: None,
+            last_modified: None,
+            http_status: None,
+        }],
+        MissingPagePolicy::Preserve,
+    );
+    let message = "crawl stalled: 1 page saved";
+    pages.stopped_early = Some(message.to_string());
+    let fake = FakeDriver::returning(pages);
+
+    let err = lifecycle
+        .with_driver(fake.clone())
+        .sync("docs", false)
+        .await
+        .expect_err("a stopped crawl is a failed Sync");
+
+    assert_eq!(err.to_string(), message);
+    assert_failure_recorded(&config, "docs");
+    assert_eq!(
+        sync_runs(&config, "docs"),
+        [
+            ("ok".to_string(), None, true),
+            ("error".to_string(), Some(message.to_string()), true),
+        ]
+    );
+    let detail = crate::ingest::show_source(&config, "docs").expect("show");
+    assert_eq!(
+        detail.sync_runs[0].pages_added, 1,
+        "{:?}",
+        detail.sync_runs[0]
+    );
+    assert_eq!(
+        detail.source.last_synced_at, synced_at,
+        "a stopped Sync is not a completed one"
+    );
+    let conn = crate::db::open_rw_db(&config.db_path()).expect("open db");
+    let active: Vec<String> = conn
+        .prepare("SELECT uri FROM pages WHERE status = 'active' ORDER BY uri")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<std::result::Result<_, _>>()
+        .expect("rows");
+    assert_eq!(
+        active,
+        ["p.md", "q.md"],
+        "new page stored, unreached page kept"
+    );
+    assert_eq!(fake.written(), [true], "the pages were written");
+}
+
 #[tokio::test]
 async fn driver_failure_records_one_error_run() {
     let (_vault, config, lifecycle) = vault_with_docs().await;
