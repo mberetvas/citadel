@@ -699,6 +699,12 @@ fn configure_website(
         .with_subdomains(false)
         .with_tld(false)
         .with_redirect_policy(redirect_policy)
+        // Citadel seeds from sitemaps itself (`discover_seed_urls`). spider's own sitemap pass
+        // can spin forever: when `sitemap.xml` is missing it reads the site root for
+        // `<link rel="sitemap">` and ignores that body's timeout errors (issue #23). On a
+        // `render_js` crawl it also reconnects to the browser and can report its sitemap 404
+        // against the origin page.
+        .with_ignore_sitemap(true)
         .with_whitelist_url(Some(scope.whitelist_regexes()))
         .with_blacklist_url(Some(scope.blacklist_regexes()))
         .with_user_agent(Some(USER_AGENT));
@@ -707,10 +713,6 @@ fn configure_website(
         // Script-built navigation (e.g. sidebars rendered from embedded JSON) only exists once
         // the page settles; read links after the network and DOM go quiet, capped per page.
         website
-            // Citadel seeds from sitemaps itself (`discover_seed_urls`). spider's own sitemap
-            // pass reconnects to the browser after the crawl; that pass can hang forever and
-            // can report its sitemap 404 against the origin page.
-            .with_ignore_sitemap(true)
             .with_execution_scripts(Some(
                 [("/".to_string(), PREPARE_RENDERED_PAGE_JS.to_string())]
                     .into_iter()
@@ -2253,6 +2255,89 @@ setTimeout(function () {
         assert!(
             waited >= Duration::from_millis(300 + 150 - 2),
             "pages kept arriving for 300 ms, so the stall cannot fire before 450 ms: {waited:?}"
+        );
+    }
+
+    /// Serve `/docs/` as a small page and answer `/` with half a body, then hold the connection
+    /// open forever. Every other path is a 404. Returns the address and the paths requested.
+    async fn spawn_stalled_root_server() -> (SocketAddr, Arc<RwLock<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let requested = Arc::new(RwLock::new(Vec::new()));
+        let log = Arc::clone(&requested);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    log.write().expect("lock requested").push(path.clone());
+                    let reply = match path.as_str() {
+                        "/" => {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                                      Content-Length: 100000\r\n\r\n<html><head><title>Root",
+                                )
+                                .await;
+                            // Never send the rest: the body stalls with the connection open.
+                            std::future::pending::<()>().await;
+                            return;
+                        }
+                        "/docs/" => {
+                            let body = "<html><head><title>Docs</title></head><body><main>\
+                                        <h1>Docs</h1><p>The only page of this fixture site.</p>\
+                                        </main></body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (addr, requested)
+    }
+
+    /// Issue #23: when `sitemap.xml` is missing, spider's own sitemap pass reads the site root to
+    /// look for `<link rel="sitemap">`, and a root body that stalls makes it spin forever
+    /// (spider 2.54 ignores the timeout errors of that body). Citadel seeds from sitemaps itself,
+    /// so a static Sync must finish without ever requesting the root.
+    #[tokio::test]
+    async fn static_sync_finishes_when_the_site_root_stalls() {
+        let (addr, requested) = spawn_stalled_root_server().await;
+        let vault_dir = tempdir().expect("vault tempdir");
+        let cfg = VaultConfig::new(vault_dir.path()).allowing_private_origins();
+        let lifecycle = SourceLifecycle::new(cfg);
+        let add = lifecycle.add(
+            AddSourceParams {
+                origin: format!("http://{addr}/docs/"),
+                name: Some("stalled-root".to_string()),
+                ..Default::default()
+            },
+            true,
+        );
+
+        let added = tokio::time::timeout(Duration::from_secs(20), add).await;
+        let requested = requested.read().expect("lock requested").clone();
+        let Added { summary, .. } = added
+            .unwrap_or_else(|_| panic!("static Sync hung; requested paths: {requested:?}"))
+            .expect("add stalled-root source");
+        assert_eq!(summary.expect("summary").pages_added, 1);
+        assert!(
+            !requested.iter().any(|path| path == "/"),
+            "the Sync must not read the site root: {requested:?}"
         );
     }
 
