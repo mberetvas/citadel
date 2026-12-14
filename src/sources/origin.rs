@@ -108,7 +108,9 @@ fn parse_web_origin(raw: &str) -> Result<Url> {
 /// `(host, non_default_port, path_prefix, has_residual_percent_escape)`.
 ///
 /// Spellings of one location give one key: the scheme (`http`/`https`), the default ports
-/// `80` and `443`, a trailing domain `.`, the query and the fragment are ignored;
+/// `80` and `443`, a trailing domain `.`, the query and the fragment are ignored (both default
+/// ports fold under either scheme, so `http://h:443/` and `https://h:80/` match `h`: a
+/// conservative over-match, never an under-match, for the posture floor);
 /// percent-escapes of unreserved ASCII are decoded, the path's ASCII is folded to lowercase,
 /// runs of `/` collapse to one, and the path always ends in `/` so `/doc` never prefixes
 /// `/docs`. A `%` left in the path (a reserved or non-ASCII escape) sets the last field: such

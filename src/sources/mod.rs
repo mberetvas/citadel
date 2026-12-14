@@ -273,8 +273,23 @@ impl SourceLifecycle {
         let mut replayed_pages = 0;
         let mut notice = None;
         let mut running_sync = None;
+        let mut summary = None;
         match guard {
             Some(guard) if sync_now => {
+                // Read the summary before the claim moves into the Sync, so no error after
+                // this point can drop a running Sync's handle. On failure no Sync starts and
+                // the claim is released; the update itself is committed.
+                let config = self.config.clone();
+                let name = source.name.clone();
+                let (detail, guard) = blocking(move || match show_source(&config, &name) {
+                    Ok(detail) => Ok((detail.source, guard)),
+                    Err(err) => {
+                        release_now(&config, guard, &name);
+                        Err(err)
+                    }
+                })
+                .await?;
+                summary = Some(detail);
                 running_sync = Some(sync::start_with_claim(self, source.id, false, guard));
             }
             Some(guard) => {
@@ -309,10 +324,14 @@ impl SourceLifecycle {
             None => {}
         }
 
-        let config = self.config.clone();
-        let name = source.name.clone();
-        let summary =
-            blocking(move || show_source(&config, &name).map(|detail| detail.source)).await?;
+        let summary = match summary {
+            Some(summary) => summary,
+            None => {
+                let config = self.config.clone();
+                let name = source.name.clone();
+                blocking(move || show_source(&config, &name).map(|detail| detail.source)).await?
+            }
+        };
         Ok(UpdateOutcome::Updated {
             source: summary,
             previous_level,

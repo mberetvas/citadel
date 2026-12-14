@@ -7,8 +7,8 @@
 //! - **add:** never at `none` or below the kind's default level; a web Source must be at least
 //!   as strong as every web Source covering the same host, non-default port and path prefix
 //!   (or the whole host when either Source has include patterns or a path escape that cannot
-//!   be compared); a local Source must be as strong as every local Source whose folder is its
-//!   parent or child.
+//!   be compared, and every location when a stored web Origin does not parse); a local Source
+//!   must be as strong as every local Source whose folder is its parent or child.
 //! - **update:** never a lower level, never `render_js` off at `medium+`, and an include-pattern
 //!   edit on a web Source must keep the floor above.
 //! - **remove:** only a Source at (or below) its kind's default posture, which the agent could
@@ -175,20 +175,29 @@ fn check_web_floor(
         if other.kind != SourceKind::Web || Some(other.id) == skip_id {
             continue;
         }
-        // Stored Origins are normalized through the same key, legacy spellings included.
-        let Ok(other_url) = Url::parse(&other.origin) else {
-            tracing::warn!(source = %other.name, "stored web origin does not parse; ignored by the posture floor");
-            continue;
+        // Stored Origins are normalized through the same key, legacy spellings included. A
+        // stored Origin that does not parse fails closed: its coverage cannot be compared, so
+        // it is taken to cover every location and its posture joins the floor.
+        let covers = match Url::parse(&other.origin) {
+            Err(_) => {
+                tracing::warn!(
+                    source = %other.name,
+                    "stored web origin does not parse; the posture floor treats it as covering everything"
+                );
+                true
+            }
+            Ok(other_url) => {
+                let (other_host, other_port, other_path, other_escaped) =
+                    origin_coverage_key(&other_url);
+                other_host == host
+                    && other_port == port
+                    && (candidate_host_wide
+                        || other_escaped
+                        || !other.include_patterns.is_empty()
+                        || path.starts_with(&other_path)
+                        || other_path.starts_with(&path))
+            }
         };
-        let (other_host, other_port, other_path, other_escaped) = origin_coverage_key(&other_url);
-        if other_host != host || other_port != port {
-            continue;
-        }
-        let covers = candidate_host_wide
-            || other_escaped
-            || !other.include_patterns.is_empty()
-            || path.starts_with(&other_path)
-            || other_path.starts_with(&path);
         let floor = posture_of(&other);
         if covers && candidate.weaker_than(&floor) {
             return Err(floor_violation(&other, origin, candidate, floor));
@@ -238,4 +247,52 @@ fn floor_violation(
             add_flags(required)
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::db::open_rw_db;
+
+    fn code(err: VaultError) -> &'static str {
+        match err {
+            VaultError::PolicyRejected { reason_code, .. } => reason_code,
+            other => panic!("expected PolicyRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unparseable_stored_web_origin_cannot_weaken_the_floor() {
+        let dir = tempdir().expect("tempdir");
+        let conn = open_rw_db(&dir.path().join("vault.db")).expect("open_rw_db");
+        conn.execute(
+            "INSERT INTO sources (name, kind, origin, safety_level, render_js)
+             VALUES ('legacy', 'web', 'not a url', 'high', 1)",
+            [],
+        )
+        .expect("insert legacy source");
+
+        let medium = SafetyPosture {
+            level: SafetyLevel::Medium,
+            render_js: false,
+        };
+        let err = check_add(&conn, SourceKind::Web, "https://d.example/", medium, false)
+            .expect_err("a garbled stronger row still holds the floor");
+        assert_eq!(code(err), policy_reason::POSTURE_FLOOR_VIOLATION);
+
+        let as_strong = SafetyPosture {
+            level: SafetyLevel::High,
+            render_js: true,
+        };
+        check_add(
+            &conn,
+            SourceKind::Web,
+            "https://d.example/",
+            as_strong,
+            false,
+        )
+        .expect("as strong as the garbled row");
+    }
 }

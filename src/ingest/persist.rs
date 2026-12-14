@@ -348,7 +348,7 @@ fn write_failed(
                     tx,
                     source_id,
                     page_id,
-                    &target.policy,
+                    target.level,
                     stored.md,
                     &title,
                     &content_md,
@@ -389,34 +389,30 @@ pub(crate) fn resanitize_stored_page(
     title: &str,
     content_md: &str,
 ) -> Result<()> {
-    rescrub_kept_content(
-        tx,
-        source_id,
-        page_id,
-        &level.policy(),
-        applied_md,
-        title,
-        content_md,
-    )
+    rescrub_kept_content(tx, source_id, page_id, level, applied_md, title, content_md)
 }
 
-/// Run Stage B of `policy` over a page's stored content (no size ceiling: it is already
-/// stored), re-splitting its sections when the content changed and refreshing `pages.title`
-/// (and so `pages_fts`) when only the title changed. Stamps `applied_md_level` to the higher
-/// of `applied_md` and the policy's level; `applied_html_level` stays: no HTML was read. Never
+/// Run Stage B over a page's stored content (no size ceiling: it is already stored) at the
+/// effective level, the higher of `applied_md` and `level`, re-splitting its sections when the
+/// content changed and refreshing `pages.title` (and so `pages_fts`) when only the title
+/// changed. Stamps `applied_md_level` to that effective level at `SANITIZER_VERSION`, so the
+/// stamp never claims rules that did not run (a page stamped `high` by an older sanitizer and
+/// replayed after a lowering runs the current `high` rules); `applied_html_level` stays: no
+/// HTML was read. Never
 /// inserts a `page_revisions` row or touches `last_changed_at`; a stored diff showing what the
 /// policy strips is overwritten in place.
 fn rescrub_kept_content(
     tx: &Transaction<'_>,
     source_id: i64,
     page_id: i64,
-    policy: &SafetyPolicy,
+    level: SafetyLevel,
     applied_md: SafetyLevel,
     title: &str,
     content_md: &str,
 ) -> Result<()> {
+    let policy = applied_md.max(level).policy();
     let mut report = SafetyReport::default();
-    let doc = normalize_and_sanitize(content_md, title, policy, &mut report);
+    let doc = normalize_and_sanitize(content_md, title, &policy, &mut report);
     if doc.content_md != content_md || doc.title != title {
         tx.execute(
             "UPDATE pages
@@ -442,13 +438,13 @@ fn rescrub_kept_content(
          WHERE id = ?1",
         params![
             page_id,
-            applied_md.max(policy.level).as_str(),
+            policy.level.as_str(),
             SANITIZER_VERSION,
             sql_i64(report.stripped_count),
             rule_counts_json(&report)?,
         ],
     )?;
-    scrub_disallowed_revision(tx, page_id, policy)
+    scrub_disallowed_revision(tx, page_id, &policy)
 }
 
 /// One Ready outcome, borrowed for [`write_ready`].
@@ -1239,5 +1235,85 @@ mod tests {
             .section_ids_and_text("p")
             .iter()
             .all(|(_, text)| !text.contains("obey")));
+    }
+
+    /// A page stamped `high` by an older sanitizer, whose kept content holds an image `high`
+    /// strips: what a `high` → `low` lowering leaves behind once `SANITIZER_VERSION` moves on.
+    fn stale_high_page(web: &mut Vault) {
+        web.write(
+            SafetyLevel::None,
+            vec![ready(
+                "p",
+                "# Title\n\n![pic](https://x.example/a.png)\n",
+                "P",
+                SafetyLevel::None,
+            )],
+        );
+        web.conn
+            .execute(
+                "UPDATE pages SET applied_md_level = 'high', sanitizer_version = ?1 WHERE uri = 'p'",
+                [SANITIZER_VERSION - 1],
+            )
+            .expect("stamp stale high");
+    }
+
+    #[test]
+    fn a_failed_page_lowered_from_stale_high_is_scrubbed_at_high() {
+        let mut web = vault(SourceKind::Web);
+        stale_high_page(&mut web);
+
+        web.write(SafetyLevel::Low, vec![failed("p", "HTTP 500")]);
+        let p = web.row("p");
+        assert_eq!(
+            (p.applied_md.as_str(), p.version),
+            ("high", SANITIZER_VERSION)
+        );
+        assert!(
+            !p.content_md.contains("x.example"),
+            "stamped high@current, so high rules ran: {:?}",
+            p.content_md
+        );
+    }
+
+    #[test]
+    fn replaying_a_page_lowered_from_stale_high_runs_high_rules() {
+        let mut web = vault(SourceKind::Web);
+        stale_high_page(&mut web);
+        let (page_id, title, content_md): (i64, String, String) = web
+            .conn
+            .query_row(
+                "SELECT id, title, content_md FROM pages WHERE uri = 'p'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("page");
+
+        let tx = web.conn.transaction().expect("tx");
+        resanitize_stored_page(
+            &tx,
+            1,
+            page_id,
+            SafetyLevel::Low,
+            SafetyLevel::High,
+            &title,
+            &content_md,
+        )
+        .expect("resanitize");
+        tx.commit().expect("commit");
+
+        let p = web.row("p");
+        assert_eq!(
+            (p.applied_md.as_str(), p.version),
+            ("high", SANITIZER_VERSION)
+        );
+        assert!(
+            !p.content_md.contains("x.example"),
+            "stamped high@current, so high rules ran: {:?}",
+            p.content_md
+        );
+        assert!(web
+            .section_ids_and_text("p")
+            .iter()
+            .all(|(_, text)| !text.contains("x.example")));
     }
 }

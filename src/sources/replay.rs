@@ -30,8 +30,9 @@ pub(crate) fn is_behind(applied_md: SafetyLevel, version: u32, target: SafetyLev
 /// version, while the caller holds the Source's Sync claim. Returns how many pages it replayed.
 ///
 /// Pages are scanned in `id` order, [`BATCH_SIZE`] at a time; each batch's pending pages are
-/// written in one transaction. `stop` is checked between batches: a stopped replay leaves every
-/// finished page stamped and the rest pending, so the next replay picks up from there.
+/// written in one transaction. `stop` is checked before each batch, so an already-stopped
+/// replay writes nothing: a stopped replay leaves every finished page stamped and the rest
+/// pending, so the next replay picks up from there.
 pub(crate) fn resanitize_stored_with_claim(
     config: &VaultConfig,
     source: &SourceRecord,
@@ -39,7 +40,7 @@ pub(crate) fn resanitize_stored_with_claim(
     stop: Option<&CancellationToken>,
 ) -> Result<usize> {
     let mut conn = open_rw_db(&config.db_path())?;
-    replay_pages(&mut conn, source, stop)
+    replay_pages(&mut conn, source, stop, &mut || {})
 }
 
 /// [`resanitize_stored_with_claim`] after taking `source`'s Sync claim; `None` when a Sync (or
@@ -157,15 +158,21 @@ fn safety_columns(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<(Sa
     Ok((md, row.get(first + 1)?))
 }
 
+/// The replay loop; `after_batch` runs once each batch is done (a seam for tests to stop it
+/// between batches).
 fn replay_pages(
     conn: &mut Connection,
     source: &SourceRecord,
     stop: Option<&CancellationToken>,
+    after_batch: &mut dyn FnMut(),
 ) -> Result<usize> {
     let target = source.safety_level;
     let mut last_id = 0_i64;
     let mut replayed = 0_usize;
     loop {
+        if stop.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
         // Keyset pagination over every non-empty page (`active`, `stale`, and `error` rows that
         // kept content); the cursor advances over the raw batch, pending or not, so pages that
         // are already in step never stall it.
@@ -211,9 +218,7 @@ fn replay_pages(
             replayed += pending.len();
         }
         last_id = max_id;
-        if stop.is_some_and(CancellationToken::is_cancelled) {
-            break;
-        }
+        after_batch();
     }
     Ok(replayed)
 }
@@ -607,13 +612,30 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_replay_finishes_its_batch_and_resumes_cleanly() {
+    fn an_already_stopped_replay_writes_nothing() {
         let v = vault();
         let src = v.source("docs", SourceKind::Local, SafetyLevel::Low);
         v.plain_pages(&src, 450, SafetyLevel::None);
         let stop = CancellationToken::new();
         stop.cancel();
-        assert_eq!(v.replay(&src, Some(&stop)), 200, "one batch, then stop");
+        assert_eq!(v.replay(&src, Some(&stop)), 0, "stopped before any batch");
+        assert_eq!(
+            v.count("SELECT COUNT(*) FROM pages WHERE applied_md_level = 'none'"),
+            450
+        );
+        assert_eq!(v.replay(&src, None), 450, "a later replay does it all");
+    }
+
+    #[test]
+    fn a_replay_stopped_between_batches_keeps_its_batch_and_resumes_cleanly() {
+        let v = vault();
+        let src = v.source("docs", SourceKind::Local, SafetyLevel::Low);
+        v.plain_pages(&src, 450, SafetyLevel::None);
+        let stop = CancellationToken::new();
+        let mut conn = open_rw_db(&v.config.db_path()).expect("open");
+        let replayed =
+            replay_pages(&mut conn, &src, Some(&stop), &mut || stop.cancel()).expect("replay");
+        assert_eq!(replayed, 200, "the first batch, then stop");
         assert_eq!(
             v.count("SELECT COUNT(*) FROM pages WHERE applied_md_level = 'none'"),
             250
