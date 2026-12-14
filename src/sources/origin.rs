@@ -113,8 +113,6 @@ fn parse_web_origin(raw: &str) -> Result<Url> {
 /// runs of `/` collapse to one, and the path always ends in `/` so `/doc` never prefixes
 /// `/docs`. A `%` left in the path (a reserved or non-ASCII escape) sets the last field: such
 /// a path cannot be compared reliably, so the posture floor then compares the whole host.
-// The posture floor (ticket 09) is its first non-test caller.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn origin_coverage_key(url: &Url) -> (String, Option<u16>, String, bool) {
     let host = match url.host() {
         Some(Host::Domain(domain)) => domain.trim_end_matches('.').to_ascii_lowercase(),
@@ -144,7 +142,6 @@ pub(crate) fn origin_coverage_key(url: &Url) -> (String, Option<u16>, String, bo
 
 /// Decode `%XX` escapes of unreserved ASCII (`A-Z a-z 0-9 - . _ ~`); leave every other
 /// escape as written.
-#[cfg_attr(not(test), allow(dead_code))]
 fn decode_unreserved(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut out = String::with_capacity(path.len());

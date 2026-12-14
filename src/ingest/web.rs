@@ -2072,6 +2072,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add should succeed");
@@ -2194,6 +2195,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add should succeed");
@@ -2264,6 +2266,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("initial crawl");
@@ -2379,6 +2382,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add should fall back or succeed gracefully");
@@ -2458,6 +2462,7 @@ setTimeout(function () {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add js-links source");
@@ -2866,6 +2871,7 @@ doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
                 ..Default::default()
             },
             true,
+            crate::sources::MutationPolicy::TrustedHuman,
         );
 
         let added = tokio::time::timeout(Duration::from_secs(20), add).await;
@@ -2914,6 +2920,7 @@ setTimeout(function () {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add shadow source");
@@ -2961,6 +2968,7 @@ setTimeout(function () {
                     ..Default::default()
                 },
                 false,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add rendered source");
@@ -3075,6 +3083,7 @@ setTimeout(function () {{
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add menu source");
@@ -3198,6 +3207,7 @@ setTimeout(function () {{
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("sitemap add");
@@ -3256,6 +3266,7 @@ setTimeout(function () {{
                     ..params
                 },
                 false,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add without sync");
@@ -3562,6 +3573,7 @@ setTimeout(function () {{
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add and sync");
@@ -3645,6 +3657,7 @@ setTimeout(function () {{
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("include override crawl");
@@ -3677,6 +3690,7 @@ setTimeout(function () {{
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("capped add");

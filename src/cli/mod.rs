@@ -12,7 +12,9 @@ use crate::config::VaultConfig;
 use crate::db::{execute_readonly_query, QueryResult};
 use crate::ingest::{self, parse_duration_secs, SourceDetail, SourceSummary, SyncSummary};
 use crate::setup::agents::{AgentKind, McpTransport, SetupComponents, SetupScope};
-use crate::sources::{AddSourceParams, Removal, SourceLifecycle, SourceSyncResult, SyncOutcome};
+use crate::sources::{
+    AddSourceParams, MutationPolicy, Removal, SourceLifecycle, SourceSyncResult, SyncOutcome,
+};
 
 /// Local knowledge vault & MCP server for documentation sites and Markdown folders.
 #[derive(Debug, Parser)]
@@ -355,9 +357,10 @@ fn dispatch_command<W: Write>(
                 include_patterns: include,
                 exclude_patterns: exclude,
                 render_js,
+                safety_level: None,
             };
             let lifecycle = SourceLifecycle::new(config);
-            let added = block_on(lifecycle.add(params, !no_sync))??;
+            let added = block_on(lifecycle.add(params, !no_sync, MutationPolicy::TrustedHuman))??;
             let (source, summary) = (added.source, added.summary);
             writeln!(
                 out,
@@ -463,7 +466,9 @@ fn dispatch_command<W: Write>(
                 }
             }
 
-            let removed = match block_on(SourceLifecycle::new(config).remove(&name))?? {
+            let removed = match block_on(
+                SourceLifecycle::new(config).remove(&name, MutationPolicy::TrustedHuman),
+            )?? {
                 Removal::Removed(removed) => removed,
                 Removal::AlreadySyncing => anyhow::bail!(
                     "source '{name}' is syncing; nothing was removed, try again when it finishes"

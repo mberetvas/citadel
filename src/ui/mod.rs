@@ -313,6 +313,7 @@ mod tests {
                     ..Default::default()
                 },
                 false,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("register");
@@ -864,6 +865,7 @@ mod tests {
                         ..Default::default()
                     },
                     true,
+                    crate::sources::MutationPolicy::TrustedHuman,
                 )
                 .await
                 .expect("add initial source");

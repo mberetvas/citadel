@@ -372,6 +372,7 @@ mod tests {
                         ..Default::default()
                     },
                     false,
+                    crate::sources::MutationPolicy::TrustedHuman,
                 )
                 .await
                 .expect("register local source");

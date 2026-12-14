@@ -12,7 +12,7 @@ use crate::ingest::{
     self, PageListItem, PageOrder, PageQuery, PageStatuses, SourceDetail, SourceRecord,
     SourceSummary, SyncSummary,
 };
-use crate::sources::{AddSourceParams, Removal, RemovedSource, SourceLifecycle};
+use crate::sources::{AddSourceParams, MutationPolicy, Removal, RemovedSource, SourceLifecycle};
 use crate::ui::UiState;
 use crate::update::check::{read_status_and_claim_refresh, spawn_background_refresh, UpdateStatus};
 
@@ -229,10 +229,11 @@ pub async fn create_source(
         include_patterns: payload.include_patterns,
         exclude_patterns: payload.exclude_patterns,
         render_js: payload.render_js,
+        safety_level: None,
     };
 
     let added = SourceLifecycle::new(state.config.clone())
-        .add(params, payload.sync_now)
+        .add(params, payload.sync_now, MutationPolicy::TrustedHuman)
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -262,7 +263,7 @@ pub async fn delete_source(
 ) -> ApiResult<(StatusCode, Json<RemovedSource>)> {
     let source_name = resolve_source_name(&state, id_or_slug).await?;
     match SourceLifecycle::new(state.config.clone())
-        .remove(&source_name)
+        .remove(&source_name, MutationPolicy::TrustedHuman)
         .await?
     {
         Removal::Removed(removed) => Ok((StatusCode::OK, Json(removed))),

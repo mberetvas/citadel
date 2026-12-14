@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -15,13 +15,15 @@ use crate::config::VaultConfig;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
 use crate::ingest::{
-    load_all_sources, load_source_by_id, load_source_by_name, local, web, SourceKind, SourceRecord,
-    SyncSummary, DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES,
+    load_all_sources, load_source_by_id, load_source_by_name, local, show_source, web, SafetyLevel,
+    SafetyPosture, SourceKind, SourceRecord, SourceSummary, SyncSummary, DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_PAGES,
 };
 
 mod claim;
 mod driver;
 pub(crate) mod origin;
+mod posture;
 mod replay;
 mod sync;
 mod sync_run;
@@ -110,6 +112,38 @@ pub struct SourceSyncResult {
     pub result: Result<SyncOutcome>,
 }
 
+/// Who is asking for a Source mutation: a human surface (CLI, Web UI) is trusted with any
+/// posture; an agent (MCP) may never lower one (see [`posture`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationPolicy {
+    TrustedHuman,
+    UntrustedAgent,
+}
+
+/// Result of asking to update a Source.
+// One value per update call, moved straight to the caller: boxing the summary buys nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum UpdateOutcome {
+    Updated {
+        source: SourceSummary,
+        /// The safety level before this update.
+        previous_level: SafetyLevel,
+        /// Stored pages re-sanitized offline because the level was raised without a Sync.
+        replayed_pages: usize,
+        /// Something the caller should tell the person, e.g. that a lowered level needs a Sync.
+        notice: Option<String>,
+        /// The Sync `sync_now` started; it holds the claim the update took.
+        running_sync: Option<RunningSync>,
+    },
+    /// A Sync of this Source holds the Sync claim; nothing was changed.
+    AlreadySyncing,
+}
+
+/// Told to the caller when a level is lowered without a Sync.
+const LOWERED_NOTICE: &str =
+    "Safety level lowered; run a Sync to restore previously stripped content.";
+
 /// Result of asking to remove a Source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Removal {
@@ -156,9 +190,14 @@ impl SourceLifecycle {
     }
 
     /// Register a new Source and optionally run its first Sync.
-    pub async fn add(&self, params: AddSourceParams, sync_now: bool) -> Result<Added> {
+    pub async fn add(
+        &self,
+        params: AddSourceParams,
+        sync_now: bool,
+        policy: MutationPolicy,
+    ) -> Result<Added> {
         let config = self.config.clone();
-        let source = blocking(move || register_source_row(&config, params)).await?;
+        let source = blocking(move || register_source_row(&config, params, policy)).await?;
         if !sync_now {
             return Ok(Added {
                 source,
@@ -182,19 +221,116 @@ impl SourceLifecycle {
     }
 
     /// Update mutable configuration fields for an existing Source.
-    pub fn update(&self, name: &str, params: UpdateSourceParams) -> Result<SourceRecord> {
-        update_source(&self.config, name, params)
+    ///
+    /// A change to the Source's posture or coverage (`safety_level`, `render_js`,
+    /// `include_patterns`) or a `sync_now` takes the Source's Sync claim *before* the write
+    /// transaction, so an in-flight Sync can never store weaker content over a tightened
+    /// Source: `AlreadySyncing` when a Sync holds it. Holding the claim, a `sync_now` hands it
+    /// straight to the Sync it starts; otherwise a raised level re-sanitizes the stored pages
+    /// offline before the claim is released, and a lowered one only sets a `notice` (stripped
+    /// text is gone; only a Sync restores it). An agent's `sync_now` is ignored.
+    pub async fn update(
+        &self,
+        name: &str,
+        mut params: UpdateSourceParams,
+        policy: MutationPolicy,
+    ) -> Result<UpdateOutcome> {
+        if policy == MutationPolicy::UntrustedAgent {
+            params.sync_now = false;
+        }
+        let sync_now = params.sync_now;
+        let needs_claim = params.safety_level.is_some()
+            || params.render_js.is_some()
+            || params.include_patterns.is_some()
+            || sync_now;
+        let guard = if needs_claim {
+            match self.claim(name).await? {
+                Some(guard) => Some(guard),
+                None => return Ok(UpdateOutcome::AlreadySyncing),
+            }
+        } else {
+            None
+        };
+
+        let config = self.config.clone();
+        let owned_name = name.to_string();
+        // The guard moves into the hop and back out, so the claim is held throughout.
+        let (previous, source, guard) = blocking(move || {
+            match update_source(&config, &owned_name, params, policy) {
+                Ok((previous, source)) => Ok((previous, source, guard)),
+                Err(err) => {
+                    // Release before returning, so an immediate retry is not refused.
+                    if let Some(guard) = guard {
+                        release_now(&config, guard, &owned_name);
+                    }
+                    Err(err)
+                }
+            }
+        })
+        .await?;
+
+        let previous_level = previous.safety_level;
+        let mut replayed_pages = 0;
+        let mut notice = None;
+        let mut running_sync = None;
+        match guard {
+            Some(guard) if sync_now => {
+                running_sync = Some(sync::start_with_claim(self, source.id, false, guard));
+            }
+            Some(guard) => {
+                let raised = source.safety_level > previous_level;
+                if source.safety_level < previous_level {
+                    notice = Some(LOWERED_NOTICE.to_string());
+                }
+                let config = self.config.clone();
+                let target = source.clone();
+                let replayed = blocking(move || {
+                    let replayed = if raised {
+                        replay::resanitize_stored_with_claim(&config, &target, &guard, None)
+                    } else {
+                        Ok(0)
+                    };
+                    release_now(&config, guard, &target.name);
+                    replayed
+                })
+                .await;
+                match replayed {
+                    Ok(count) => replayed_pages = count,
+                    // The update itself is committed: report the failed sweep, do not undo it.
+                    Err(err) => {
+                        tracing::warn!(source = %source.name, error = %err, "offline re-sanitization after a level raise failed");
+                        notice = Some(format!(
+                            "Safety level raised, but re-sanitizing the stored pages failed \
+                             ({err}); run a Sync to finish."
+                        ));
+                    }
+                }
+            }
+            None => {}
+        }
+
+        let config = self.config.clone();
+        let name = source.name.clone();
+        let summary =
+            blocking(move || show_source(&config, &name).map(|detail| detail.source)).await?;
+        Ok(UpdateOutcome::Updated {
+            source: summary,
+            previous_level,
+            replayed_pages,
+            notice,
+            running_sync,
+        })
     }
 
     /// Remove a Source by name, cascading its stored Pages. Refused while it is syncing.
-    pub async fn remove(&self, name: &str) -> Result<Removal> {
+    pub async fn remove(&self, name: &str, policy: MutationPolicy) -> Result<Removal> {
         let Some(guard) = self.claim(name).await? else {
             return Ok(Removal::AlreadySyncing);
         };
         let config = self.config.clone();
         let name = name.to_string();
         // The guard moves into the hop, so the claim is held until the removal ends.
-        blocking(move || match remove_source(&config, &name) {
+        blocking(move || match remove_source(&config, &name, policy) {
             Ok(removed) => {
                 // Deleting the Source cascaded its claim row away.
                 guard.forget();
@@ -202,10 +338,7 @@ impl SourceLifecycle {
             }
             Err(err) => {
                 // Release before returning, so an immediate retry is not refused.
-                let released = open_rw_db(&config.db_path()).and_then(|conn| guard.release(&conn));
-                if let Err(release_err) = released {
-                    tracing::warn!(source = %name, error = %release_err, "failed to release sync claim");
-                }
+                release_now(&config, guard, &name);
                 Err(err)
             }
         })
@@ -292,6 +425,15 @@ impl SourceLifecycle {
     }
 }
 
+/// Release `guard` on a fresh connection now, logging a failure (the row is then an orphan
+/// this process may take over; ADR-0001).
+fn release_now(config: &VaultConfig, guard: ClaimGuard, name: &str) {
+    let released = open_rw_db(&config.db_path()).and_then(|conn| guard.release(&conn));
+    if let Err(err) = released {
+        tracing::warn!(source = %name, error = %err, "failed to release sync claim");
+    }
+}
+
 /// Run blocking work (SQLite, folder walks) on Tokio's blocking pool.
 async fn blocking<T, F>(work: F) -> Result<T>
 where
@@ -315,6 +457,8 @@ pub struct AddSourceParams {
     pub include_patterns: Vec<String>,
     pub exclude_patterns: Vec<String>,
     pub render_js: bool,
+    /// `None` uses the kind's default ([`SafetyLevel::default_for`]).
+    pub safety_level: Option<SafetyLevel>,
 }
 
 /// Partial update parameters for an existing source.
@@ -327,6 +471,9 @@ pub struct UpdateSourceParams {
     pub include_patterns: Option<Vec<String>>,
     pub exclude_patterns: Option<Vec<String>>,
     pub render_js: Option<bool>,
+    pub safety_level: Option<SafetyLevel>,
+    /// Start a Sync with the claim the update holds. Ignored for an untrusted agent.
+    pub sync_now: bool,
 }
 
 /// Metadata returned when removing a source.
@@ -354,7 +501,11 @@ fn validate_patterns(
     }
 }
 
-fn register_source_row(config: &VaultConfig, params: AddSourceParams) -> Result<SourceRecord> {
+fn register_source_row(
+    config: &VaultConfig,
+    params: AddSourceParams,
+    policy: MutationPolicy,
+) -> Result<SourceRecord> {
     let (kind, normalized_origin) = classify_origin(&params.origin)?;
     if kind == SourceKind::Web {
         check_private_origin(&normalized_origin, config.allow_private_origins)?;
@@ -376,8 +527,16 @@ fn register_source_row(config: &VaultConfig, params: AddSourceParams) -> Result<
     let tags = normalize_string_list(params.tags);
     let includes = normalize_string_list(params.include_patterns);
     let excludes = normalize_string_list(params.exclude_patterns);
+    let posture = SafetyPosture {
+        level: params
+            .safety_level
+            .unwrap_or_else(|| SafetyLevel::default_for(kind)),
+        render_js: params.render_js,
+    };
 
-    let conn = open_rw_db(&config.db_path())?;
+    let mut conn = open_rw_db(&config.db_path())?;
+    // The duplicate check, the posture floor and the insert see one state of `sources`.
+    let conn = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     if let Some(existing_name) = conn
         .query_row(
@@ -392,6 +551,16 @@ fn register_source_row(config: &VaultConfig, params: AddSourceParams) -> Result<
         )));
     }
 
+    if policy == MutationPolicy::UntrustedAgent {
+        posture::check_add(
+            &conn,
+            kind,
+            &normalized_origin,
+            posture,
+            !includes.is_empty(),
+        )?;
+    }
+
     let slug = resolve_unique_slug(&conn, kind, &normalized_origin, params.name.as_deref())?;
     let tags_json = serialize_json_list(&tags)?;
     let includes_json = serialize_json_list(&includes)?;
@@ -400,8 +569,8 @@ fn register_source_row(config: &VaultConfig, params: AddSourceParams) -> Result<
     conn.execute(
         "INSERT INTO sources (
              name, kind, origin, tags, include_patterns, exclude_patterns,
-             max_pages, max_depth, render_js, refresh_interval_secs
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             max_pages, max_depth, render_js, refresh_interval_secs, safety_level
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             slug,
             kind.as_str(),
@@ -411,13 +580,16 @@ fn register_source_row(config: &VaultConfig, params: AddSourceParams) -> Result<
             excludes_json,
             i64::from(max_pages),
             i64::from(max_depth),
-            i64::from(params.render_js),
+            i64::from(posture.render_js),
             refresh_interval_secs,
+            posture.level.as_str(),
         ],
     )?;
 
     let source_id = conn.last_insert_rowid();
-    load_source_by_id(&conn, source_id)
+    let source = load_source_by_id(&conn, source_id)?;
+    conn.commit()?;
+    Ok(source)
 }
 
 fn validate_source_limits(
@@ -573,23 +745,26 @@ fn serialize_json_list(items: &[String]) -> Result<String> {
         .map_err(|err| VaultError::Other(format!("failed to serialize list: {err}")))
 }
 
-/// Update mutable configuration fields for an existing source.
+/// Update mutable configuration fields for an existing source inside one `BEGIN IMMEDIATE`
+/// transaction that re-reads it first. Returns the Source before and after.
 fn update_source(
     config: &VaultConfig,
     name: &str,
     params: UpdateSourceParams,
-) -> Result<SourceRecord> {
+    policy: MutationPolicy,
+) -> Result<(SourceRecord, SourceRecord)> {
     if !config.db_path().exists() {
         return Err(VaultError::NotFound(format!("source '{name}' not found")));
     }
 
-    let conn = open_rw_db(&config.db_path())?;
+    let mut conn = open_rw_db(&config.db_path())?;
+    let conn = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing = load_source_by_name(&conn, name)?;
 
     let tags = params
         .tags
         .map(normalize_string_list)
-        .unwrap_or(existing.tags);
+        .unwrap_or_else(|| existing.tags.clone());
     validate_patterns(
         existing.kind,
         &existing.origin,
@@ -599,11 +774,11 @@ fn update_source(
     let includes = params
         .include_patterns
         .map(normalize_string_list)
-        .unwrap_or(existing.include_patterns);
+        .unwrap_or_else(|| existing.include_patterns.clone());
     let excludes = params
         .exclude_patterns
         .map(normalize_string_list)
-        .unwrap_or(existing.exclude_patterns);
+        .unwrap_or_else(|| existing.exclude_patterns.clone());
 
     let refresh_interval_secs = params
         .refresh_interval_secs
@@ -611,8 +786,21 @@ fn update_source(
     let max_pages = params.max_pages.unwrap_or(existing.max_pages);
     let max_depth = params.max_depth.unwrap_or(existing.max_depth);
     let render_js = params.render_js.unwrap_or(existing.render_js);
+    let safety_level = params.safety_level.unwrap_or(existing.safety_level);
 
     validate_source_limits(refresh_interval_secs, max_pages, max_depth)?;
+    if policy == MutationPolicy::UntrustedAgent {
+        posture::check_update(
+            &conn,
+            &existing,
+            SafetyPosture {
+                level: safety_level,
+                render_js,
+            },
+            &includes,
+            includes != existing.include_patterns,
+        )?;
+    }
 
     let tags_json = serialize_json_list(&tags)?;
     let includes_json = serialize_json_list(&includes)?;
@@ -626,7 +814,8 @@ fn update_source(
              max_pages = ?5,
              max_depth = ?6,
              render_js = ?7,
-             refresh_interval_secs = ?8
+             refresh_interval_secs = ?8,
+             safety_level = ?9
          WHERE id = ?1",
         params![
             existing.id,
@@ -637,27 +826,33 @@ fn update_source(
             i64::from(max_depth),
             i64::from(render_js),
             refresh_interval_secs,
+            safety_level.as_str(),
         ],
     )?;
 
-    load_source_by_id(&conn, existing.id)
+    let updated = load_source_by_id(&conn, existing.id)?;
+    conn.commit()?;
+    Ok((existing, updated))
 }
 
 /// Remove a source by slug name, cascading stored pages and returning deleted count.
-fn remove_source(config: &VaultConfig, name: &str) -> Result<RemovedSource> {
+fn remove_source(
+    config: &VaultConfig,
+    name: &str,
+    policy: MutationPolicy,
+) -> Result<RemovedSource> {
     if !config.db_path().exists() {
         return Err(VaultError::NotFound(format!("source '{name}' not found")));
     }
 
     let mut conn = open_rw_db(&config.db_path())?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let source_id: i64 = tx
-        .query_row("SELECT id FROM sources WHERE name = ?1", [name], |r| {
-            r.get(0)
-        })
-        .optional()?
-        .ok_or_else(|| VaultError::NotFound(format!("source '{name}' not found")))?;
+    let source = load_source_by_name(&tx, name)?;
+    if policy == MutationPolicy::UntrustedAgent {
+        posture::check_remove(&source)?;
+    }
+    let source_id = source.id;
 
     let pages_count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM pages WHERE source_id = ?1",

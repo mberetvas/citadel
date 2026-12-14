@@ -10,7 +10,10 @@ use crate::config::VaultConfig;
 use crate::db::{execute_readonly_query, open_rw_db};
 use crate::error::{Result, VaultError};
 use crate::ingest::SyncSummary;
-use crate::sources::{AddSourceParams, Removal, SourceLifecycle, SyncOutcome, UpdateSourceParams};
+use crate::sources::{
+    AddSourceParams, MutationPolicy, Removal, SourceLifecycle, SyncOutcome, UpdateOutcome,
+    UpdateSourceParams,
+};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
@@ -330,10 +333,11 @@ async fn call_manage_add(
         include_patterns: args.include_patterns.unwrap_or_default(),
         exclude_patterns: args.exclude_patterns.unwrap_or_default(),
         render_js: args.render_js.unwrap_or(false),
+        safety_level: None,
     };
 
     let added = SourceLifecycle::new(config.clone())
-        .add(params, sync_now)
+        .add(params, sync_now, MutationPolicy::UntrustedAgent)
         .await
         .map_err(|err| err.to_string())?;
 
@@ -423,19 +427,27 @@ async fn call_manage_update(
         include_patterns: args.include_patterns,
         exclude_patterns: args.exclude_patterns,
         render_js: args.render_js,
+        safety_level: None,
+        sync_now: false,
     };
 
-    let lifecycle = SourceLifecycle::new(config.clone());
-    let name = name.to_string();
-    let source = tokio::task::spawn_blocking(move || lifecycle.update(&name, params))
+    let outcome = SourceLifecycle::new(config.clone())
+        .update(name, params, MutationPolicy::UntrustedAgent)
         .await
-        .map_err(|err| format!("update task failed: {err}"))?
         .map_err(|err| err.to_string())?;
 
-    Ok(json!({
-        "action": "update",
-        "source": source,
-    }))
+    Ok(match outcome {
+        UpdateOutcome::Updated { source, .. } => json!({
+            "action": "update",
+            "source": source,
+        }),
+        UpdateOutcome::AlreadySyncing => json!({
+            "action": "update",
+            "outcome": "already_syncing",
+            "name": name,
+            "message": format!("source '{name}' is syncing; nothing was changed, try again when it finishes"),
+        }),
+    })
 }
 
 async fn call_manage_remove(
@@ -444,7 +456,7 @@ async fn call_manage_remove(
 ) -> std::result::Result<Value, String> {
     let name = require_non_empty_name(args.name.as_deref(), "remove")?;
     let removal = SourceLifecycle::new(config.clone())
-        .remove(name)
+        .remove(name, MutationPolicy::UntrustedAgent)
         .await
         .map_err(|err| err.to_string())?;
 
@@ -654,6 +666,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("seed local source");
