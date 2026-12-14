@@ -315,6 +315,10 @@ pub async fn run_update<W: Write>(opts: UpdateOpts, out: &mut W) -> Result<()> {
     installed?;
 
     writeln!(out, "Updated citadel from v{current} to v{latest}.")?;
+    writeln!(
+        out,
+        "Run `citadel skill install --force` to refresh installed SKILL.md copies."
+    )?;
 
     // Restart running native daemon if active.
     if let Ok(DaemonStatus::Running(old_pid)) = crate::daemon::daemon_status(&opts.config) {
@@ -1055,6 +1059,11 @@ mod tests {
         .await
         .expect("end-to-end update should succeed");
         server.abort();
+        let text = String::from_utf8(out).expect("utf-8 output");
+        assert!(
+            text.contains("citadel skill install --force"),
+            "update must remind to refresh installed skills: {text}"
+        );
 
         assert_eq!(
             std::fs::read(&fake_bin).expect("read upgraded bin"),
