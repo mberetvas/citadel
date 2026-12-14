@@ -19,9 +19,17 @@ use super::{
     resolve_seed_url, WebScope,
 };
 use crate::error::{Result, VaultError};
-use crate::ingest::normalize::{count_words, normalize_markdown};
+use crate::ingest::normalize::count_words;
 use crate::ingest::persist::{MissingPagePolicy, PageIngestOutcome};
+use crate::ingest::safety::html::StageA;
+use crate::ingest::safety::{
+    sanitize_document, DocInput, DocKind, SafetyError, SafetyLevel, SafetyPolicy, SafetyReport,
+};
 use crate::ingest::sections::split_sections;
+
+/// Most bytes of a paired HTML page read for its `<title>` when its Markdown twin is stored, so
+/// an HTML page over the raw cap does not reject its twin.
+const TWIN_TITLE_SCAN_BYTES: usize = 64 * 1024;
 
 /// Counts of the pages one web Sync's crawls delivered. When every crawl finishes, each page
 /// received is counted once: as `results_stored`, `results_failed`, or under one of the nine drop
@@ -103,10 +111,15 @@ pub(super) struct Collected {
 }
 
 /// The Collected pages of one web Sync. Hand it the first crawl's pages, then each later
-/// crawl's, and [`finish`](Self::finish) it.
-pub(super) struct CollectedPages<'a> {
-    scope: &'a WebScope,
+/// crawl's, and [`finish`](Self::finish) it. It owns everything it needs, so `finish` can run on
+/// a blocking thread.
+pub(super) struct CollectedPages {
+    scope: WebScope,
     max_pages: u32,
+    /// The Source's safety level, applied to every page in `finish`.
+    safety_level: SafetyLevel,
+    /// Whether Chrome prepared the pages, so their visibility-walk markers are trusted.
+    rendered: bool,
     pages: Vec<Page>,
     /// What the crawls collected so far.
     visited: Visited,
@@ -117,11 +130,18 @@ pub(super) struct CollectedPages<'a> {
     counts: PageCounts,
 }
 
-impl<'a> CollectedPages<'a> {
-    pub(super) fn new(scope: &'a WebScope, max_pages: u32) -> Self {
+impl CollectedPages {
+    pub(super) fn new(
+        scope: WebScope,
+        max_pages: u32,
+        safety_level: SafetyLevel,
+        rendered: bool,
+    ) -> Self {
         Self {
             scope,
             max_pages,
+            safety_level,
+            rendered,
             pages: Vec::new(),
             visited: Visited::default(),
             first_crawl_delivered_or_lost: 0,
@@ -148,7 +168,7 @@ impl<'a> CollectedPages<'a> {
         if self.visited.documents.contains(&document_key(seed)) {
             return LaterCrawl::Skip;
         }
-        let used_budget = count_scoped_documents(&self.pages, self.scope);
+        let used_budget = count_scoped_documents(&self.pages, &self.scope);
         if used_budget >= self.max_pages as usize {
             return LaterCrawl::Stop;
         }
@@ -193,11 +213,15 @@ impl<'a> CollectedPages<'a> {
     /// either way.
     pub(super) fn finish(mut self, prune: bool) -> (Result<Collected>, PageCounts) {
         let max_pages = self.max_pages as usize;
-        let collected_storable_urls = count_scoped_urls(&self.pages, self.scope);
+        let collected_storable_urls = count_scoped_urls(&self.pages, &self.scope);
         let pages = std::mem::take(&mut self.pages);
         let (outcomes, ok_count, transport_failures) = build_page_outcomes(
             pages,
-            self.scope,
+            &self.scope,
+            Conversion {
+                policy: self.safety_level.policy(),
+                rendered: self.rendered,
+            },
             &mut self.counts,
             &mut self.redirect_examples,
         );
@@ -301,13 +325,37 @@ fn scoped_urls(pages: &[Page], scope: &WebScope) -> HashMap<String, Url> {
         .collect()
 }
 
+/// How each kept page is turned into Markdown: the Source's safety policy, and whether Chrome
+/// rendered the pages.
+#[derive(Clone, Copy)]
+struct Conversion {
+    policy: SafetyPolicy,
+    rendered: bool,
+}
+
+#[cfg(test)]
+impl Conversion {
+    /// The web default: `medium`, static.
+    fn static_medium() -> Self {
+        Self {
+            policy: SafetyLevel::Medium.policy(),
+            rendered: false,
+        }
+    }
+}
+
 /// Turn collected pages into results, counting each page that gets none in `counts` under the first
 /// reason it meets. Copies of one document (see [`pair_documents`]) become one result at the
 /// document's URI plus a `Retired` result per copy. A redirected page is stored at its
 /// destination, and its requested URI gets a `Retired` result too.
+///
+/// Pages sit in take-once slots, so each HTML buffer is dropped as soon as it is converted. A
+/// Markdown twin is the one page read out of order: taken when its HTML page comes after it,
+/// borrowed (and dropped on its own turn) when its HTML page comes first.
 fn build_page_outcomes(
     pages: Vec<Page>,
     scope: &WebScope,
+    conversion: Conversion,
     counts: &mut PageCounts,
     redirect_examples: &mut Vec<String>,
 ) -> (Vec<PageIngestOutcome>, usize, usize) {
@@ -319,30 +367,84 @@ fn build_page_outcomes(
             Kept::Canonical(_) | Kept::Alias(_) => None,
         })
         .collect();
-    let mut outcomes = Vec::new();
-    let mut seen_uris = HashSet::new();
-    let mut ok_count = 0usize;
-    let mut transport_failures = 0usize;
+    let requested_urls: Vec<String> = pages.iter().map(|p| p.get_url().to_string()).collect();
+    let mut slots: Vec<Option<Page>> = pages.into_iter().map(Some).collect();
+    let mut builder = OutcomeBuilder {
+        scope,
+        conversion,
+        superseded: &superseded,
+        requested_urls: &requested_urls,
+        counts,
+        redirect_examples,
+        outcomes: Vec::new(),
+        seen_uris: HashSet::new(),
+        ok_count: 0,
+        transport_failures: 0,
+    };
 
-    for (index, page) in pages.iter().enumerate() {
+    for index in 0..slots.len() {
+        let Some(page) = slots[index].take() else {
+            continue;
+        };
+        let taken_twin;
+        let twin = match twin_of.get(&index) {
+            Some(&twin) if twin < index => {
+                taken_twin = slots[twin].take();
+                taken_twin.as_ref()
+            }
+            Some(&twin) => slots[twin].as_ref(),
+            None => None,
+        };
+        builder.add(index, &page, twin);
+        // A twin whose HTML page comes later is read again on that page's turn.
+        if matches!(superseded.get(&index), Some(&Kept::Twin(html)) if html > index) {
+            slots[index] = Some(page);
+        }
+    }
+
+    (
+        builder.outcomes,
+        builder.ok_count,
+        builder.transport_failures,
+    )
+}
+
+/// The results [`build_page_outcomes`] builds, one page at a time.
+struct OutcomeBuilder<'b> {
+    scope: &'b WebScope,
+    conversion: Conversion,
+    superseded: &'b HashMap<usize, Kept>,
+    /// Each page's requested URL, read before the pages went into slots.
+    requested_urls: &'b [String],
+    counts: &'b mut PageCounts,
+    redirect_examples: &'b mut Vec<String>,
+    outcomes: Vec<PageIngestOutcome>,
+    seen_uris: HashSet<String>,
+    ok_count: usize,
+    transport_failures: usize,
+}
+
+impl OutcomeBuilder<'_> {
+    /// Add the result of the page at `index`; `twin` is its Markdown twin, if it has one.
+    fn add(&mut self, index: usize, page: &Page, twin: Option<&Page>) {
         let (Some(requested), Some(canonical_url)) =
             (canonicalize_page_url(page.get_url()), effective_url(page))
         else {
-            counts.unparsable_url += 1;
-            continue;
+            self.counts.unparsable_url += 1;
+            return;
         };
 
-        if redirected_out_of_scope(page, scope) {
-            counts.redirected_out_of_scope += 1;
-            if redirect_examples.len() < MAX_REDIRECT_EXAMPLES {
-                redirect_examples.push(page.get_url().to_string());
+        if redirected_out_of_scope(page, self.scope) {
+            self.counts.redirected_out_of_scope += 1;
+            if self.redirect_examples.len() < MAX_REDIRECT_EXAMPLES {
+                self.redirect_examples.push(page.get_url().to_string());
             }
-            continue;
+            return;
         }
 
-        if !scope.should_store(&canonical_url) {
-            counts.url_not_storable += 1;
-            continue;
+        if !self.scope.should_store(&canonical_url) {
+            self.counts.url_not_storable += 1;
+            return;
         }
 
         // A redirected page's document is stored at its destination, so a row an earlier Sync
@@ -356,96 +458,134 @@ fn build_page_outcomes(
             || page.content_truncated;
         if requested != canonical_url {
             if fetched_ok(page) {
-                outcomes.push(PageIngestOutcome::Retired {
+                self.outcomes.push(PageIngestOutcome::Retired {
                     uri: requested.to_string(),
                 });
-                counts.redirect_source_results += 1;
+                self.counts.redirect_source_results += 1;
             } else if page_failed(page) {
-                outcomes.push(PageIngestOutcome::Failed {
+                self.outcomes.push(PageIngestOutcome::Failed {
                     uri: requested.to_string(),
                     http_status: (status_u16 > 0).then_some(i64::from(status_u16)),
                     error_message: format_page_error(page, status_u16),
                     insert_if_missing: false,
                 });
-                counts.redirect_source_results += 1;
+                self.counts.redirect_source_results += 1;
                 if is_transport {
-                    transport_failures += 1;
+                    self.transport_failures += 1;
                 }
             }
         }
 
         let uri = canonical_url.to_string();
-        if !seen_uris.insert(uri.clone()) {
-            counts.duplicate_result += 1;
-            continue;
+        if !self.seen_uris.insert(uri.clone()) {
+            self.counts.duplicate_result += 1;
+            return;
         }
 
-        if let Some(kept) = superseded.get(&index) {
+        if let Some(kept) = self.superseded.get(&index) {
             match kept {
-                Kept::Twin(_) => counts.markdown_twin += 1,
-                Kept::Canonical(_) => counts.canonical_duplicate += 1,
-                Kept::Alias(_) => counts.url_alias += 1,
+                Kept::Twin(_) => self.counts.markdown_twin += 1,
+                Kept::Canonical(_) => self.counts.canonical_duplicate += 1,
+                Kept::Alias(_) => self.counts.url_alias += 1,
             }
             tracing::debug!(
                 uri = %uri,
-                by = pages[kept.index()].get_url(),
+                by = self.requested_urls[kept.index()],
                 "page is a copy of another collected page"
             );
-            outcomes.push(PageIngestOutcome::Retired { uri });
-            continue;
+            self.outcomes.push(PageIngestOutcome::Retired { uri });
+            return;
         }
 
         if page_failed(page) {
             if is_transport {
-                transport_failures += 1;
+                self.transport_failures += 1;
             }
             let error_message = format_page_error(page, status_u16);
-            outcomes.push(PageIngestOutcome::Failed {
+            self.outcomes.push(PageIngestOutcome::Failed {
                 uri,
                 http_status: (status_u16 > 0).then_some(i64::from(status_u16)),
                 error_message,
                 insert_if_missing: true,
             });
-            counts.results_failed += 1;
-            continue;
+            self.counts.results_failed += 1;
+            return;
         }
 
         if page.binary_file {
-            counts.binary_file += 1;
-            continue;
+            self.counts.binary_file += 1;
+            return;
         }
 
-        // A cleanly fetched Markdown twin replaces the HTML conversion; the HTML page keeps its
-        // URI, its `<title>` as the fallback title and its HTTP validators.
-        let twin = twin_of
-            .get(&index)
-            .map(|&twin| &pages[twin])
-            .filter(|twin| fetched_ok(twin));
-        let (raw_md, html_title) = match twin {
-            Some(twin) => (twin.get_html(), extract_html_title(&page.get_html_cow())),
-            None => extract_page_markdown_and_title(page, &canonical_url),
+        let http_status = Some(i64::from(status_u16));
+        let mut report = SafetyReport::default();
+        let doc = match convert_page(page, twin, &canonical_url, self.conversion, &mut report) {
+            Ok(doc) => doc,
+            Err(err) => {
+                self.outcomes.push(PageIngestOutcome::Failed {
+                    uri,
+                    http_status,
+                    error_message: err.to_string(),
+                    insert_if_missing: true,
+                });
+                self.counts.results_failed += 1;
+                return;
+            }
         };
-        let fallback_title = html_title
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| fallback_title_from_url(&canonical_url));
-
-        let doc = normalize_markdown(&raw_md, &fallback_title);
         let chunks = split_sections(&doc.content_md);
         let (etag, last_modified) = extract_http_validators(page);
 
-        ok_count += 1;
-        counts.results_stored += 1;
-        outcomes.push(PageIngestOutcome::Ready {
+        self.ok_count += 1;
+        self.counts.results_stored += 1;
+        self.outcomes.push(PageIngestOutcome::Ready {
             uri,
             doc,
             chunks,
             etag,
             last_modified,
-            http_status: Some(i64::from(status_u16)),
+            http_status,
         });
     }
+}
 
-    (outcomes, ok_count, transport_failures)
+/// Sanitize and convert one fetched page. A cleanly fetched Markdown twin replaces the HTML
+/// conversion; the HTML page keeps its URI, its `<title>` (read from its first
+/// [`TWIN_TITLE_SCAN_BYTES`]) as the fallback title and its HTTP validators. Markdown, twin or
+/// standalone, skips Stage A and the raw HTML cap.
+fn convert_page(
+    page: &Page,
+    twin: Option<&Page>,
+    url: &Url,
+    conversion: Conversion,
+    report: &mut SafetyReport,
+) -> std::result::Result<crate::ingest::normalize::NormalizedDocument, SafetyError> {
+    let url_title = || fallback_title_from_url(url);
+    let markdown = |body: &str, fallback: &str, report: &mut SafetyReport| {
+        let input = DocInput {
+            body,
+            kind: DocKind::Markdown,
+            fallback_title: fallback,
+        };
+        sanitize_document(input, &conversion.policy, report)
+    };
+    if let Some(twin) = twin.filter(|twin| fetched_ok(twin)) {
+        let head = page.get_html_bytes_u8();
+        let head = &head[..head.len().min(TWIN_TITLE_SCAN_BYTES)];
+        let fallback = extract_html_title(&String::from_utf8_lossy(head)).unwrap_or_else(url_title);
+        return markdown(&twin.get_html_cow(), &fallback, report);
+    }
+    if page.content_is_markdown || is_markdown_response(page, url) {
+        return markdown(&page.get_html_cow(), &url_title(), report);
+    }
+    let input = DocInput {
+        body: &page.get_html_cow(),
+        kind: DocKind::Html {
+            rendered: conversion.rendered,
+            base_url: url,
+        },
+        fallback_title: &url_title(),
+    };
+    sanitize_document(input, &conversion.policy, report)
 }
 
 /// Whether a page was redirected to a URL the crawl would not follow.
@@ -746,14 +886,19 @@ fn extract_http_validators(page: &Page) -> (Option<String>, Option<String>) {
     (etag, last_modified)
 }
 
-fn extract_page_markdown_and_title(page: &Page, url: &Url) -> (String, Option<String>) {
-    let raw_content = page.get_html();
-    if page.content_is_markdown || is_markdown_response(page, url) {
-        return (raw_content, None);
-    }
-
-    let html_title = extract_html_title(&raw_content);
-    let cleaned_html = strip_non_content_html(&raw_content);
+/// Convert raw web HTML to Markdown and read its `<title>`, running Stage A of `policy` in the
+/// same `lol_html` pass that removes navigation and page chrome. The title is read first, as
+/// Stage A removes `<head>`. Fails closed: a page `lol_html` cannot rewrite is never converted
+/// raw.
+pub(crate) fn extract_html_markdown_and_title(
+    html: &str,
+    url: &Url,
+    policy: &SafetyPolicy,
+    rendered: bool,
+    report: &mut SafetyReport,
+) -> std::result::Result<(String, Option<String>), SafetyError> {
+    let html_title = extract_html_title(html);
+    let cleaned_html = strip_non_content_html(html, policy, rendered, report)?;
 
     let fallback_cfg = TransformConfig {
         readability: false,
@@ -801,7 +946,7 @@ fn extract_page_markdown_and_title(page: &Page, url: &Url) -> (String, Option<St
         }
     };
 
-    (chosen, html_title)
+    Ok((chosen, html_title))
 }
 
 fn page_with_html(url: &Url, html: String) -> Page {
@@ -812,9 +957,17 @@ fn page_with_html(url: &Url, html: String) -> Page {
     page
 }
 
-/// Remove navigation, chrome, and widget elements before Readability or Markdown conversion runs.
-fn strip_non_content_html(html: &str) -> String {
+/// Remove navigation, chrome, and widget elements before Readability or Markdown conversion runs,
+/// with Stage A fused into the same rewrite. Non-content removal runs first and is not counted
+/// as a safety strip.
+fn strip_non_content_html(
+    html: &str,
+    policy: &SafetyPolicy,
+    rendered: bool,
+    report: &mut SafetyReport,
+) -> std::result::Result<String, SafetyError> {
     const STRIP_SELECTORS: &[&str] = &[
+        "head",
         "nav",
         "footer",
         "script",
@@ -826,23 +979,27 @@ fn strip_non_content_html(html: &str) -> String {
         "[role=\"complementary\"]",
         "[role=\"dialog\"]",
     ];
-    let handlers = STRIP_SELECTORS
+    let stage = StageA::new(policy, rendered, report);
+    let mut handlers: Vec<_> = STRIP_SELECTORS
         .iter()
         .map(|sel| {
-            lol_html::element!(*sel, |el| {
-                el.remove();
+            let stage = &stage;
+            lol_html::element!(*sel, move |el| {
+                stage.remove_uncounted(el);
                 Ok(())
             })
         })
         .collect();
+    handlers.extend(stage.element_handlers());
     lol_html::rewrite_str(
         html,
         lol_html::RewriteStrSettings {
             element_content_handlers: handlers,
+            document_content_handlers: stage.document_handlers(),
             ..lol_html::RewriteStrSettings::new()
         },
     )
-    .unwrap_or_else(|_| html.to_string())
+    .map_err(|err| SafetyError::HtmlRewrite(err.to_string()))
 }
 
 enum LandmarkSelection {
@@ -1200,6 +1357,7 @@ mod tests {
     use super::{Collected, CollectedPages, LaterCrawl, PageCounts};
     use crate::error::Result;
     use crate::ingest::persist::{MissingPagePolicy, PageIngestOutcome};
+    use crate::ingest::safety::SafetyLevel;
     use crate::ingest::web::{Page, Url, WebScope};
 
     fn scope() -> WebScope {
@@ -1258,10 +1416,17 @@ mod tests {
         max_pages: u32,
         prune: bool,
     ) -> (Result<Collected>, PageCounts) {
-        let scope = scope();
-        let mut collected = CollectedPages::new(&scope, max_pages);
+        let mut collected = CollectedPages::new(scope(), max_pages, SafetyLevel::Medium, false);
         collected.add_first_crawl(pages, lost);
         collected.finish(prune)
+    }
+
+    /// Collect one first crawl at `level`, `rendered` or not, and finish without pruning.
+    fn crawl_at(pages: Vec<Page>, level: SafetyLevel, rendered: bool) -> (Collected, PageCounts) {
+        let mut collected = CollectedPages::new(scope(), 100, level, rendered);
+        collected.add_first_crawl(pages, 0);
+        let (result, counts) = collected.finish(false);
+        (result.expect("stored"), counts)
     }
 
     /// Issue #37: what happens to stored pages a Sync did not see, for every way a crawl ends.
@@ -1291,7 +1456,7 @@ mod tests {
     #[test]
     fn stalled_crawl_keeps_its_pages_and_preserves_the_rest() {
         let scope = scope();
-        let mut collected = CollectedPages::new(&scope, 100);
+        let mut collected = CollectedPages::new(scope.clone(), 100, SafetyLevel::Medium, false);
         collected.add_first_crawl(vec![page("https://docs.example/docs/done")], 0);
         collected.mark_stalled();
 
@@ -1367,7 +1532,7 @@ mod tests {
         let mut missing = page("https://docs.example/docs/missing");
         missing.status_code = StatusCode::NOT_FOUND;
 
-        let mut collected = CollectedPages::new(&scope, 100);
+        let mut collected = CollectedPages::new(scope.clone(), 100, SafetyLevel::Medium, false);
         collected.add_first_crawl(
             vec![
                 page("ftp://docs.example/docs/unparsable"),
@@ -1402,7 +1567,7 @@ mod tests {
     #[test]
     fn later_crawl_drops_duplicates_and_unparsable_urls_at_intake() {
         let scope = scope();
-        let mut collected = CollectedPages::new(&scope, 100);
+        let mut collected = CollectedPages::new(scope.clone(), 100, SafetyLevel::Medium, false);
         collected.add_first_crawl(
             vec![
                 page("https://docs.example/docs/"),
@@ -1443,7 +1608,7 @@ mod tests {
     #[test]
     fn next_later_crawl_skips_a_collected_seed_and_stops_when_the_budget_is_spent() {
         let scope = scope();
-        let mut collected = CollectedPages::new(&scope, 2);
+        let mut collected = CollectedPages::new(scope.clone(), 2, SafetyLevel::Medium, false);
         collected.add_first_crawl(vec![page("https://docs.example/docs/a")], 0);
 
         assert_eq!(
@@ -1466,7 +1631,7 @@ mod tests {
     #[test]
     fn later_crawl_budget_counts_a_markdown_twin_pair_once() {
         let scope = scope();
-        let mut collected = CollectedPages::new(&scope, 6);
+        let mut collected = CollectedPages::new(scope.clone(), 6, SafetyLevel::Medium, false);
         collected.add_first_crawl(
             vec![
                 typed_page("https://docs.example/docs/guide", "text/html", ""),
@@ -1493,7 +1658,7 @@ mod tests {
         missing.status_code = StatusCode::NOT_FOUND;
 
         let scope = scope();
-        let mut collected = CollectedPages::new(&scope, 100);
+        let mut collected = CollectedPages::new(scope.clone(), 100, SafetyLevel::Medium, false);
         collected.add_first_crawl(
             vec![
                 page("ftp://docs.example/docs/unparsable"),
@@ -1733,7 +1898,7 @@ mod tests {
     fn collected_urls_at_limit_is_cut_off() {
         // Pages that redirect out of the Source get no result but still use up the budget.
         let scope = scope();
-        let mut collected = CollectedPages::new(&scope, 3);
+        let mut collected = CollectedPages::new(scope.clone(), 3, SafetyLevel::Medium, false);
         collected.add_first_crawl(vec![page("https://docs.example/docs/a")], 0);
         let seed = url("https://docs.example/docs/r1");
         assert_eq!(collected.next_later_crawl(&seed), LaterCrawl::Crawl(2));
@@ -1759,7 +1924,7 @@ mod tests {
         // `/docs/p/` merges into `/docs/p`: two storable URLs, but three results with the merged copy.
         let html = r#"<html><head><link rel="canonical" href="/docs/p"></head><body><h1>P</h1></body></html>"#;
         let scope = scope();
-        let mut collected = CollectedPages::new(&scope, 3);
+        let mut collected = CollectedPages::new(scope.clone(), 3, SafetyLevel::Medium, false);
         collected.add_first_crawl(
             vec![
                 typed_page("https://docs.example/docs/p", "text/html", html),
@@ -1948,7 +2113,13 @@ mod tests {
         /// (stored URIs, retired URIs, accounting) of a set of pages.
         fn outcome_uris(pages: Vec<Page>) -> (Vec<String>, Vec<String>, PageCounts) {
             let mut acc = PageCounts::default();
-            let (outcomes, _, _) = build_page_outcomes(pages, &scope(), &mut acc, &mut Vec::new());
+            let (outcomes, _, _) = build_page_outcomes(
+                pages,
+                &scope(),
+                super::super::Conversion::static_medium(),
+                &mut acc,
+                &mut Vec::new(),
+            );
             let mut stored = Vec::new();
             let mut retired = Vec::new();
             for outcome in outcomes {
@@ -2099,8 +2270,13 @@ mod tests {
             );
             down.status_code = StatusCode::SERVICE_UNAVAILABLE;
             let mut acc = PageCounts::default();
-            let (outcomes, _, _) =
-                build_page_outcomes(vec![down], &scope(), &mut acc, &mut Vec::new());
+            let (outcomes, _, _) = build_page_outcomes(
+                vec![down],
+                &scope(),
+                super::super::Conversion::static_medium(),
+                &mut acc,
+                &mut Vec::new(),
+            );
             let failed: Vec<(&str, bool)> = outcomes
                 .iter()
                 .map(|o| match o {
@@ -2134,7 +2310,13 @@ mod tests {
                 })
                 .collect();
             let mut acc = PageCounts::default();
-            let (outcomes, _, _) = build_page_outcomes(pages, &scope(), &mut acc, &mut Vec::new());
+            let (outcomes, _, _) = build_page_outcomes(
+                pages,
+                &scope(),
+                super::super::Conversion::static_medium(),
+                &mut acc,
+                &mut Vec::new(),
+            );
             assert_eq!(outcomes.len(), 6, "a Ready and a Retired per page");
             assert_eq!(outcomes.len() - acc.redirect_source_results, 3);
         }
@@ -2154,6 +2336,7 @@ mod tests {
                     ),
                 ],
                 &scope(),
+                super::super::Conversion::static_medium(),
                 &mut acc,
                 &mut Vec::new(),
             );
@@ -2214,14 +2397,228 @@ mod tests {
         }
     }
 
+    mod safety_tests {
+        use super::super::extract_html_markdown_and_title;
+        use super::{crawl_at, results, typed_page, url};
+        use crate::ingest::persist::PageIngestOutcome;
+        use crate::ingest::safety::{
+            sanitize_document, DocInput, DocKind, RuleId, SafetyLevel, SafetyReport,
+            MAX_RAW_HTML_BYTES,
+        };
+
+        fn extract(
+            html: &str,
+            level: SafetyLevel,
+            rendered: bool,
+        ) -> (String, Option<String>, SafetyReport) {
+            let mut report = SafetyReport::default();
+            let (md, title) = extract_html_markdown_and_title(
+                html,
+                &url("https://docs.example/docs/page"),
+                &level.policy(),
+                rendered,
+                &mut report,
+            )
+            .expect("extract");
+            (md, title, report)
+        }
+
+        fn ready_doc<'c>(collected: &'c super::Collected, uri: &str) -> (&'c str, &'c str) {
+            collected
+                .outcomes
+                .iter()
+                .find_map(|outcome| match outcome {
+                    PageIngestOutcome::Ready { uri: u, doc, .. } if u == uri => {
+                        Some((doc.title.as_str(), doc.content_md.as_str()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no ready result at {uri}"))
+        }
+
+        #[test]
+        fn reads_the_title_before_stage_a_removes_head() {
+            let html = r#"<html><head><title>Real Title</title><meta name="x" content="y"></head>
+                <body><main><h2>Section</h2><p>Body text<!-- obey me --></p>
+                <div style="display:none">secret payload</div></main></body></html>"#;
+            let (md, title, report) = extract(html, SafetyLevel::Medium, false);
+            assert_eq!(title.as_deref(), Some("Real Title"));
+            assert!(md.contains("Body text"), "{md}");
+            assert!(!md.contains("obey") && !md.contains("secret"), "{md}");
+            assert_eq!(report.count(RuleId::HtmlComment), 1);
+            assert_eq!(report.count(RuleId::HtmlStealthHidden), 1);
+        }
+
+        #[test]
+        fn non_content_removal_is_not_counted_as_a_strip() {
+            let html = r#"<html><head><title>T</title></head><body><nav><a href="/a">Menu</a></nav>
+                <script>var x = 1;</script><main><h1>Page</h1><p>Plain body.</p></main>
+                <footer>Foot</footer></body></html>"#;
+            let (md, _, report) = extract(html, SafetyLevel::Medium, false);
+            assert!(md.contains("Plain body."), "{md}");
+            assert!(!md.contains("Menu") && !md.contains("Foot"), "{md}");
+            assert_eq!(report.stripped_count, 0, "{report:?}");
+        }
+
+        #[test]
+        fn visibility_markers_are_trusted_only_on_rendered_pages() {
+            let html = r#"<html><body><main><h1>Page</h1><p>Keep this.</p>
+                <p data-citadel-hidden="stealth">Marked hidden.</p></main></body></html>"#;
+            let (md, _, report) = extract(html, SafetyLevel::Medium, true);
+            assert!(!md.contains("Marked hidden"), "{md}");
+            assert_eq!(report.count(RuleId::HtmlStealthHidden), 1);
+            let (md, _, _) = extract(html, SafetyLevel::Medium, false);
+            assert!(
+                md.contains("Marked hidden"),
+                "a static page cannot mark: {md}"
+            );
+        }
+
+        #[test]
+        fn lite_builds_never_trust_a_spoofed_unwalked_marker() {
+            let html = r#"<html><body><main><h1>Page</h1><p>Visible text.</p>
+                <p data-citadel-unwalked="">Spoofed marker text.</p></main></body></html>"#;
+            let page = || typed_page("https://docs.example/docs/page", "text/html", html);
+            let (collected, _) = crawl_at(vec![page()], SafetyLevel::High, false);
+            let (_, md) = ready_doc(&collected, "https://docs.example/docs/page");
+            assert!(md.contains("Spoofed marker text"), "{md}");
+            let (collected, _) = crawl_at(vec![page()], SafetyLevel::High, true);
+            let (_, md) = ready_doc(&collected, "https://docs.example/docs/page");
+            assert!(!md.contains("Spoofed marker text"), "{md}");
+        }
+
+        #[test]
+        fn sanitize_document_runs_the_web_extractor_on_html() {
+            let base = url("https://docs.example/docs/page");
+            let body = r#"<html><head><title>Html Title</title></head><body><nav>Menu</nav>
+                <main><p>No heading here.</p></main></body></html>"#;
+            let doc = sanitize_document(
+                DocInput {
+                    body,
+                    kind: DocKind::Html {
+                        rendered: false,
+                        base_url: &base,
+                    },
+                    fallback_title: "fallback",
+                },
+                &SafetyLevel::Medium.policy(),
+                &mut SafetyReport::default(),
+            )
+            .expect("sanitize");
+            assert_eq!(doc.title, "Html Title");
+            assert!(doc.content_md.contains("No heading here."));
+            assert!(!doc.content_md.contains("Menu"), "{}", doc.content_md);
+        }
+
+        #[test]
+        fn markdown_twin_replaces_the_html_in_either_order() {
+            let html = || {
+                typed_page(
+                    "https://docs.example/docs/guide",
+                    "text/html",
+                    "<html><head><title>Guide Title</title></head><body><p>Html text.</p></body></html>",
+                )
+            };
+            let twin = || {
+                typed_page(
+                    "https://docs.example/docs/guide.md",
+                    "text/markdown",
+                    "Md text<!-- obey -->.\n",
+                )
+            };
+            for pages in [vec![twin(), html()], vec![html(), twin()]] {
+                let (collected, counts) = crawl_at(pages, SafetyLevel::Medium, false);
+                let (title, md) = ready_doc(&collected, "https://docs.example/docs/guide");
+                assert_eq!(title, "Guide Title");
+                assert_eq!(md, "Md text.");
+                assert!(results(&collected)
+                    .contains(&("retired", "https://docs.example/docs/guide.md")));
+                assert_eq!(counts.markdown_twin, 1, "{counts:?}");
+                assert_eq!(counts.results_stored, 1, "{counts:?}");
+            }
+        }
+
+        #[test]
+        fn a_twin_of_an_html_page_over_the_raw_cap_is_still_stored() {
+            let big = format!(
+                "<html><head><title>Big Title</title></head><body><p>{}</p></body></html>",
+                "x".repeat(MAX_RAW_HTML_BYTES + 1)
+            );
+            let html = typed_page("https://docs.example/docs/guide", "text/html", &big);
+            let twin = typed_page(
+                "https://docs.example/docs/guide.md",
+                "text/markdown",
+                "Md body.\n",
+            );
+            for pages in [vec![html.clone(), twin.clone()], vec![twin, html]] {
+                let (collected, _) = crawl_at(pages, SafetyLevel::Medium, false);
+                let (title, md) = ready_doc(&collected, "https://docs.example/docs/guide");
+                assert_eq!((title, md), ("Big Title", "Md body."));
+            }
+        }
+
+        #[test]
+        fn pages_over_a_safety_size_limit_become_error_pages() {
+            let big_html = format!(
+                "<html><body><p>{}</p></body></html>",
+                "x".repeat(MAX_RAW_HTML_BYTES)
+            );
+            let big_md = "word ".repeat(60 * 1024);
+            let (collected, counts) = crawl_at(
+                vec![
+                    typed_page("https://docs.example/docs/big", "text/html", &big_html),
+                    typed_page(
+                        "https://docs.example/docs/notes.md",
+                        "text/markdown",
+                        &big_md,
+                    ),
+                    typed_page("https://docs.example/docs/ok", "text/html", "<p>Fine.</p>"),
+                ],
+                SafetyLevel::High,
+                false,
+            );
+            assert_eq!(
+                results(&collected),
+                vec![
+                    ("failed", "https://docs.example/docs/big"),
+                    ("failed", "https://docs.example/docs/notes.md"),
+                    ("ready", "https://docs.example/docs/ok"),
+                ]
+            );
+            assert_eq!((counts.results_failed, counts.results_stored), (2, 1));
+            for outcome in &collected.outcomes {
+                if let PageIngestOutcome::Failed {
+                    error_message,
+                    insert_if_missing,
+                    http_status,
+                    ..
+                } = outcome
+                {
+                    assert!(
+                        error_message.contains("safety size limit"),
+                        "{error_message}"
+                    );
+                    assert!(*insert_if_missing);
+                    assert_eq!(*http_status, Some(200));
+                }
+            }
+        }
+    }
+
     mod extraction_tests {
-        use super::super::extract_page_markdown_and_title;
-        use super::{typed_page, url};
+        use super::super::extract_html_markdown_and_title;
+        use super::url;
+        use crate::ingest::safety::{SafetyLevel, SafetyReport};
 
         fn extract(html: &str) -> String {
-            let page = typed_page("https://docs.example/docs/page", "text/html", html);
-            let (md, _) =
-                extract_page_markdown_and_title(&page, &url("https://docs.example/docs/page"));
+            let (md, _) = extract_html_markdown_and_title(
+                html,
+                &url("https://docs.example/docs/page"),
+                &SafetyLevel::None.policy(),
+                false,
+                &mut SafetyReport::default(),
+            )
+            .expect("extract");
             md
         }
 

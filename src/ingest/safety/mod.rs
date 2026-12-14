@@ -402,8 +402,9 @@ pub fn sanitize_document(
                     limit: MAX_RAW_HTML_BYTES,
                 });
             }
-            let (markdown, title) =
-                extract_html_markdown_and_title(input.body, rendered, base_url, policy, report)?;
+            let (markdown, title) = crate::ingest::web::extract_html_markdown_and_title(
+                input.body, base_url, policy, rendered, report,
+            )?;
             check_ceiling(markdown.len())?;
             let fallback = title.as_deref().unwrap_or(input.fallback_title);
             Ok(normalize_and_sanitize(&markdown, fallback, policy, report))
@@ -418,19 +419,6 @@ pub fn sanitize_document(
             ))
         }
     }
-}
-
-/// Phase 1 stand-in for the web extractor (ticket 06 wires `extract_html_markdown_and_title`
-/// from `ingest::web::collected`): runs Stage A and hands its HTML to Stage B as Markdown,
-/// whose raw-HTML rules then apply.
-fn extract_html_markdown_and_title(
-    html: &str,
-    rendered: bool,
-    _base_url: &Url,
-    policy: &SafetyPolicy,
-    report: &mut SafetyReport,
-) -> Result<(String, Option<String>), SafetyError> {
-    Ok((html::sanitize_html(html, policy, rendered, report)?, None))
 }
 
 #[cfg(test)]
