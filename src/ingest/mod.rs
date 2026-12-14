@@ -15,8 +15,8 @@ use crate::error::{Result, VaultError};
 
 pub use local::canonicalize_local_dir;
 pub use normalize::{
-    count_words, extract_title, normalize_markdown, normalize_whitespace, sha256_hex,
-    strip_volatile_frontmatter, unified_diff, NormalizedDocument, MAX_DIFF_BYTES,
+    count_words, extract_title, normalize_and_sanitize, normalize_markdown, normalize_whitespace,
+    sha256_hex, strip_volatile_frontmatter, unified_diff, NormalizedDocument, MAX_DIFF_BYTES,
 };
 pub use persist::SyncSummary;
 pub use read::{
@@ -26,7 +26,8 @@ pub use read::{
 };
 pub(crate) use read::{load_all_sources, load_source_by_id, load_source_by_name, read_vault};
 pub use safety::{
-    SafetyError, SafetyLevel, SafetyPolicy, SafetyPosture, SafetyReport, SANITIZER_VERSION,
+    diff_contains_disallowed_content, sanitize_document, SafetyError, SafetyLevel, SafetyPolicy,
+    SafetyPosture, SafetyReport, SANITIZER_VERSION,
 };
 pub use sections::{split_sections, SectionChunk};
 pub(crate) use size::source_sizes;

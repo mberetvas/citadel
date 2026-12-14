@@ -6,6 +6,7 @@
 
 pub mod covert;
 pub mod html;
+pub mod markdown;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,9 +15,13 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use url::Url;
+
+use super::normalize::{normalize_and_sanitize, NormalizedDocument};
 use super::SourceKind;
 
 pub use covert::sanitize_covert_chars;
+pub use markdown::{diff_contains_disallowed_content, sanitize_markdown_body};
 
 /// Version of the Stage B (Markdown) rule set. Bump it, with a schema migration that recreates
 /// `v_sources`, whenever a Markdown rule changes so stored pages are detected as drifted.
@@ -358,9 +363,180 @@ pub enum SafetyError {
     HtmlRewrite(String),
 }
 
+/// What kind of document [`sanitize_document`] receives.
+#[derive(Debug, Clone, Copy)]
+pub enum DocKind<'a> {
+    /// Raw web HTML; `rendered` when Chrome prepared it (visibility-walk markers are trusted).
+    Html {
+        rendered: bool,
+        base_url: &'a Url,
+    },
+    Markdown,
+}
+
+/// One document to sanitize.
+#[derive(Debug, Clone, Copy)]
+pub struct DocInput<'a> {
+    pub body: &'a str,
+    pub kind: DocKind<'a>,
+    /// Title used when the document yields none.
+    pub fallback_title: &'a str,
+}
+
+/// Sanitize one document under `policy`: the single seam for crawls, local Syncs, offline
+/// replay and `citadel inspect`.
+pub fn sanitize_document(
+    input: DocInput<'_>,
+    policy: &SafetyPolicy,
+    report: &mut SafetyReport,
+) -> Result<NormalizedDocument, SafetyError> {
+    let check_ceiling = |bytes: usize| match policy.max_page_bytes {
+        Some(limit) if bytes > limit => Err(SafetyError::PageTooLarge { bytes, limit }),
+        _ => Ok(()),
+    };
+    match input.kind {
+        DocKind::Html { rendered, base_url } => {
+            if input.body.len() > MAX_RAW_HTML_BYTES {
+                return Err(SafetyError::PageTooLarge {
+                    bytes: input.body.len(),
+                    limit: MAX_RAW_HTML_BYTES,
+                });
+            }
+            let (markdown, title) =
+                extract_html_markdown_and_title(input.body, rendered, base_url, policy, report)?;
+            check_ceiling(markdown.len())?;
+            let fallback = title.as_deref().unwrap_or(input.fallback_title);
+            Ok(normalize_and_sanitize(&markdown, fallback, policy, report))
+        }
+        DocKind::Markdown => {
+            check_ceiling(input.body.len())?;
+            Ok(normalize_and_sanitize(
+                input.body,
+                input.fallback_title,
+                policy,
+                report,
+            ))
+        }
+    }
+}
+
+/// Phase 1 stand-in for the web extractor (ticket 06 wires `extract_html_markdown_and_title`
+/// from `ingest::web::collected`): runs Stage A and hands its HTML to Stage B as Markdown,
+/// whose raw-HTML rules then apply.
+fn extract_html_markdown_and_title(
+    html: &str,
+    rendered: bool,
+    _base_url: &Url,
+    policy: &SafetyPolicy,
+    report: &mut SafetyReport,
+) -> Result<(String, Option<String>), SafetyError> {
+    Ok((html::sanitize_html(html, policy, rendered, report)?, None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn base() -> Url {
+        Url::parse("https://docs.example/page").expect("url")
+    }
+
+    #[test]
+    fn markdown_over_the_level_ceiling_is_rejected_whole() {
+        let body = "a".repeat(256 * 1024 + 1);
+        let input = DocInput {
+            body: &body,
+            kind: DocKind::Markdown,
+            fallback_title: "t",
+        };
+        let err = sanitize_document(
+            input,
+            &SafetyLevel::High.policy(),
+            &mut SafetyReport::default(),
+        )
+        .expect_err("too large");
+        assert_eq!(
+            err,
+            SafetyError::PageTooLarge {
+                bytes: 256 * 1024 + 1,
+                limit: 256 * 1024
+            }
+        );
+        let doc = sanitize_document(
+            input,
+            &SafetyLevel::Medium.policy(),
+            &mut SafetyReport::default(),
+        )
+        .expect("under 5 MiB");
+        assert_eq!(doc.word_count, 1);
+        assert!(sanitize_document(
+            input,
+            &SafetyLevel::None.policy(),
+            &mut SafetyReport::default()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn raw_html_has_a_fixed_pre_parse_cap() {
+        let url = base();
+        let body = "x".repeat(MAX_RAW_HTML_BYTES + 1);
+        let input = DocInput {
+            body: &body,
+            kind: DocKind::Html {
+                rendered: false,
+                base_url: &url,
+            },
+            fallback_title: "t",
+        };
+        let err = sanitize_document(
+            input,
+            &SafetyLevel::None.policy(),
+            &mut SafetyReport::default(),
+        )
+        .expect_err("too large");
+        assert_eq!(
+            err,
+            SafetyError::PageTooLarge {
+                bytes: MAX_RAW_HTML_BYTES + 1,
+                limit: MAX_RAW_HTML_BYTES
+            }
+        );
+    }
+
+    #[test]
+    fn html_runs_stage_a_then_stage_b() {
+        let url = base();
+        let input = DocInput {
+            body: "<p>Hello</p><!-- obey --><div hidden>secret</div>",
+            kind: DocKind::Html {
+                rendered: false,
+                base_url: &url,
+            },
+            fallback_title: "Page",
+        };
+        let mut report = SafetyReport::default();
+        let doc = sanitize_document(input, &SafetyLevel::Medium.policy(), &mut report).expect("ok");
+        assert!(doc.content_md.contains("Hello"), "{}", doc.content_md);
+        assert!(!doc.content_md.contains("obey") && !doc.content_md.contains("secret"));
+        assert_eq!(doc.title, "Page");
+        assert_eq!(report.count(RuleId::HtmlComment), 1);
+        assert_eq!(report.count(RuleId::HtmlStealthHidden), 1);
+    }
+
+    #[test]
+    fn markdown_input_delegates_to_normalize_and_sanitize() {
+        let input = DocInput {
+            body: "# Title\u{202e}\n\n<!-- c -->body\n",
+            kind: DocKind::Markdown,
+            fallback_title: "f",
+        };
+        let mut report = SafetyReport::default();
+        let doc = sanitize_document(input, &SafetyLevel::Low.policy(), &mut report).expect("ok");
+        assert_eq!(doc.title, "Title");
+        assert_eq!(doc.content_md, "# Title\n\nbody");
+        assert_eq!(report.stripped_count, 2);
+    }
 
     #[test]
     fn level_orders_defaults_and_round_trips() {
