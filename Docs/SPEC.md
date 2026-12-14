@@ -282,12 +282,13 @@ CREATE INDEX IF NOT EXISTS idx_sync_runs_source ON sync_runs(source_id, started_
 ### Read-Only MCP Safety Guardrails (`src/db/readonly.rs`)
 Every SQL statement executed through MCP passes **four layers of defense**:
 1. **OS/SQLite read-only mode:** `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`.
-2. **SQLite Authorizer callback:** Explicitly allows only `SQLITE_SELECT`, `SQLITE_READ`, `SQLITE_FUNCTION` (safe built-ins + FTS5 `bm25`/`snippet`/`highlight`), and denies `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `ATTACH`, `DETACH`, `PRAGMA`, `VACUUM`, and `load_extension`.
+2. **SQLite Authorizer callback:** Explicitly allows only `SQLITE_SELECT`, `SQLITE_READ`, `SQLITE_FUNCTION` (safe built-ins + FTS5 `bm25`/`snippet`/`highlight`), and denies `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `ATTACH`, `DETACH`, `PRAGMA`, `VACUUM`, and `load_extension`. `SQLITE_READ` is allowed only in the `main` database and only for one allowlist shared by MCP `query`, `citadel query` and the Web UI SQL Explorer: `sources`, `v_sources`, `pages`, `sections`, `pages_fts`/`sections_fts` and their `_data`/`_idx`/`_docsize`/`_config` shadow tables, `page_revisions`, `v_recent_changes`, `sync_runs`, `json_each`, `json_tree`, `sqlite_master`, `sqlite_schema`. Every other table, `sync_claims` included, is denied whichever columns a query reads, also for `COUNT(*)`/`EXISTS` (`Query denied: table '<name>' is not accessible in read-only queries`). SQLite reports a CTE or subquery counted without reading a column as a read of column `""` with no database, like an unqualified table; such a read is allowed only when its name is no object of the vault and no `sqlite_*` or `pragma_*` table. `check_schema_version` runs before the authorizer is installed, so an older or newer vault gets an actionable configuration error.
 3. **Single-statement enforcement:** Rejects multi-statement strings (`;` followed by non-whitespace tokens).
 4. **Resource caps:**
    - **Timeout:** `progress_handler` aborts queries exceeding `5000 ms`.
    - **Row cap:** Default `limit = 50`, hard max `200` rows (enforced by wrapping or truncating iteration + setting `truncated: true`).
    - **Payload cap:** Hard cap of `100 KB` serialized JSON per tool response (with a clear truncation hint instructing the LLM to select `sections` or `snippet()` instead of full `pages.content_md`).
+   - **Untrusted-data notice:** `QueryOptions::untrusted_data_notice`, when set, is returned first in the result as `untrusted_data_notice` (omitted otherwise); its exact serialized bytes come out of the 100 KB cap before rows are budgeted.
 
 ---
 
