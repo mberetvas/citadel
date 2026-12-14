@@ -35,13 +35,17 @@ const USER_AGENT: &str = concat!("citadel/", env!("CARGO_PKG_VERSION"));
 ///    a `<nav data-citadel-menu>`, which the Markdown conversion ignores, rather than removed,
 ///    because the crawler reads this same HTML for links to follow. It is dropped only when at
 ///    least 200 characters of other text remain, so an index page keeps its list.
-/// 5. Run the light-DOM visibility walk: `main`, `[role="main"]` and `article` first, then the
-///    rest of the body, skipping scripts, styles, `svg`, `nav`, shadow copies and menus.
+/// 5. Run the light-DOM visibility walk: `main`, `[role="main"]` and `article` first (after
+///    classifying their ancestors, so a hidden wrapper is marked and a stealth one skips its
+///    landmark), then the rest of the body, skipping scripts, styles, `svg`, `nav`, shadow copies
+///    and menus.
 ///
 /// The walk reads styles top-down and writes its markers only once a phase ends. A hidden
 /// container is marked `data-citadel-hidden` (`stealth`, or `interactive` for a collapsed
-/// `<details>` body or a hidden tab panel) with a `data-citadel-hidden-reason`, and its subtree
-/// is not walked. Only text-bearing elements count against the budget (10,000 of them or
+/// `<details>` body or a hidden tab panel) with a `data-citadel-hidden-reason`. A stealth
+/// subtree is not walked; an interactive one is, with the checks its collapse trips (display,
+/// content-visibility, size, position) off, so stealth CSS inside it is still marked. Step 2
+/// skips shadow roots whose host sits inside non-content or a menu. Only text-bearing elements count against the budget (10,000 of them or
 /// 250 ms); when it runs out, every subtree not yet walked is marked `data-citadel-unwalked`,
 /// never an ancestor of a walked element.
 const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
@@ -125,21 +129,24 @@ const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
     if (m[1]) { return (v[0] === 0 && v[1] === 0 && v[2] === 0) || (v[4] === 0 && v[5] === 0 && v[6] === 0); }
     return v[0] * v[3] - v[1] * v[2] === 0;
   };
-  // Why `el` is hidden: [kind, reason], or null when it is shown.
-  var classify = function (el) {
+  // Why `el` is hidden: [kind, reason], or null when it is shown. `inside` is true under a
+  // collapsed <details> body or a hidden tab panel, whose collapse makes every descendant
+  // display:none or 0x0: there (and for the container itself) only the checks a collapse cannot
+  // trip run. Stealth wins over interactive, so stealth CSS inside a panel is never kept.
+  var classify = function (el, inside) {
     var cs = getComputedStyle(el);
     var parent = el.parentElement;
     var tag = el.tagName.toUpperCase();
-    // Interactive containers come first: a collapsed <details> body is 0x0 too.
+    var interactive = null;
     if (parent && parent.tagName.toUpperCase() === 'DETAILS' && !parent.open && tag !== 'SUMMARY') {
-      return ['interactive', 'collapsed_details'];
+      interactive = ['interactive', 'collapsed_details'];
+    } else if (el.getAttribute('role') === 'tabpanel' && (el.hidden || cs.display === 'none')) {
+      interactive = ['interactive', 'hidden_tabpanel'];
     }
-    if (el.getAttribute('role') === 'tabpanel' && (el.hidden || cs.display === 'none')) {
-      return ['interactive', 'hidden_tabpanel'];
-    }
-    if (cs.display === 'none') { return ['stealth', 'display_none']; }
+    var collapsed = inside || interactive !== null;
+    if (!collapsed && cs.display === 'none') { return ['stealth', 'display_none']; }
     if (cs.visibility === 'hidden' || cs.visibility === 'collapse') { return ['stealth', 'visibility_hidden']; }
-    if (cs.contentVisibility === 'hidden') { return ['stealth', 'content_visibility_hidden']; }
+    if (!collapsed && cs.contentVisibility === 'hidden') { return ['stealth', 'content_visibility_hidden']; }
     if (parseFloat(cs.opacity) < 0.05) { return ['stealth', 'opacity']; }
     if (cs.transform && cs.transform !== 'none' && zeroScale(cs.transform)) { return ['stealth', 'transform']; }
     if (/inset\(\s*100%/.test(cs.clipPath || '')) { return ['stealth', 'clip_path']; }
@@ -147,7 +154,7 @@ const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
     var positioned = cs.position === 'absolute' || cs.position === 'fixed';
     var clipped = cs.overflow === 'hidden' || cs.overflowX === 'hidden' || cs.overflowY === 'hidden';
     var clipping = (cs.clip && cs.clip !== 'auto') || (cs.clipPath && cs.clipPath !== 'none');
-    if (positioned || clipped || clipping) {
+    if (!collapsed && (positioned || clipped || clipping)) {
       var rect = el.getBoundingClientRect();
       if ((rect.right <= 0 && rect.left < -999) || (rect.bottom <= 0 && rect.top < -999)) {
         return ['stealth', 'offscreen'];
@@ -162,26 +169,31 @@ const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
         return ['stealth', 'color_matches_background'];
       }
     }
-    return null;
+    return interactive;
+  };
+  var mark = function (el, hidden) {
+    writes.push([el, HIDDEN, hidden[0]]);
+    writes.push([el, REASON, hidden[1]]);
   };
   // Walk `el` and its subtree; false when the budget ran out inside it.
-  var visit = function (el) {
+  // A stealth subtree is marked and not walked; an interactive one is marked and walked in
+  // `inside` mode, so stealth content inside it is marked too.
+  var visit = function (el, inside) {
     if (skipped(el)) { return true; }
-    var hidden = classify(el);
+    var hidden = classify(el, inside);
     if (hidden) {
-      writes.push([el, HIDDEN, hidden[0]]);
-      writes.push([el, REASON, hidden[1]]);
-      return true;
+      mark(el, hidden);
+      if (hidden[0] === 'stealth') { return true; }
     }
     if (hasText(el)) { budget.leaves++; }
-    return walkChildren(el);
+    return walkChildren(el, inside || hidden !== null);
   };
   // On running out: the child about to be walked and every later one are marked; a child that
   // ran out inside itself already marked what it left, so only the later ones are.
-  var walkChildren = function (parent) {
+  var walkChildren = function (parent, inside) {
     var kids = parent.children;
     for (var i = 0; i < kids.length; i++) {
-      var from = spent() ? i : (visit(kids[i]) ? -1 : i + 1);
+      var from = spent() ? i : (visit(kids[i], inside) ? -1 : i + 1);
       if (from >= 0) {
         for (var j = from; j < kids.length; j++) { markUnwalked(kids[j]); }
         return false;
@@ -190,24 +202,53 @@ const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
     return true;
   };
   // Walk one segment (a shadow root's children, or one light-DOM root), or mark it unwalked.
-  var walkSegment = function (root, isElement) {
+  var walkSegment = function (root, isElement, inside) {
     if (budget.out) {
       if (isElement) { markUnwalked(root); } else {
         for (var i = 0; i < root.children.length; i++) { markUnwalked(root.children[i]); }
       }
       return;
     }
-    if (isElement) { visit(root); walked.push(root); } else { walkChildren(root); }
+    if (isElement) { visit(root, inside); walked.push(root); } else { walkChildren(root, inside); }
+  };
+  // Classify a landmark's ancestors below the body, outermost first (cached, outside the
+  // budget), marking the hidden ones: the body pass may run out before it reaches them. Returns
+  // 'stealth' when one hides the landmark, 'inside' when one is an interactive container, or null.
+  var ancestorCache = new Map();
+  var ancestorsOf = function (landmark) {
+    var chain = [];
+    for (var a = landmark.parentElement; a && a !== document.body; a = a.parentElement) { chain.unshift(a); }
+    var inside = false;
+    for (var i = 0; i < chain.length; i++) {
+      var el = chain[i];
+      if (!ancestorCache.has(el)) { ancestorCache.set(el, classify(el, inside)); }
+      var hidden = ancestorCache.get(el);
+      if (hidden) {
+        mark(el, hidden);
+        if (hidden[0] === 'stealth') { return 'stealth'; }
+        inside = true;
+      }
+    }
+    return inside ? 'inside' : null;
   };
 
   // 2. Shadow roots, before flatten() drops their styles.
+  // A host inside non-content (across shadow boundaries) is never walked: the body pass would
+  // skip its copy anyway, so walking it would only spend the budget.
+  var SKIP_HOST_TAGS = { NAV: 1, SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, SVG: 1 };
+  var skippedHost = function (host) {
+    for (var n = host; n; n = n.parentElement || (n.parentNode && n.parentNode.host) || null) {
+      if (SKIP_HOST_TAGS[n.tagName.toUpperCase()] === 1 || n.hasAttribute(MENU)) { return true; }
+    }
+    return false;
+  };
   var shadowRoots = [];
   (function collect(root) {
     root.querySelectorAll('*').forEach(function (el) {
-      if (el.shadowRoot) { shadowRoots.push(el.shadowRoot); collect(el.shadowRoot); }
+      if (el.shadowRoot && !skippedHost(el)) { shadowRoots.push(el.shadowRoot); collect(el.shadowRoot); }
     });
   })(document);
-  shadowRoots.forEach(function (root) { walkSegment(root, false); });
+  shadowRoots.forEach(function (root) { walkSegment(root, false, false); });
   flush();
 
   // 3. Inline shadow DOM.
@@ -259,8 +300,11 @@ const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
     if (el.closest('nav, [' + MENU + '], [data-shadow-content]')) { return; }
     landmarks.push(el);
   });
-  landmarks.forEach(function (el) { walkSegment(el, true); });
-  walkSegment(document.body, false);
+  landmarks.forEach(function (el) {
+    var above = ancestorsOf(el);
+    if (above !== 'stealth') { walkSegment(el, true, above === 'inside'); }
+  });
+  walkSegment(document.body, false, false);
   flush();
 })();"#;
 /// A crawl is stopped when no page finishes for this long, static or rendered (spider's own
@@ -2723,6 +2767,72 @@ root.innerHTML = "<style>.x{visibility:hidden}</style><p>Shadow shadowtoken.</p>
             &content[..200.min(content.len())]
         );
         assert!(!content.contains("lasttoken"), "unwalked content leaked");
+    }
+
+    /// Stealth CSS inside a collapsed `<details>` or a hidden tab panel is still stealth: a
+    /// `medium` Source drops it and keeps the panel's visible text.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_medium_drops_stealth_inside_interactive_containers() {
+        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let body = r#"<!doctype html><html><head><title>Panels</title><style>
+.faded{opacity:0}</style></head><body><main><h1>Panels</h1><p>Intro text.</p>
+<details><summary>S</summary><p class="faded">Hidden detailsinjecttoken.</p>
+<p>Shown visibleindetails.</p></details>
+<div role="tabpanel" hidden><p class="faded">Hidden tabinjecttoken.</p><p>Shown tabcontenttoken.</p></div>
+</main></body></html>"#;
+        let content = rendered_markdown_at(body, "medium").await;
+        for token in ["visibleindetails", "tabcontenttoken"] {
+            assert!(content.contains(token), "missing {token}: {content}");
+        }
+        for token in ["detailsinjecttoken", "tabinjecttoken"] {
+            assert!(!content.contains(token), "{token} leaked: {content}");
+        }
+    }
+
+    /// A landmark walked before the body pass still answers to its hidden ancestors: `high`
+    /// drops it even when the budget runs out before the body pass reaches the wrapper. (No
+    /// `<main>` here: extraction would keep only it and hide the leak.)
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_high_drops_a_landmark_under_a_hidden_wrapper() {
+        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let filler: String = (0..10_500).map(|i| format!("<p>filler{i}</p>")).collect();
+        let page = |style: &str| {
+            format!(
+                "<!doctype html><html><head><title>Wrap</title><style>{style}</style></head>\
+                 <body><div><h1>Wrap</h1><p>ok</p></div>{filler}\
+                 <div class=\"wrap\"><article><p>wrapinjecttoken</p></article></div></body></html>"
+            )
+        };
+        let shown = rendered_markdown_at(&page(""), "high").await;
+        assert!(shown.contains("wrapinjecttoken"), "control: {shown}");
+        let hidden = rendered_markdown_at(&page(".wrap{opacity:0}"), "high").await;
+        assert!(
+            !hidden.contains("wrapinjecttoken"),
+            "hidden landmark leaked: {}",
+            &hidden[..200.min(hidden.len())]
+        );
+    }
+
+    /// Shadow roots under a skipped host (here `nav`) are never walked, so they do not spend the
+    /// budget that later shadow roots need at `high`.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_high_skips_shadow_roots_under_navigation() {
+        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let body = r#"<!doctype html><html><head><title>Shadow nav</title></head><body>
+<nav><nav-menu></nav-menu></nav><main><h1>Shadow nav</h1><p>Intro.</p><doc-body></doc-body></main>
+<script>
+var menu = document.querySelector("nav-menu").attachShadow({ mode: "open" });
+var items = [];
+for (var i = 0; i < 10500; i++) { items.push("<p>entry" + i + "</p>"); }
+menu.innerHTML = items.join("");
+var doc = document.querySelector("doc-body").attachShadow({ mode: "open" });
+doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
+</script></body></html>"#;
+        let content = rendered_markdown_at(body, "high").await;
+        assert!(content.contains("shadowbodytoken"), "missing: {content}");
     }
 
     /// Every crawl skips spider's own sitemap pass (issue #23) and fetches a failed or cut-off

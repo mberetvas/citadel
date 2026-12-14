@@ -960,7 +960,8 @@ fn page_with_html(url: &Url, html: String) -> Page {
 
 /// Remove navigation, chrome, and widget elements before Readability or Markdown conversion runs,
 /// with Stage A fused into the same rewrite. Non-content removal runs first and is not counted
-/// as a safety strip.
+/// as a safety strip. `<head>` is removed the same way from `medium`, where Stage A would
+/// otherwise count it as a dangerous tag; below `medium` it is kept, as it was before Stage A.
 fn strip_non_content_html(
     html: &str,
     policy: &SafetyPolicy,
@@ -968,7 +969,6 @@ fn strip_non_content_html(
     report: &mut SafetyReport,
 ) -> std::result::Result<String, SafetyError> {
     const STRIP_SELECTORS: &[&str] = &[
-        "head",
         "nav",
         "footer",
         "script",
@@ -981,8 +981,14 @@ fn strip_non_content_html(
         "[role=\"dialog\"]",
     ];
     let stage = StageA::new(policy, rendered, report);
-    let mut handlers: Vec<_> = STRIP_SELECTORS
+    let head: &[&str] = if policy.strip_stealth_hidden_html {
+        &["head"]
+    } else {
+        &[]
+    };
+    let mut handlers: Vec<_> = head
         .iter()
+        .chain(STRIP_SELECTORS)
         .map(|sel| {
             let stage = &stage;
             lol_html::element!(*sel, move |el| {
@@ -2422,6 +2428,27 @@ mod tests {
             )
             .expect("extract");
             (md, title, report)
+        }
+
+        /// `none` and `low` keep `<head>` as they did before the safety feature; `medium+` strips
+        /// it without counting it as a dangerous tag.
+        #[test]
+        fn head_is_kept_below_medium_and_stripped_uncounted_from_medium() {
+            let html =
+                r#"<html><head><meta name="k" content="v"></head><body><p>Body</p></body></html>"#;
+            for (level, kept) in [
+                (SafetyLevel::None, true),
+                (SafetyLevel::Low, true),
+                (SafetyLevel::Medium, false),
+                (SafetyLevel::High, false),
+            ] {
+                let mut report = SafetyReport::default();
+                let out =
+                    super::super::strip_non_content_html(html, &level.policy(), false, &mut report)
+                        .expect("strip");
+                assert_eq!(out.contains("<head>"), kept, "{level:?}: {out}");
+                assert_eq!(report.count(RuleId::HtmlDangerousTag), 0, "{level:?}");
+            }
         }
 
         fn ready_doc<'c>(collected: &'c super::Collected, uri: &str) -> (&'c str, &'c str) {
