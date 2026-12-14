@@ -12,6 +12,9 @@ pub struct VaultConfig {
     pub no_update_check: bool,
     /// GitHub Releases API endpoint used by update checks and `citadel update`.
     pub update_api_url: String,
+    /// Hide and refuse the MCP `manage` tool (`CITADEL_MCP_READ_ONLY`, `citadel mcp
+    /// --read-only`, `citadel serve --mcp-read-only`). The Web UI and daemon stay writable.
+    pub mcp_read_only: bool,
 }
 
 /// Environment variable that allows Private origins when set to `1` or `true`.
@@ -19,6 +22,9 @@ pub const ALLOW_PRIVATE_ORIGINS_ENV: &str = "CITADEL_ALLOW_PRIVATE_ORIGINS";
 
 /// Environment variable that disables automatic update checks when set to `1` or `true`.
 pub const NO_UPDATE_CHECK_ENV: &str = "CITADEL_NO_UPDATE_CHECK";
+
+/// Environment variable that puts MCP in read-only mode when set to `1` or `true`.
+pub const MCP_READ_ONLY_ENV: &str = "CITADEL_MCP_READ_ONLY";
 
 impl VaultConfig {
     /// Construct a configuration pointing directly at `data_dir`.
@@ -28,6 +34,7 @@ impl VaultConfig {
             allow_private_origins: false,
             no_update_check: false,
             update_api_url: crate::update::check::DEFAULT_RELEASES_API_URL.to_string(),
+            mcp_read_only: false,
         }
     }
 
@@ -44,6 +51,7 @@ impl VaultConfig {
         config.allow_private_origins =
             parse_flag(std::env::var(ALLOW_PRIVATE_ORIGINS_ENV).ok().as_deref());
         config.no_update_check = parse_flag(std::env::var(NO_UPDATE_CHECK_ENV).ok().as_deref());
+        config.mcp_read_only = parse_flag(std::env::var(MCP_READ_ONLY_ENV).ok().as_deref());
         Ok(config)
     }
 
@@ -132,6 +140,12 @@ mod tests {
         assert!(!parse_flag(Some("yes")));
         assert!(!parse_flag(None));
         assert!(!VaultConfig::new("/tmp/x").allow_private_origins);
+    }
+
+    #[test]
+    fn mcp_read_only_defaults_off_and_names_its_env_var() {
+        assert!(!VaultConfig::new("/tmp/x").mcp_read_only);
+        assert_eq!(MCP_READ_ONLY_ENV, "CITADEL_MCP_READ_ONLY");
     }
 
     #[test]

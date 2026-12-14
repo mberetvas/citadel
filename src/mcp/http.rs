@@ -26,13 +26,13 @@ async fn post_mcp(State(config): State<VaultConfig>, body: Bytes) -> Response {
         }
     };
 
-    match handle_jsonrpc_payload(&config, payload).await {
+    match handle_jsonrpc_payload(&config, payload, "http").await {
         Some(response) => (StatusCode::OK, Json(response)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
 }
 
-async fn get_mcp(headers: HeaderMap) -> Response {
+async fn get_mcp(State(config): State<VaultConfig>, headers: HeaderMap) -> Response {
     let wants_sse = headers
         .get_all(header::ACCEPT)
         .iter()
@@ -49,7 +49,8 @@ async fn get_mcp(headers: HeaderMap) -> Response {
             "name": "citadel",
             "version": env!("CARGO_PKG_VERSION"),
             "transport": "streamable-http",
-            "endpoint": "/mcp"
+            "endpoint": "/mcp",
+            "read_only": config.mcp_read_only
         })),
     )
         .into_response()
@@ -408,5 +409,63 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let ssrf_json = read_json(resp).await;
         assert_eq!(ssrf_json["result"]["isError"], true);
+    }
+
+    async fn get_info(app: &Router) -> Value {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/mcp")
+                    .body(Body::empty())
+                    .expect("build GET /mcp request"),
+            )
+            .await
+            .expect("GET /mcp response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        read_json(resp).await
+    }
+
+    #[tokio::test]
+    async fn get_mcp_reports_read_only_mode_and_post_rejects_manage() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let cfg = VaultConfig::new(vault_dir.path());
+        assert_eq!(get_info(&mcp_router(cfg.clone())).await["read_only"], false);
+
+        let mut ro = cfg;
+        ro.mcp_read_only = true;
+        let app = mcp_router(ro.clone());
+        assert_eq!(get_info(&app).await["read_only"], true);
+
+        let manage = json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "manage", "arguments": {"action": "sync"}}
+        });
+        let logs = crate::mcp::safety_tests::Captured::default();
+        let resp = {
+            let _guard = logs.install();
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/mcp")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(manage.to_string()))
+                        .expect("build manage request"),
+                )
+                .await
+                .expect("manage response")
+        };
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["error"]["code"], -32602);
+        let log = logs.text();
+        assert!(log.contains("mcp_policy_rejected"), "{log}");
+        assert!(log.contains("transport=\"http\""), "{log}");
+        assert!(
+            !ro.db_path().exists(),
+            "read-only MCP must not create vault.db"
+        );
     }
 }

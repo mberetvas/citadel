@@ -585,6 +585,7 @@ async fn dropped_sync_future_still_finishes_in_background() {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "manage", "arguments": {"action": "sync", "name": "slow"}}
         }),
+        "http",
     );
     // Poll the request exactly once, then drop it: the client is gone before any reply.
     let _ = tokio::time::timeout(std::time::Duration::ZERO, request).await;
