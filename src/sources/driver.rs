@@ -42,6 +42,7 @@ impl SyncDriver for OriginDriver {
                             Path::new(&source.origin),
                             &source.include_patterns,
                             &source.exclude_patterns,
+                            source.safety_level,
                             prune,
                         )
                     })
@@ -68,6 +69,7 @@ mod fake {
     use super::{Collecting, SyncDriver};
     use crate::error::VaultError;
     use crate::ingest::persist::{MissingPagePolicy, PageIngestOutcome, SyncPages};
+    use crate::ingest::safety::SafetyReport;
     use crate::ingest::{normalize_markdown, split_sections, SourceRecord};
 
     #[derive(Debug)]
@@ -185,6 +187,7 @@ mod fake {
                                 etag: None,
                                 last_modified: None,
                                 http_status: None,
+                                safety_report: SafetyReport::default(),
                             }],
                             MissingPagePolicy::MarkStale,
                         )

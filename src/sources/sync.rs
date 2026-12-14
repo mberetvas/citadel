@@ -231,7 +231,25 @@ fn write(
     let report = report.started();
     let stopped_early = pages.stopped_early.take();
     let written = conn.transaction().map_err(VaultError::from).and_then(|tx| {
-        let summary = write_pages(&tx, source.id, &source.name, pages)?;
+        let summary = write_pages(
+            &tx,
+            source.id,
+            &source.name,
+            source.kind,
+            source.safety_level,
+            pages,
+        )?;
+        tracing::info!(
+            source = %source.name,
+            safety_level = %source.safety_level,
+            pages_added = summary.pages_added,
+            pages_updated = summary.pages_updated,
+            pages_unchanged = summary.pages_unchanged,
+            pages_failed = summary.pages_failed,
+            pages_with_strips = summary.pages_with_strips,
+            new_safety_signals = summary.new_safety_signals,
+            "sync pages written"
+        );
         let written = match stopped_early {
             None => {
                 run.succeed(&tx, &summary)?;

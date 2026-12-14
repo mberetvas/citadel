@@ -871,6 +871,7 @@ async fn stopped_crawl_writes_its_pages_and_records_an_error_run() {
             etag: None,
             last_modified: None,
             http_status: None,
+            safety_report: crate::ingest::safety::SafetyReport::default(),
         }],
         MissingPagePolicy::Preserve,
     );

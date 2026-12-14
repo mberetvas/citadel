@@ -10,9 +10,14 @@ use std::time::Duration;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
-use crate::ingest::normalize::{unified_diff, NormalizedDocument};
-use crate::ingest::sections::SectionChunk;
+use crate::error::{Result, VaultError};
+use crate::ingest::normalize::{normalize_and_sanitize, unified_diff, NormalizedDocument};
+use crate::ingest::safety::{
+    diff_contains_disallowed_content, sanitize_covert_chars, SafetyLevel, SafetyPolicy,
+    SafetyReport, SANITIZER_VERSION,
+};
+use crate::ingest::sections::{split_sections, SectionChunk};
+use crate::ingest::SourceKind;
 
 /// Summary metrics produced by syncing a single source.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -26,6 +31,13 @@ pub struct SyncSummary {
     pub pruned: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Pages written this Sync whose sanitizing stripped or defanged something.
+    #[serde(default)]
+    pub pages_with_strips: usize,
+    /// Pages that held nothing the policy strips and now do, at an unchanged policy: new
+    /// suspicious content at the Origin.
+    #[serde(default)]
+    pub new_safety_signals: usize,
 }
 
 /// How [`write_pages`] treats stored pages the Sync did not see.
@@ -48,6 +60,8 @@ pub(crate) enum PageIngestOutcome {
         etag: Option<String>,
         last_modified: Option<String>,
         http_status: Option<i64>,
+        /// What sanitizing the page removed.
+        safety_report: SafetyReport,
     },
     Failed {
         uri: String,
@@ -100,13 +114,94 @@ impl SyncPages {
     }
 }
 
+/// What one Sync sanitizes to: the Source's level and kind.
+struct Target {
+    level: SafetyLevel,
+    policy: SafetyPolicy,
+    kind: SourceKind,
+}
+
+impl Target {
+    /// `applied_html_level` for a page this Sync writes: web pages pass Stage A, local ones
+    /// have no HTML stage.
+    fn html(&self) -> Option<SafetyLevel> {
+        match self.kind {
+            SourceKind::Web => Some(self.level),
+            SourceKind::Local => None,
+        }
+    }
+}
+
+/// The safety columns of a stored page.
+struct StoredSafety {
+    md: SafetyLevel,
+    html: Option<SafetyLevel>,
+    version: u32,
+    stripped: u64,
+}
+
+impl StoredSafety {
+    fn read(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            md: level_column(row, first)?,
+            html: row
+                .get::<_, Option<String>>(first + 1)?
+                .map(|raw| parse_level(&raw, first + 1))
+                .transpose()?,
+            version: row.get(first + 2)?,
+            stripped: u64::try_from(row.get::<_, i64>(first + 3)?).unwrap_or(0),
+        })
+    }
+
+    /// Whether `target` sanitizes more than this page was: a higher level, or a newer rule set.
+    fn tightened_by(&self, target: &Target) -> bool {
+        self.md < target.level
+            || self.html.is_some_and(|html| html < target.level)
+            || self.version < SANITIZER_VERSION
+    }
+}
+
+fn level_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<SafetyLevel> {
+    parse_level(&row.get::<_, String>(index)?, index)
+}
+
+fn parse_level(raw: &str, index: usize) -> rusqlite::Result<SafetyLevel> {
+    raw.parse().map_err(|err: String| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, err.into())
+    })
+}
+
+/// `safety_rule_counts` for `report`: `NULL` when nothing was stripped, else compact JSON.
+fn rule_counts_json(report: &SafetyReport) -> Result<Option<String>> {
+    if report.stripped_count == 0 {
+        return Ok(None);
+    }
+    serde_json::to_string(&report.rule_counts)
+        .map(Some)
+        .map_err(|err| VaultError::Other(format!("could not encode safety rule counts: {err}")))
+}
+
+/// What replaces a stored diff that would show content the current policy strips.
+const DIFF_OMITTED: &str = "[diff omitted: safety policy tightened]";
+
+fn sql_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 /// Write one Sync's page outcomes inside `tx`: store pages and their sections, record diffs,
 /// and retire pages the Sync did not see according to its [`MissingPagePolicy`]. Closing the
 /// Sync run is the caller's, in the same transaction.
+///
+/// Every page written is stamped with the safety level and rule-set version it was sanitized
+/// at. A Sync that tightens the policy (a higher level, or a newer rule set) never records the
+/// stripped content as a change: it leaves `last_changed_at` alone and overwrites any stored
+/// diff that would show it.
 pub(crate) fn write_pages(
     tx: &Transaction<'_>,
     source_id: i64,
     source_name: &str,
+    source_kind: SourceKind,
+    safety_level: SafetyLevel,
     pages: SyncPages,
 ) -> Result<SyncSummary> {
     let SyncPages {
@@ -119,6 +214,11 @@ pub(crate) fn write_pages(
         source_name: source_name.to_string(),
         warnings,
         ..Default::default()
+    };
+    let target = Target {
+        level: safety_level,
+        policy: safety_level.policy(),
+        kind: source_kind,
     };
     let mut seen_uris: HashSet<String> = HashSet::with_capacity(outcomes.len());
     let mut retired: Vec<String> = Vec::new();
@@ -134,37 +234,24 @@ pub(crate) fn write_pages(
             } => {
                 seen_uris.insert(uri.clone());
                 summary.pages_failed += 1;
-                let existing_id: Option<i64> = tx
-                    .query_row(
-                        "SELECT id FROM pages WHERE source_id = ?1 AND uri = ?2",
-                        params![source_id, uri],
-                        |row| row.get(0),
+                let error_message = match target.kind {
+                    SourceKind::Web => sanitize_covert_chars(
+                        &error_message,
+                        &target.policy,
+                        &mut SafetyReport::default(),
                     )
-                    .optional()?;
-
-                match existing_id {
-                    Some(page_id) => {
-                        tx.execute(
-                            "UPDATE pages
-                             SET status = 'error',
-                                 http_status = ?2,
-                                 error_message = ?3,
-                                 last_checked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                             WHERE id = ?1",
-                            params![page_id, http_status, error_message],
-                        )?;
-                    }
-                    None if insert_if_missing => {
-                        tx.execute(
-                            "INSERT INTO pages (
-                                 source_id, uri, title, content_md, content_hash, word_count,
-                                 status, http_status, error_message
-                             ) VALUES (?1, ?2, '', '', '', 0, 'error', ?3, ?4)",
-                            params![source_id, uri, http_status, error_message],
-                        )?;
-                    }
-                    None => {}
-                }
+                    .into_owned(),
+                    SourceKind::Local => error_message,
+                };
+                write_failed(
+                    tx,
+                    source_id,
+                    &target,
+                    &uri,
+                    http_status,
+                    &error_message,
+                    insert_if_missing,
+                )?;
             }
             PageIngestOutcome::Ready {
                 uri,
@@ -173,140 +260,22 @@ pub(crate) fn write_pages(
                 etag,
                 last_modified,
                 http_status,
+                safety_report,
             } => {
                 seen_uris.insert(uri.clone());
-                let existing: Option<(i64, String, String, String)> = tx
-                    .query_row(
-                        "SELECT id, content_hash, content_md, status
-                         FROM pages
-                         WHERE source_id = ?1 AND uri = ?2",
-                        params![source_id, uri],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )
-                    .optional()?;
-
-                match existing {
-                    None => {
-                        tx.execute(
-                            "INSERT INTO pages (
-                                 source_id, uri, title, content_md, content_hash, word_count,
-                                 etag, last_modified, status, http_status
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9)",
-                            params![
-                                source_id,
-                                uri,
-                                doc.title,
-                                doc.content_md,
-                                doc.content_hash,
-                                i64::try_from(doc.word_count).unwrap_or(i64::MAX),
-                                etag,
-                                last_modified,
-                                http_status,
-                            ],
-                        )?;
-                        let page_id = tx.last_insert_rowid();
-                        insert_sections(tx, page_id, source_id, &chunks)?;
-                        summary.pages_added += 1;
-                    }
-                    Some((page_id, old_hash, old_content_md, old_status)) => {
-                        if old_hash.is_empty() {
-                            tx.execute(
-                                "UPDATE pages
-                                 SET title = ?2,
-                                     content_md = ?3,
-                                     content_hash = ?4,
-                                     word_count = ?5,
-                                     etag = ?6,
-                                     last_modified = ?7,
-                                     status = 'active',
-                                     http_status = ?8,
-                                     error_message = NULL,
-                                     last_checked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-                                     last_changed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                                 WHERE id = ?1",
-                                params![
-                                    page_id,
-                                    doc.title,
-                                    doc.content_md,
-                                    doc.content_hash,
-                                    i64::try_from(doc.word_count).unwrap_or(i64::MAX),
-                                    etag,
-                                    last_modified,
-                                    http_status,
-                                ],
-                            )?;
-                            tx.execute("DELETE FROM sections WHERE page_id = ?1", [page_id])?;
-                            insert_sections(tx, page_id, source_id, &chunks)?;
-                            summary.pages_added += 1;
-                        } else if old_hash == doc.content_hash {
-                            if old_status != "active"
-                                || http_status.is_some()
-                                || etag.is_some()
-                                || last_modified.is_some()
-                            {
-                                tx.execute(
-                                    "UPDATE pages
-                                     SET status = 'active',
-                                         error_message = NULL,
-                                         etag = COALESCE(?2, etag),
-                                         last_modified = COALESCE(?3, last_modified),
-                                         http_status = COALESCE(?4, http_status),
-                                         last_checked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                                     WHERE id = ?1",
-                                    params![page_id, etag, last_modified, http_status],
-                                )?;
-                            } else {
-                                tx.execute(
-                                    "UPDATE pages
-                                     SET last_checked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                                     WHERE id = ?1",
-                                    [page_id],
-                                )?;
-                            }
-                            summary.pages_unchanged += 1;
-                        } else {
-                            let diff = unified_diff(&old_content_md, &doc.content_md);
-                            tx.execute(
-                                "INSERT INTO page_revisions (page_id, previous_hash, new_hash, unified_diff, changed_at)
-                                 VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-                                 ON CONFLICT(page_id) DO UPDATE SET
-                                     previous_hash = excluded.previous_hash,
-                                     new_hash = excluded.new_hash,
-                                     unified_diff = excluded.unified_diff,
-                                     changed_at = excluded.changed_at",
-                                params![page_id, old_hash, doc.content_hash, diff],
-                            )?;
-                            tx.execute(
-                                "UPDATE pages
-                                 SET title = ?2,
-                                     content_md = ?3,
-                                     content_hash = ?4,
-                                     word_count = ?5,
-                                     etag = ?6,
-                                     last_modified = ?7,
-                                     status = 'active',
-                                     http_status = ?8,
-                                     error_message = NULL,
-                                     last_checked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-                                     last_changed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                                 WHERE id = ?1",
-                                params![
-                                    page_id,
-                                    doc.title,
-                                    doc.content_md,
-                                    doc.content_hash,
-                                    i64::try_from(doc.word_count).unwrap_or(i64::MAX),
-                                    etag,
-                                    last_modified,
-                                    http_status,
-                                ],
-                            )?;
-                            tx.execute("DELETE FROM sections WHERE page_id = ?1", [page_id])?;
-                            insert_sections(tx, page_id, source_id, &chunks)?;
-                            summary.pages_updated += 1;
-                        }
-                    }
+                if safety_report.stripped_count > 0 {
+                    summary.pages_with_strips += 1;
                 }
+                let page = ReadyPage {
+                    uri: &uri,
+                    doc: &doc,
+                    chunks: &chunks,
+                    etag: etag.as_deref(),
+                    last_modified: last_modified.as_deref(),
+                    http_status,
+                    report: &safety_report,
+                };
+                write_ready(tx, source_id, source_name, &target, &page, &mut summary)?;
             }
         }
     }
@@ -331,6 +300,409 @@ pub(crate) fn write_pages(
     }
 
     Ok(summary)
+}
+
+/// Mark a page whose fetch failed as `error`, keeping its content; insert an empty Error page
+/// for a URI not stored yet when `insert_if_missing`. Under a tightened policy the kept content
+/// is sanitized again, so an error page never serves what the policy now strips.
+fn write_failed(
+    tx: &Transaction<'_>,
+    source_id: i64,
+    target: &Target,
+    uri: &str,
+    http_status: Option<i64>,
+    error_message: &str,
+    insert_if_missing: bool,
+) -> Result<()> {
+    let existing: Option<(i64, String, String, StoredSafety)> = tx
+        .query_row(
+            "SELECT id, title, content_md, applied_md_level, applied_html_level,
+                    sanitizer_version, stripped_count
+             FROM pages WHERE source_id = ?1 AND uri = ?2",
+            params![source_id, uri],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    StoredSafety::read(row, 3)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    match existing {
+        Some((page_id, title, content_md, stored)) => {
+            tx.execute(
+                "UPDATE pages
+                 SET status = 'error',
+                     http_status = ?2,
+                     error_message = ?3,
+                     last_checked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 WHERE id = ?1",
+                params![page_id, http_status, error_message],
+            )?;
+            let tightened = stored.md < target.level || stored.version < SANITIZER_VERSION;
+            if tightened && !content_md.is_empty() {
+                rescrub_kept_content(tx, source_id, page_id, target, &stored, &title, &content_md)?;
+            }
+        }
+        None if insert_if_missing => {
+            tx.execute(
+                "INSERT INTO pages (
+                     source_id, uri, title, content_md, content_hash, word_count,
+                     status, http_status, error_message,
+                     applied_md_level, applied_html_level, sanitizer_version
+                 ) VALUES (?1, ?2, '', '', '', 0, 'error', ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    source_id,
+                    uri,
+                    http_status,
+                    error_message,
+                    target.level.as_str(),
+                    target.html().map(|level| level.as_str()),
+                    SANITIZER_VERSION,
+                ],
+            )?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Run Stage B of `target` over the content an error page kept (no size ceiling: it is already
+/// stored), re-splitting its sections when the content changed. `applied_html_level` stays: no
+/// HTML was read.
+fn rescrub_kept_content(
+    tx: &Transaction<'_>,
+    source_id: i64,
+    page_id: i64,
+    target: &Target,
+    stored: &StoredSafety,
+    title: &str,
+    content_md: &str,
+) -> Result<()> {
+    let mut report = SafetyReport::default();
+    let doc = normalize_and_sanitize(content_md, title, &target.policy, &mut report);
+    if doc.content_md != content_md || doc.title != title {
+        tx.execute(
+            "UPDATE pages
+             SET title = ?2, content_md = ?3, content_hash = ?4, word_count = ?5
+             WHERE id = ?1",
+            params![
+                page_id,
+                doc.title,
+                doc.content_md,
+                doc.content_hash,
+                i64::try_from(doc.word_count).unwrap_or(i64::MAX),
+            ],
+        )?;
+    }
+    if doc.content_md != content_md {
+        tx.execute("DELETE FROM sections WHERE page_id = ?1", [page_id])?;
+        insert_sections(tx, page_id, source_id, &split_sections(&doc.content_md))?;
+    }
+    tx.execute(
+        "UPDATE pages
+         SET applied_md_level = ?2, sanitizer_version = ?3, stripped_count = ?4,
+             safety_rule_counts = ?5
+         WHERE id = ?1",
+        params![
+            page_id,
+            stored.md.max(target.level).as_str(),
+            SANITIZER_VERSION,
+            sql_i64(report.stripped_count),
+            rule_counts_json(&report)?,
+        ],
+    )?;
+    scrub_disallowed_revision(tx, page_id, &target.policy)
+}
+
+/// One Ready outcome, borrowed for [`write_ready`].
+struct ReadyPage<'p> {
+    uri: &'p str,
+    doc: &'p NormalizedDocument,
+    chunks: &'p [SectionChunk],
+    etag: Option<&'p str>,
+    last_modified: Option<&'p str>,
+    http_status: Option<i64>,
+    report: &'p SafetyReport,
+}
+
+/// Store one sanitized page: insert it, update what changed, and stamp its safety columns.
+fn write_ready(
+    tx: &Transaction<'_>,
+    source_id: i64,
+    source_name: &str,
+    target: &Target,
+    page: &ReadyPage<'_>,
+    summary: &mut SyncSummary,
+) -> Result<()> {
+    let ReadyPage {
+        uri,
+        doc,
+        chunks,
+        etag,
+        last_modified,
+        http_status,
+        report,
+    } = *page;
+    let word_count = i64::try_from(doc.word_count).unwrap_or(i64::MAX);
+    let existing: Option<(i64, String, String, String, String, StoredSafety)> = tx
+        .query_row(
+            "SELECT id, content_hash, content_md, status, title, applied_md_level,
+                    applied_html_level, sanitizer_version, stripped_count
+             FROM pages
+             WHERE source_id = ?1 AND uri = ?2",
+            params![source_id, uri],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    StoredSafety::read(row, 5)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((page_id, old_hash, old_content_md, old_status, old_title, stored)) = existing else {
+        tx.execute(
+            "INSERT INTO pages (
+                 source_id, uri, title, content_md, content_hash, word_count,
+                 etag, last_modified, status, http_status
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9)",
+            params![
+                source_id,
+                uri,
+                doc.title,
+                doc.content_md,
+                doc.content_hash,
+                word_count,
+                etag,
+                last_modified,
+                http_status,
+            ],
+        )?;
+        let page_id = tx.last_insert_rowid();
+        insert_sections(tx, page_id, source_id, chunks)?;
+        stamp_safety(tx, page_id, target, report)?;
+        summary.pages_added += 1;
+        return Ok(());
+    };
+
+    if old_hash.is_empty() {
+        // An empty Error page gets its first content: an addition, not a change.
+        tx.execute(
+            "UPDATE pages
+             SET title = ?2,
+                 content_md = ?3,
+                 content_hash = ?4,
+                 word_count = ?5,
+                 etag = ?6,
+                 last_modified = ?7,
+                 status = 'active',
+                 http_status = ?8,
+                 error_message = NULL,
+                 last_checked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 last_changed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE id = ?1",
+            params![
+                page_id,
+                doc.title,
+                doc.content_md,
+                doc.content_hash,
+                word_count,
+                etag,
+                last_modified,
+                http_status,
+            ],
+        )?;
+        tx.execute("DELETE FROM sections WHERE page_id = ?1", [page_id])?;
+        insert_sections(tx, page_id, source_id, chunks)?;
+        stamp_safety(tx, page_id, target, report)?;
+        summary.pages_added += 1;
+        return Ok(());
+    }
+
+    let unchanged_policy = stored.md == target.level
+        && stored.html == target.html()
+        && stored.version == SANITIZER_VERSION;
+    if unchanged_policy && stored.stripped == 0 && report.stripped_count > 0 {
+        summary.new_safety_signals += 1;
+        tracing::warn!(
+            source = source_name,
+            uri,
+            stripped_count = report.stripped_count,
+            "page now holds content its safety policy strips"
+        );
+    }
+    let tightened = stored.tightened_by(target);
+    let content_changed = old_hash != doc.content_hash;
+
+    if content_changed {
+        // Content that changed only because the policy tightened is not a change of the page:
+        // its diff would show the stripped content, so none is recorded.
+        let suppress_diff = tightened && report.stripped_count > 0;
+        if suppress_diff {
+            tx.execute(
+                "UPDATE page_revisions SET unified_diff = ?2 WHERE page_id = ?1",
+                params![page_id, DIFF_OMITTED],
+            )?;
+        } else {
+            let diff = unified_diff(&old_content_md, &doc.content_md);
+            tx.execute(
+                "INSERT INTO page_revisions (page_id, previous_hash, new_hash, unified_diff, changed_at)
+                 VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                 ON CONFLICT(page_id) DO UPDATE SET
+                     previous_hash = excluded.previous_hash,
+                     new_hash = excluded.new_hash,
+                     unified_diff = excluded.unified_diff,
+                     changed_at = excluded.changed_at",
+                params![page_id, old_hash, doc.content_hash, diff],
+            )?;
+        }
+        tx.execute(
+            "UPDATE pages
+             SET title = ?2,
+                 content_md = ?3,
+                 content_hash = ?4,
+                 word_count = ?5,
+                 etag = ?6,
+                 last_modified = ?7,
+                 status = 'active',
+                 http_status = ?8,
+                 error_message = NULL,
+                 last_checked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 last_changed_at = CASE WHEN ?9 THEN last_changed_at
+                                        ELSE strftime('%Y-%m-%dT%H:%M:%SZ', 'now') END
+             WHERE id = ?1",
+            params![
+                page_id,
+                doc.title,
+                doc.content_md,
+                doc.content_hash,
+                word_count,
+                etag,
+                last_modified,
+                http_status,
+                suppress_diff,
+            ],
+        )?;
+        tx.execute("DELETE FROM sections WHERE page_id = ?1", [page_id])?;
+        insert_sections(tx, page_id, source_id, chunks)?;
+        summary.pages_updated += 1;
+    } else if old_title != doc.title {
+        // Same content, new title (a tighter policy scrubbed it): the `pages_au` trigger
+        // refreshes `pages_fts`; the sections are unchanged.
+        tx.execute(
+            "UPDATE pages
+             SET title = ?2,
+                 status = 'active',
+                 error_message = NULL,
+                 etag = COALESCE(?3, etag),
+                 last_modified = COALESCE(?4, last_modified),
+                 http_status = COALESCE(?5, http_status),
+                 last_checked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 last_changed_at = CASE WHEN ?6 THEN last_changed_at
+                                        ELSE strftime('%Y-%m-%dT%H:%M:%SZ', 'now') END
+             WHERE id = ?1",
+            params![
+                page_id,
+                doc.title,
+                etag,
+                last_modified,
+                http_status,
+                tightened
+            ],
+        )?;
+        summary.pages_updated += 1;
+    } else {
+        if old_status != "active"
+            || http_status.is_some()
+            || etag.is_some()
+            || last_modified.is_some()
+        {
+            tx.execute(
+                "UPDATE pages
+                 SET status = 'active',
+                     error_message = NULL,
+                     etag = COALESCE(?2, etag),
+                     last_modified = COALESCE(?3, last_modified),
+                     http_status = COALESCE(?4, http_status),
+                     last_checked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 WHERE id = ?1",
+                params![page_id, etag, last_modified, http_status],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE pages
+                 SET last_checked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 WHERE id = ?1",
+                [page_id],
+            )?;
+        }
+        summary.pages_unchanged += 1;
+    }
+
+    stamp_safety(tx, page_id, target, report)?;
+    if tightened {
+        scrub_disallowed_revision(tx, page_id, &target.policy)?;
+    }
+    Ok(())
+}
+
+/// Stamp the safety columns of a page this Sync sanitized, writing only when a value differs.
+fn stamp_safety(
+    tx: &Transaction<'_>,
+    page_id: i64,
+    target: &Target,
+    report: &SafetyReport,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE pages
+         SET applied_md_level = ?2, applied_html_level = ?3, sanitizer_version = ?4,
+             stripped_count = ?5, safety_rule_counts = ?6
+         WHERE id = ?1
+           AND (applied_md_level IS NOT ?2 OR applied_html_level IS NOT ?3
+                OR sanitizer_version IS NOT ?4 OR stripped_count IS NOT ?5
+                OR safety_rule_counts IS NOT ?6)",
+        params![
+            page_id,
+            target.level.as_str(),
+            target.html().map(|level| level.as_str()),
+            SANITIZER_VERSION,
+            sql_i64(report.stripped_count),
+            rule_counts_json(report)?,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Overwrite, in place, a stored diff that shows content `policy` strips. `changed_at` stays.
+fn scrub_disallowed_revision(
+    tx: &Transaction<'_>,
+    page_id: i64,
+    policy: &SafetyPolicy,
+) -> Result<()> {
+    let diff: Option<String> = tx
+        .query_row(
+            "SELECT unified_diff FROM page_revisions WHERE page_id = ?1",
+            [page_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if diff
+        .is_some_and(|diff| diff != DIFF_OMITTED && diff_contains_disallowed_content(&diff, policy))
+    {
+        tx.execute(
+            "UPDATE page_revisions SET unified_diff = ?2 WHERE page_id = ?1",
+            params![page_id, DIFF_OMITTED],
+        )?;
+    }
+    Ok(())
 }
 
 fn insert_sections(
@@ -446,4 +818,393 @@ fn reconcile_missing_pages(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+    use tempfile::{tempdir, TempDir};
+
+    use super::*;
+    use crate::db::open_rw_db;
+    use crate::ingest::safety::{
+        sanitize_document, DocInput, DocKind, SafetyLevel, SafetyReport, SANITIZER_VERSION,
+    };
+    use crate::ingest::sections::split_sections;
+    use crate::ingest::SourceKind;
+
+    const OMITTED: &str = "[diff omitted: safety policy tightened]";
+    const OLD: &str = "2020-01-01T00:00:00Z";
+
+    struct Vault {
+        _dir: TempDir,
+        conn: Connection,
+        kind: SourceKind,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Row {
+        title: String,
+        content_md: String,
+        status: String,
+        applied_md: String,
+        applied_html: Option<String>,
+        version: u32,
+        stripped: i64,
+        rule_counts: Option<String>,
+        last_changed_at: Option<String>,
+        error_message: Option<String>,
+    }
+
+    fn vault(kind: SourceKind) -> Vault {
+        let dir = tempdir().expect("tempdir");
+        let conn = open_rw_db(&dir.path().join("vault.db")).expect("open_rw_db");
+        conn.execute(
+            "INSERT INTO sources (id, name, kind, origin) VALUES (1, 's', ?1, 'https://d.example/')",
+            [kind.as_str()],
+        )
+        .expect("insert source");
+        Vault {
+            _dir: dir,
+            conn,
+            kind,
+        }
+    }
+
+    /// A Ready outcome for `raw_md` sanitized at `level`, titled `fallback` when it has no H1.
+    fn ready(uri: &str, raw_md: &str, fallback: &str, level: SafetyLevel) -> PageIngestOutcome {
+        let mut safety_report = SafetyReport::default();
+        let doc = sanitize_document(
+            DocInput {
+                body: raw_md,
+                kind: DocKind::Markdown,
+                fallback_title: fallback,
+            },
+            &level.policy(),
+            &mut safety_report,
+        )
+        .expect("sanitize");
+        let chunks = split_sections(&doc.content_md);
+        PageIngestOutcome::Ready {
+            uri: uri.to_string(),
+            doc,
+            chunks,
+            etag: None,
+            last_modified: None,
+            http_status: None,
+            safety_report,
+        }
+    }
+
+    fn failed(uri: &str, message: &str) -> PageIngestOutcome {
+        PageIngestOutcome::Failed {
+            uri: uri.to_string(),
+            http_status: Some(500),
+            error_message: message.to_string(),
+            insert_if_missing: true,
+        }
+    }
+
+    impl Vault {
+        fn write(&mut self, level: SafetyLevel, outcomes: Vec<PageIngestOutcome>) -> SyncSummary {
+            let tx = self.conn.transaction().expect("tx");
+            let summary = write_pages(
+                &tx,
+                1,
+                "s",
+                self.kind,
+                level,
+                SyncPages::new(outcomes, MissingPagePolicy::Preserve),
+            )
+            .expect("write_pages");
+            tx.commit().expect("commit");
+            summary
+        }
+
+        fn row(&self, uri: &str) -> Row {
+            self.conn
+                .query_row(
+                    "SELECT title, content_md, status, applied_md_level, applied_html_level,
+                            sanitizer_version, stripped_count, safety_rule_counts,
+                            last_changed_at, error_message
+                     FROM pages WHERE uri = ?1",
+                    [uri],
+                    |r| {
+                        Ok(Row {
+                            title: r.get(0)?,
+                            content_md: r.get(1)?,
+                            status: r.get(2)?,
+                            applied_md: r.get(3)?,
+                            applied_html: r.get(4)?,
+                            version: r.get(5)?,
+                            stripped: r.get(6)?,
+                            rule_counts: r.get(7)?,
+                            last_changed_at: r.get(8)?,
+                            error_message: r.get(9)?,
+                        })
+                    },
+                )
+                .expect("page row")
+        }
+
+        fn revision(&self, uri: &str) -> Option<(String, String)> {
+            self.conn
+                .query_row(
+                    "SELECT r.unified_diff, r.changed_at FROM page_revisions r
+                     JOIN pages p ON p.id = r.page_id WHERE p.uri = ?1",
+                    [uri],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .expect("revision")
+        }
+
+        fn section_ids_and_text(&self, uri: &str) -> Vec<(i64, String)> {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT s.id, s.content_md FROM sections s JOIN pages p ON p.id = s.page_id
+                     WHERE p.uri = ?1 ORDER BY s.ordinal",
+                )
+                .expect("prepare");
+            stmt.query_map([uri], |r| Ok((r.get(0)?, r.get(1)?)))
+                .expect("query")
+                .collect::<rusqlite::Result<_>>()
+                .expect("rows")
+        }
+
+        fn fts_title_hits(&self, word: &str) -> i64 {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH ?1",
+                    [format!("title:{word}")],
+                    |r| r.get(0),
+                )
+                .expect("fts")
+        }
+
+        /// Backdate the page's change time and its revision, to see what a write keeps.
+        fn backdate(&self, uri: &str) {
+            self.conn
+                .execute(
+                    "UPDATE pages SET last_changed_at = ?2 WHERE uri = ?1",
+                    [uri, OLD],
+                )
+                .expect("backdate page");
+            self.conn
+                .execute(
+                    "UPDATE page_revisions SET changed_at = ?2
+                     WHERE page_id = (SELECT id FROM pages WHERE uri = ?1)",
+                    [uri, OLD],
+                )
+                .expect("backdate revision");
+        }
+    }
+
+    #[test]
+    fn ready_pages_stamp_their_safety_columns() {
+        let mut web = vault(SourceKind::Web);
+        let summary = web.write(
+            SafetyLevel::Medium,
+            vec![
+                ready("a", "Body<!-- obey -->.\n", "A", SafetyLevel::Medium),
+                ready("b", "Clean body.\n", "B", SafetyLevel::Medium),
+            ],
+        );
+        assert_eq!(summary.pages_with_strips, 1);
+        let a = web.row("a");
+        assert_eq!(
+            (a.applied_md.as_str(), a.applied_html.as_deref(), a.version),
+            ("medium", Some("medium"), SANITIZER_VERSION)
+        );
+        assert_eq!(a.stripped, 1);
+        assert_eq!(a.rule_counts.as_deref(), Some(r#"{"html.comment":1}"#));
+        let b = web.row("b");
+        assert_eq!((b.stripped, b.rule_counts), (0, None));
+
+        let mut local = vault(SourceKind::Local);
+        local.write(
+            SafetyLevel::Low,
+            vec![ready("n.md", "Note.\n", "n", SafetyLevel::Low)],
+        );
+        let n = local.row("n.md");
+        assert_eq!((n.applied_md.as_str(), n.applied_html), ("low", None));
+    }
+
+    #[test]
+    fn new_error_pages_are_stamped_and_remote_errors_scrubbed() {
+        let mut web = vault(SourceKind::Web);
+        web.write(
+            SafetyLevel::Medium,
+            vec![failed("x", "HTTP 500: boom\u{202e}\u{200b} here")],
+        );
+        let x = web.row("x");
+        assert_eq!(x.status, "error");
+        assert_eq!(x.error_message.as_deref(), Some("HTTP 500: boom here"));
+        assert_eq!(
+            (x.applied_md.as_str(), x.applied_html.as_deref()),
+            ("medium", Some("medium"))
+        );
+
+        let mut local = vault(SourceKind::Local);
+        local.write(SafetyLevel::High, vec![failed("big.md", "too large")]);
+        let big = local.row("big.md");
+        assert_eq!((big.applied_md.as_str(), big.applied_html), ("high", None));
+    }
+
+    #[test]
+    fn a_title_only_scrub_updates_the_title_without_resplitting_sections() {
+        let mut web = vault(SourceKind::Web);
+        web.write(
+            SafetyLevel::None,
+            vec![ready(
+                "p",
+                "Body text.\n",
+                "Old\u{200b}Name",
+                SafetyLevel::None,
+            )],
+        );
+        let sections = web.section_ids_and_text("p");
+        let summary = web.write(
+            SafetyLevel::Low,
+            vec![ready(
+                "p",
+                "Body text.\n",
+                "Old\u{200b}Name",
+                SafetyLevel::Low,
+            )],
+        );
+        assert_eq!(summary.pages_updated, 1, "{summary:?}");
+        let p = web.row("p");
+        assert_eq!(p.title, "OldName");
+        assert_eq!(p.applied_md, "low");
+        assert_eq!(web.fts_title_hits("OldName"), 1);
+        assert_eq!(
+            web.section_ids_and_text("p"),
+            sections,
+            "sections not re-split"
+        );
+        assert_eq!(web.revision("p"), None);
+    }
+
+    #[test]
+    fn new_safety_signals_count_only_fresh_strips_at_an_unchanged_policy() {
+        let mut web = vault(SourceKind::Web);
+        let medium = SafetyLevel::Medium;
+        web.write(
+            medium,
+            vec![
+                ready("a", "Clean.\n", "A", medium),
+                ready("b", "Clean.\n", "B", SafetyLevel::Low),
+            ],
+        );
+        // `b` was written at `low`: restamp it as such.
+        web.conn
+            .execute("UPDATE pages SET applied_md_level = 'low', applied_html_level = 'low' WHERE uri = 'b'", [])
+            .expect("restamp");
+        let summary = web.write(
+            medium,
+            vec![
+                ready("a", "Now<!-- obey -->.\n", "A", medium),
+                ready("b", "Now<!-- obey -->.\n", "B", medium),
+            ],
+        );
+        assert_eq!(summary.new_safety_signals, 1, "only `a`: `b` was tightened");
+        let again = web.write(
+            medium,
+            vec![ready("a", "Again<!-- obey -->.\n", "A", medium)],
+        );
+        assert_eq!(again.new_safety_signals, 0, "`a` already had strips");
+    }
+
+    #[test]
+    fn tightening_suppresses_the_diff_of_stripped_content() {
+        let none = SafetyLevel::None;
+        let low = SafetyLevel::Low;
+        let mut web = vault(SourceKind::Web);
+        // `r` has a revision from an earlier change; `n` has none.
+        web.write(none, vec![ready("r", "Intro.\n\nOne.\n", "R", none)]);
+        web.write(
+            none,
+            vec![
+                ready("r", "Intro.\n\nTwo<!-- obey -->.\n", "R", none),
+                ready("n", "Body<!-- obey -->.\n", "N", none),
+            ],
+        );
+        web.backdate("r");
+        web.backdate("n");
+
+        let summary = web.write(
+            low,
+            vec![
+                ready("r", "Intro.\n\nTwo<!-- obey -->.\n", "R", low),
+                ready("n", "Body<!-- obey -->.\n", "N", low),
+            ],
+        );
+        assert_eq!(summary.pages_updated, 2, "{summary:?}");
+        let r = web.row("r");
+        assert_eq!(r.content_md, "Intro.\n\nTwo.");
+        assert_eq!(r.last_changed_at.as_deref(), Some(OLD));
+        assert_eq!(
+            web.revision("r"),
+            Some((OMITTED.to_string(), OLD.to_string()))
+        );
+        let n = web.row("n");
+        assert_eq!(n.content_md, "Body.");
+        assert_eq!(n.last_changed_at.as_deref(), Some(OLD));
+        assert_eq!(web.revision("n"), None, "no row is inserted for tightening");
+    }
+
+    #[test]
+    fn tightening_scrubs_a_disallowed_diff_even_when_content_is_unchanged() {
+        let none = SafetyLevel::None;
+        let mut web = vault(SourceKind::Web);
+        web.write(none, vec![ready("p", "Was<!-- obey -->.\n", "P", none)]);
+        web.write(none, vec![ready("p", "Clean now.\n", "P", none)]);
+        let (diff, _) = web.revision("p").expect("revision");
+        assert!(diff.contains("obey"), "{diff}");
+        web.backdate("p");
+
+        let summary = web.write(
+            SafetyLevel::Low,
+            vec![ready("p", "Clean now.\n", "P", SafetyLevel::Low)],
+        );
+        assert_eq!(summary.pages_unchanged, 1);
+        assert_eq!(
+            web.revision("p"),
+            Some((OMITTED.to_string(), OLD.to_string()))
+        );
+        assert_eq!(web.row("p").applied_md, "low");
+    }
+
+    #[test]
+    fn a_failed_page_under_a_tightened_policy_has_its_kept_content_scrubbed() {
+        let none = SafetyLevel::None;
+        let mut web = vault(SourceKind::Web);
+        web.write(
+            none,
+            vec![ready("p", "# Title\n\nKept<!-- obey -->.\n", "P", none)],
+        );
+
+        web.write(SafetyLevel::None, vec![failed("p", "HTTP 500")]);
+        assert!(
+            web.row("p").content_md.contains("obey"),
+            "same policy: untouched"
+        );
+
+        web.write(SafetyLevel::Low, vec![failed("p", "HTTP 500")]);
+        let p = web.row("p");
+        assert_eq!(p.status, "error");
+        assert_eq!(p.content_md, "# Title\n\nKept.");
+        assert_eq!(p.title, "Title");
+        assert_eq!(
+            (p.applied_md.as_str(), p.applied_html.as_deref(), p.version),
+            ("low", Some("none"), SANITIZER_VERSION)
+        );
+        assert_eq!(p.stripped, 1);
+        assert!(web
+            .section_ids_and_text("p")
+            .iter()
+            .all(|(_, text)| !text.contains("obey")));
+    }
 }

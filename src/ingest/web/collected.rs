@@ -544,6 +544,7 @@ impl OutcomeBuilder<'_> {
             etag,
             last_modified,
             http_status,
+            safety_report: report,
         });
     }
 }
