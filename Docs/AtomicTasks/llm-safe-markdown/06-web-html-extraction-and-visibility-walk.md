@@ -1,0 +1,19 @@
+# 06: Web HTML extraction, Chrome visibility walk & Markdown twins
+
+**Spec:** [llm-safe-markdown.md](../../NewFeatures/llm-safe-markdown.md) (Phase 3.1, 3.2)
+
+**What to build:** Wire Stage A + Stage B into the web ingest path in `src/ingest/web.rs`, `src/ingest/web/collected.rs`, and `src/ingest/safety/mod.rs`. Update `PREPARE_RENDERED_PAGE_JS` to run the 5-step Chrome visibility walk (strip `data-citadel-*`, shadow-DOM walk before `flatten()`, `flatten()`, menu wrapping, landmark-first light-DOM walk with `data-citadel-unwalked` budget marking). Extract `extract_html_markdown_and_title` (fused with Stage A `lol_html` rules, reading `<title>` before `<head>` removal) and wire `sanitize_document`'s `DocKind::Html` arm to it. Pass `safety_level` and `rendered = source.render_js && cfg!(feature = "chrome")` into `CollectedPages`, run `collected.finish(prune)` inside `tokio::task::spawn_blocking`, route standalone Markdown and paired Markdown twins through `DocKind::Markdown` (scanning at most 64 KiB of paired HTML for `<title>`), convert `build_page_outcomes` to take-once `Vec<Option<Page>>` slots handling both `twin_index < html_index` and `html_index < twin_index`, map `SafetyError::PageTooLarge` to `PageIngestOutcome::Failed`, and extend `NO_CHROME_WARNING`.
+
+**Blocked by:** 03 (Stage B Markdown sanitizer, diff checker & `normalize_and_sanitize`), 04 (Schema, migration `0 → 1` & vault read models).
+
+**Status:** todo
+
+- [ ] Red tests first in `src/ingest/web.rs` and `src/ingest/web/collected.rs` covering `extract_html_markdown_and_title`, `sanitize_document` on HTML, Markdown twins (both slot orders and >16 MiB paired HTML), `PageTooLarge` → `Failed`, lite-build `rendered = false` spoof protection, and `NO_CHROME_WARNING`.
+- [ ] `PREPARE_RENDERED_PAGE_JS` executes the 5-step sequence: recursive `data-citadel-*` strip across light DOM + open shadow roots → shadow-DOM visibility walk before `flatten()` → `flatten()` → `data-citadel-menu` wrapping → landmark-first light-DOM walk skipping `script`/`style`/`noscript`/`svg`/`nav`, `[data-shadow-content]`, and `[data-citadel-menu]`.
+- [ ] Visibility walk prunes hidden containers top-down, counts only text-bearing leaves against the 10,000 leaf / 250 ms budget, classifies interactive `details > :not(summary)` and `[role="tabpanel"]` before `0x0` rect checks, skips color-equal-to-background under `backgroundImage !== 'none'`, calls `getBoundingClientRect()` only for `absolute|fixed`/`overflow: hidden`/`clip`/`clip-path`, and stamps `data-citadel-unwalked` only on unvisited subtrees (never ancestors of visited elements).
+- [ ] `rendered` is computed as `source.render_js && cfg!(feature = "chrome")` so lite builds never trust spoofed `data-citadel-*` attributes; `NO_CHROME_WARNING` mentions `"stylesheet-hidden content cannot be detected without Chrome"`.
+- [ ] `extract_html_markdown_and_title` reads `<title>` before Stage A removes `<head>`/`<title>`, fuses Stage A into the single `lol_html` pass, and is called by `sanitize_document`'s `DocKind::Html` arm.
+- [ ] `CollectedPages` holds owned `WebScope` (or `Arc<WebScope>`), `safety_level`, and `rendered`, and executes `collected.finish(prune)` via `tokio::task::spawn_blocking`.
+- [ ] Standalone Markdown responses and paired Markdown twins route through `sanitize_document(DocKind::Markdown)` (bypassing `MAX_RAW_HTML_BYTES`, reading at most 64 KiB of paired HTML for `<title>`), and `Vec<Option<Page>>` take-once slots drop HTML buffers promptly while preserving twin redirect retirement and `counts.markdown_twin` in both `twin < index` and `twin > index` orders.
+- [ ] `SafetyError::PageTooLarge` maps to `PageIngestOutcome::Failed`.
+- [ ] Checks gate passes: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --no-default-features --all-targets -- -D warnings`, `cargo test ingest::web ingest::safety`.
