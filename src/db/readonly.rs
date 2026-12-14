@@ -435,14 +435,22 @@ impl Denial {
     }
 }
 
-/// The lowercase names of every object in the vault's schema, read before the authorizer
-/// is installed (it denies nothing yet, and the callback must not query the connection).
+/// The lowercase names a counted read may not resolve to: every object in the vault's
+/// schema and every module registered on the connection (eponymous virtual tables such as
+/// `dbstat`). Read before the authorizer is installed (it denies nothing yet, and the
+/// callback must not query the connection). Allowlisted modules (`json_each`, `json_tree`)
+/// stay readable, as [`READABLE_TABLES`] is checked first.
 fn vault_object_names(conn: &Connection) -> Result<HashSet<String>> {
-    let mut stmt = conn.prepare("SELECT name FROM main.sqlite_master")?;
-    let names = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .map(|name| name.map(|n| n.to_ascii_lowercase()))
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let mut names = HashSet::new();
+    for sql in [
+        "SELECT name FROM main.sqlite_master",
+        "SELECT name FROM pragma_module_list",
+    ] {
+        let mut stmt = conn.prepare(sql)?;
+        for name in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            names.insert(name?.to_ascii_lowercase());
+        }
+    }
     Ok(names)
 }
 
@@ -465,8 +473,9 @@ fn authorize_action(
 /// SQLite also reports a FROM item a query reads no column from (`COUNT(*)`, `EXISTS`) as
 /// a read of column `""`, with the database as written in the query: `None` both for an
 /// unqualified table and for a CTE or subquery alias. Such a read is allowed only when its
-/// name is no object of the vault and no SQLite-internal (`sqlite_*`) or `pragma_*` table,
-/// that is when it names a CTE; every vault table off the allowlist stays denied.
+/// name is no object of the vault, no registered module (eponymous virtual table such as
+/// `dbstat`) and no SQLite-internal (`sqlite_*`) or `pragma_*` table, that is when it
+/// names a CTE; every vault table off the allowlist stays denied.
 fn authorize_read(
     database: Option<&str>,
     table: &str,
@@ -1219,6 +1228,30 @@ mod tests {
                 matches!(err, VaultError::InvalidQuery(_)),
                 "`{sql}`: {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn denies_counting_eponymous_virtual_tables() {
+        let (_dir, db_path) = setup_test_vault();
+        for (sql, table) in [
+            ("SELECT COUNT(*) FROM dbstat", "dbstat"),
+            ("SELECT COUNT(*) FROM DBSTAT", "DBSTAT"),
+            ("SELECT COUNT(*) FROM dbstat('main')", "dbstat"),
+            ("SELECT COUNT(*) FROM dbstat('main', 1)", "dbstat"),
+            ("SELECT EXISTS(SELECT 1 FROM dbstat)", "dbstat"),
+        ] {
+            assert_denied_table(&db_path, sql, table);
+        }
+        for sql in [
+            "SELECT COUNT(*) FROM json_each('[1,2]')",
+            "SELECT COUNT(*) FROM json_tree('{\"k\":1}')",
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 3)
+             SELECT COUNT(*) FROM cnt",
+        ] {
+            let result = execute_readonly_query(&db_path, sql, None)
+                .unwrap_or_else(|err| panic!("`{sql}`: {err:?}"));
+            assert_eq!(result.row_count, 1, "{sql}");
         }
     }
 
