@@ -22,6 +22,7 @@ use crate::ingest::{
 mod claim;
 mod driver;
 pub(crate) mod origin;
+mod replay;
 mod sync;
 mod sync_run;
 
@@ -31,6 +32,7 @@ pub(crate) use driver::FakeDriver;
 use driver::{OriginDriver, SyncDriver};
 
 use origin::{check_private_origin, classify_origin};
+pub use replay::{resanitize_stored, spawn_background_replay};
 use sync::Target;
 pub use sync::{RunningSync, SyncHandle};
 

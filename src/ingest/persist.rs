@@ -344,7 +344,15 @@ fn write_failed(
             )?;
             let tightened = stored.md < target.level || stored.version < SANITIZER_VERSION;
             if tightened && !content_md.is_empty() {
-                rescrub_kept_content(tx, source_id, page_id, target, &stored, &title, &content_md)?;
+                rescrub_kept_content(
+                    tx,
+                    source_id,
+                    page_id,
+                    &target.policy,
+                    stored.md,
+                    &title,
+                    &content_md,
+                )?;
             }
         }
         None if insert_if_missing => {
@@ -370,20 +378,45 @@ fn write_failed(
     Ok(())
 }
 
-/// Run Stage B of `target` over the content an error page kept (no size ceiling: it is already
-/// stored), re-splitting its sections when the content changed. `applied_html_level` stays: no
-/// HTML was read.
+/// Offline Stage B replay of one stored page at `level`: the content an earlier Sync stored is
+/// sanitized again without fetching anything. See [`rescrub_kept_content`].
+pub(crate) fn resanitize_stored_page(
+    tx: &Transaction<'_>,
+    source_id: i64,
+    page_id: i64,
+    level: SafetyLevel,
+    applied_md: SafetyLevel,
+    title: &str,
+    content_md: &str,
+) -> Result<()> {
+    rescrub_kept_content(
+        tx,
+        source_id,
+        page_id,
+        &level.policy(),
+        applied_md,
+        title,
+        content_md,
+    )
+}
+
+/// Run Stage B of `policy` over a page's stored content (no size ceiling: it is already
+/// stored), re-splitting its sections when the content changed and refreshing `pages.title`
+/// (and so `pages_fts`) when only the title changed. Stamps `applied_md_level` to the higher
+/// of `applied_md` and the policy's level; `applied_html_level` stays: no HTML was read. Never
+/// inserts a `page_revisions` row or touches `last_changed_at`; a stored diff showing what the
+/// policy strips is overwritten in place.
 fn rescrub_kept_content(
     tx: &Transaction<'_>,
     source_id: i64,
     page_id: i64,
-    target: &Target,
-    stored: &StoredSafety,
+    policy: &SafetyPolicy,
+    applied_md: SafetyLevel,
     title: &str,
     content_md: &str,
 ) -> Result<()> {
     let mut report = SafetyReport::default();
-    let doc = normalize_and_sanitize(content_md, title, &target.policy, &mut report);
+    let doc = normalize_and_sanitize(content_md, title, policy, &mut report);
     if doc.content_md != content_md || doc.title != title {
         tx.execute(
             "UPDATE pages
@@ -409,13 +442,13 @@ fn rescrub_kept_content(
          WHERE id = ?1",
         params![
             page_id,
-            stored.md.max(target.level).as_str(),
+            applied_md.max(policy.level).as_str(),
             SANITIZER_VERSION,
             sql_i64(report.stripped_count),
             rule_counts_json(&report)?,
         ],
     )?;
-    scrub_disallowed_revision(tx, page_id, &target.policy)
+    scrub_disallowed_revision(tx, page_id, policy)
 }
 
 /// One Ready outcome, borrowed for [`write_ready`].
