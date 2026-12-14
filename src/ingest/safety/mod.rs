@@ -5,6 +5,7 @@
 //! switches of the [`SafetyPolicy`] the level expands to.
 
 pub mod covert;
+pub mod html;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -351,6 +352,10 @@ fn truncate_snippet(text: &str) -> String {
 pub enum SafetyError {
     #[error("page exceeds safety size limit ({bytes} bytes > {limit} bytes)")]
     PageTooLarge { bytes: usize, limit: usize },
+
+    /// `lol_html` could not rewrite the page; Stage A never falls back to the raw HTML.
+    #[error("HTML sanitization failed: {0}")]
+    HtmlRewrite(String),
 }
 
 #[cfg(test)]
