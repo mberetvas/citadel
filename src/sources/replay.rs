@@ -69,6 +69,19 @@ pub fn spawn_background_replay(
     })
 }
 
+/// How long a shutdown waits for [`spawn_background_replay`] to stop after cancelling it.
+pub const REPLAY_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Wait up to [`REPLAY_STOP_TIMEOUT`] for a cancelled background replay to end; a replay
+/// still busy then is left to the runtime's teardown and logged.
+pub async fn join_background_replay(handle: tokio::task::JoinHandle<()>) {
+    match tokio::time::timeout(REPLAY_STOP_TIMEOUT, handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(error = %err, "background safety replay task failed"),
+        Err(_) => tracing::warn!("background safety replay did not stop within 2s"),
+    }
+}
+
 fn background_pass(config: &VaultConfig, env: &ClaimEnv, stop: &CancellationToken) -> Result<()> {
     if !config.db_path().exists() {
         return Ok(());

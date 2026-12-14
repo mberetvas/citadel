@@ -7,6 +7,7 @@ use crate::config::VaultConfig;
 use crate::daemon;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
+use crate::sources::{join_background_replay, spawn_background_replay};
 use crate::ui::build_serve_router;
 
 /// Default bind address for `citadel serve`.
@@ -28,6 +29,8 @@ pub async fn run_serve_with_listener(
 ) -> Result<()> {
     // Ensure vault.db and schema exist on fresh vaults before serving requests or starting tasks.
     let _conn = open_rw_db(&config.db_path())?;
+    // One offline pass over stored pages behind their Source's level; stopped with `cancel`.
+    let replay = spawn_background_replay(config.clone(), cancel.clone());
 
     let scheduler_cfg = config.clone();
     let scheduler_cancel = cancel.clone();
@@ -47,6 +50,7 @@ pub async fn run_serve_with_listener(
 
     // Ensure background tasks exit if the HTTP server returned early.
     cancel.cancel();
+    join_background_replay(replay).await;
 
     let sched_res = scheduler_handle
         .await
@@ -185,5 +189,26 @@ mod tests {
             .expect("serve should shut down within 5s")
             .expect("serve task should not panic");
         assert!(res.is_ok(), "serve returned error on shutdown: {res:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_replays_pending_pages_and_stops_the_replay_on_shutdown() {
+        let (_vault, _docs, config) = crate::daemon::safety_tests::vault_with_pending_page().await;
+        let (listener, _addr) = bind_listener("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral loopback listener");
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_serve_with_listener(
+            config.clone(),
+            listener,
+            cancel.clone(),
+        ));
+        crate::daemon::safety_tests::wait_until_replayed(&config).await;
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("serve should shut down within 5s")
+            .expect("serve task should not panic");
+        assert!(res.is_ok(), "{res:?}");
     }
 }

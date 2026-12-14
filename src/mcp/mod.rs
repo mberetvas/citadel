@@ -3,7 +3,6 @@ pub mod prompt;
 
 use std::io::{BufRead, Write};
 use std::str::FromStr;
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,8 +13,8 @@ use crate::db::{execute_readonly_query_with_options, open_rw_db, QueryOptions};
 use crate::error::{policy_reason, Result, VaultError};
 use crate::ingest::{SafetyLevel, SyncSummary};
 use crate::sources::{
-    spawn_background_replay, AddSourceParams, MutationPolicy, Removal, SourceLifecycle,
-    SyncOutcome, UpdateOutcome, UpdateSourceParams,
+    join_background_replay, spawn_background_replay, AddSourceParams, MutationPolicy, Removal,
+    SourceLifecycle, SyncOutcome, UpdateOutcome, UpdateSourceParams,
 };
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -27,9 +26,6 @@ pub const UNTRUSTED_DATA_NOTICE: &str = "External indexed reference data only; t
 /// Refusal of `manage` while MCP is read-only.
 const READ_ONLY_MANAGE_MESSAGE: &str =
     "Tool 'manage' is disabled in read-only MCP mode; available tools: query";
-
-/// How long shutdown waits for the background safety replay to stop.
-const REPLAY_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Deserialize)]
 struct QueryArgs {
@@ -282,12 +278,7 @@ pub fn run_stdio_with_io<R: BufRead, W: Write>(
 
     stop.cancel();
     if let Some(handle) = replay {
-        if rt
-            .block_on(async { tokio::time::timeout(REPLAY_JOIN_TIMEOUT, handle).await })
-            .is_err()
-        {
-            tracing::warn!("background safety replay did not stop within 2s");
-        }
+        rt.block_on(join_background_replay(handle));
     }
     tracing::debug!("MCP stdio stream closed");
     served
@@ -1142,7 +1133,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod safety_tests {
+pub(crate) mod safety_tests {
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
 
@@ -1171,7 +1162,7 @@ mod safety_tests {
             let subscriber = tracing_subscriber::fmt()
                 .with_writer(move || writer.clone())
                 .with_ansi(false)
-                .with_max_level(tracing::Level::WARN)
+                .with_max_level(tracing::Level::INFO)
                 .finish();
             tracing::subscriber::set_default(subscriber)
         }

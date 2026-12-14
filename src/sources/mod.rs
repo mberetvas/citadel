@@ -34,7 +34,9 @@ pub(crate) use driver::FakeDriver;
 use driver::{OriginDriver, SyncDriver};
 
 use origin::{check_private_origin, classify_origin};
-pub use replay::{resanitize_stored, spawn_background_replay};
+pub use replay::{
+    join_background_replay, resanitize_stored, spawn_background_replay, REPLAY_STOP_TIMEOUT,
+};
 use sync::Target;
 pub use sync::{RunningSync, SyncHandle};
 
