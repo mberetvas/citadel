@@ -2071,3 +2071,50 @@ async fn a_sync_sweeps_pages_it_left_behind_before_releasing_its_claim() {
     );
     assert_eq!(claim_rows(&config), 0);
 }
+
+/// The daemon holds Source snapshots; the summary must report the level the Sync really
+/// sanitized at (the live record's), not the snapshot's.
+#[tokio::test]
+async fn sync_summary_reports_the_live_safety_level_not_a_stale_snapshot() {
+    let vault_dir = tempdir().expect("vault tempdir");
+    let docs_dir = tempdir().expect("docs tempdir");
+    std::fs::write(docs_dir.path().join("a.md"), "# A\n\nAlpha.\n").expect("write");
+    let config = VaultConfig::new(vault_dir.path());
+    let lifecycle = SourceLifecycle::new(config.clone());
+    lifecycle
+        .add(
+            AddSourceParams {
+                origin: docs_dir.path().to_string_lossy().into_owned(),
+                name: Some("notes".into()),
+                safety_level: Some(SafetyLevel::Low),
+                ..Default::default()
+            },
+            false,
+            HUMAN,
+        )
+        .await
+        .expect("add");
+    let snapshot = crate::ingest::find_source_by_name(&config, "notes").expect("snapshot");
+    assert_eq!(snapshot.safety_level, SafetyLevel::Low);
+
+    lifecycle
+        .update(
+            "notes",
+            UpdateSourceParams {
+                safety_level: Some(SafetyLevel::High),
+                ..Default::default()
+            },
+            HUMAN,
+        )
+        .await
+        .expect("update");
+
+    let summary = synced(
+        lifecycle
+            .start_sync_record(snapshot, false)
+            .finish()
+            .await
+            .expect("sync"),
+    );
+    assert_eq!(summary.safety_level, SafetyLevel::High);
+}

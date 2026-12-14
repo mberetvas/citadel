@@ -18,9 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::VaultConfig;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
-use crate::ingest::{
-    self, local::canonicalize_local_dir, SafetyLevel, SourceKind, SourceRecord, SyncSummary,
-};
+use crate::ingest::{self, local::canonicalize_local_dir, SourceKind, SourceRecord, SyncSummary};
 use crate::sources::{
     join_background_replay, spawn_background_replay, SourceLifecycle, SyncOutcome,
 };
@@ -351,7 +349,6 @@ async fn scheduled_sync(
 
     let name = source.name.clone();
     let origin = source.origin.clone();
-    let level = source.safety_level;
     let running = match lifecycle.start_sync_record(source, false).claimed().await {
         Ok(Some(running)) => running,
         Ok(None) => {
@@ -366,7 +363,7 @@ async fn scheduled_sync(
     tracing::info!(source = %name, origin = %origin, "starting scheduled web sync");
     // Waiting for the end keeps the semaphore permit until the Sync finishes.
     match running.finish().await {
-        Ok(summary) => log_sync_summary(&summary, level, "scheduled web sync complete"),
+        Ok(summary) => log_sync_summary(&summary, "scheduled web sync complete"),
         Err(err) => {
             tracing::warn!(source = %name, error = %err, "scheduled web sync failed");
         }
@@ -374,8 +371,9 @@ async fn scheduled_sync(
 }
 
 /// Log a finished Sync with its safety fields: `INFO`, or `WARN` when the Origin served new
-/// content the policy strips (`new_safety_signals > 0`).
-fn log_sync_summary(summary: &SyncSummary, level: SafetyLevel, message: &str) {
+/// content the policy strips (`new_safety_signals > 0`). The level logged is the one the
+/// Sync ran at (`summary.safety_level`), never a caller's possibly stale Source snapshot.
+fn log_sync_summary(summary: &SyncSummary, message: &str) {
     macro_rules! summary_event {
         ($log:ident) => {
             tracing::$log!(
@@ -385,7 +383,7 @@ fn log_sync_summary(summary: &SyncSummary, level: SafetyLevel, message: &str) {
                 unchanged = summary.pages_unchanged,
                 stale = summary.pages_stale,
                 failed = summary.pages_failed,
-                safety_level = level.as_str(),
+                safety_level = summary.safety_level.as_str(),
                 pages_with_strips = summary.pages_with_strips,
                 new_safety_signals = summary.new_safety_signals,
                 "{message}"
@@ -510,16 +508,16 @@ async fn watcher_sync(
     watched_roots: &HashMap<PathBuf, SourceRecord>,
     source_id: i64,
 ) -> bool {
-    let Some((name, level)) = watched_roots
+    let Some(name) = watched_roots
         .values()
         .find(|s| s.id == source_id)
-        .map(|s| (s.name.clone(), s.safety_level))
+        .map(|s| s.name.clone())
     else {
         return true;
     };
     match lifecycle.sync(&name, false).await {
         Ok(SyncOutcome::Synced(summary)) => {
-            log_sync_summary(&summary, level, "watcher re-indexed local source");
+            log_sync_summary(&summary, "watcher re-indexed local source");
             true
         }
         Ok(SyncOutcome::AlreadySyncing) => {
@@ -1079,7 +1077,7 @@ pub(crate) mod safety_tests {
             .expect("runs cleanly");
     }
 
-    fn summary(new_signals: usize) -> SyncSummary {
+    fn summary(new_signals: usize, safety_level: SafetyLevel) -> SyncSummary {
         SyncSummary {
             source_name: "notes".into(),
             pages_added: 1,
@@ -1091,6 +1089,7 @@ pub(crate) mod safety_tests {
             warnings: Vec::new(),
             pages_with_strips: 3,
             new_safety_signals: new_signals,
+            safety_level,
         }
     }
 
@@ -1099,7 +1098,7 @@ pub(crate) mod safety_tests {
         let logs = Captured::default();
         {
             let _guard = logs.install();
-            log_sync_summary(&summary(0), SafetyLevel::Medium, "quiet sync");
+            log_sync_summary(&summary(0, SafetyLevel::Medium), "quiet sync");
         }
         let quiet = logs.text();
         assert!(quiet.contains("INFO"), "{quiet}");
@@ -1115,7 +1114,7 @@ pub(crate) mod safety_tests {
         let logs = Captured::default();
         {
             let _guard = logs.install();
-            log_sync_summary(&summary(2), SafetyLevel::High, "loud sync");
+            log_sync_summary(&summary(2, SafetyLevel::High), "loud sync");
         }
         let loud = logs.text();
         assert!(loud.contains("WARN"), "{loud}");

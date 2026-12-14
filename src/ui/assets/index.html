@@ -455,10 +455,11 @@
         <div id="add-source-error" class="alert alert-error" role="alert" hidden></div>
       </div>
 
+      <!-- Save & Sync comes first in tree order so Enter submits it; CSS keeps it rightmost. -->
       <div class="modal-footer">
+        <button type="submit" id="btn-submit-add-source" class="btn btn-primary modal-footer-last" value="sync">Save &amp; Sync</button>
         <button type="button" id="btn-cancel-add-source" class="btn btn-secondary">Cancel</button>
         <button type="submit" id="btn-save-add-source" class="btn btn-secondary" value="save">Save</button>
-        <button type="submit" id="btn-submit-add-source" class="btn btn-primary" value="sync">Save &amp; Sync</button>
       </div>
     </form>
   </dialog>

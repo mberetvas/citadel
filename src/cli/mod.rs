@@ -648,7 +648,7 @@ fn dispatch_command<W: Write>(
                             }
                             Err(err) => {
                                 failed += 1;
-                                writeln!(out, "Failed '{name}': {err}")?;
+                                writeln!(out, "{}", sync_failure_line(name, err))?;
                             }
                         }
                     }
@@ -1100,6 +1100,16 @@ enum InspectSource<R: Read> {
     Stdin(R),
 }
 
+/// One `sync --all` failure line; the error can carry remote text (an Origin's response),
+/// so it is escaped before it reaches the terminal.
+fn sync_failure_line(name: &str, err: impl std::fmt::Display) -> String {
+    format!(
+        "Failed '{}': {}",
+        format_terminal_escaped(name),
+        format_terminal_escaped(&err.to_string())
+    )
+}
+
 /// `html` for a `.html`/`.htm` file, otherwise `md`.
 fn infer_inspect_kind(path: &Path) -> InspectAs {
     match path
@@ -1122,6 +1132,21 @@ fn inspect_limit(kind: InspectAs, level: SafetyLevel) -> usize {
     }
 }
 
+/// Read at most `limit` bytes; a stream that holds more (an endless FIFO, `/dev/zero`, a
+/// process substitution) is refused after `limit + 1` bytes instead of read to its end.
+fn read_bounded<R: Read>(reader: R, limit: usize) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(ingest::SafetyError::PageTooLarge {
+            bytes: bytes.len(),
+            limit,
+        }
+        .into());
+    }
+    Ok(bytes)
+}
+
 /// Sanitize one local document with snippet capture on and print what was stripped. Opens
 /// no vault and fetches nothing; HTML is resolved against `https://inspect.local/`.
 fn inspect_document<R: Read, W: Write>(
@@ -1134,24 +1159,21 @@ fn inspect_document<R: Read, W: Write>(
     let too_large = |bytes: usize| ingest::SafetyError::PageTooLarge { bytes, limit };
     let (bytes, fallback_title) = match source {
         InspectSource::File(path) => {
-            let len = std::fs::metadata(&path)?.len();
-            if len > limit as u64 {
-                return Err(too_large(usize::try_from(len).unwrap_or(usize::MAX)).into());
+            let file = std::fs::File::open(&path)?;
+            let metadata = file.metadata()?;
+            // Fast refusal for a regular file; FIFOs and devices report no useful length,
+            // so the bounded read below is what caps them.
+            if metadata.is_file() && metadata.len() > limit as u64 {
+                let len = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+                return Err(too_large(len).into());
             }
             let title = path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            (std::fs::read(&path)?, title)
+            (read_bounded(file, limit)?, title)
         }
-        InspectSource::Stdin(reader) => {
-            let mut bytes = Vec::new();
-            reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-            if bytes.len() > limit {
-                return Err(too_large(bytes.len()).into());
-            }
-            (bytes, "stdin".to_string())
-        }
+        InspectSource::Stdin(reader) => (read_bounded(reader, limit)?, "stdin".to_string()),
     };
     let body = String::from_utf8_lossy(&bytes);
 
@@ -2454,6 +2476,37 @@ mod safety_cli_tests {
     }
 
     #[test]
+    fn read_bounded_stops_an_endless_stream_past_the_limit() {
+        let err = read_bounded(std::io::repeat(b'a'), 1024).expect_err("endless stream");
+        assert!(err.to_string().contains("size limit"), "{err}");
+        let bytes = read_bounded(std::io::Cursor::new(vec![b'a'; 1024]), 1024).expect("at limit");
+        assert_eq!(bytes.len(), 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_rejects_an_endless_device_file() {
+        let err = inspect_document::<std::io::Empty, _>(
+            InspectSource::File(PathBuf::from("/dev/zero")),
+            InspectAs::Md,
+            SafetyLevel::High,
+            &mut Vec::new(),
+        )
+        .expect_err("/dev/zero never ends");
+        assert!(err.to_string().contains("size limit"), "{err}");
+    }
+
+    #[test]
+    fn sync_all_escapes_remote_error_text() {
+        let line = sync_failure_line("notes", "boom\u{1b}[31m\u{202e}");
+        assert!(
+            !line.contains('\u{1b}') && !line.contains('\u{202e}'),
+            "{line:?}"
+        );
+        assert!(line.starts_with("Failed 'notes': boom"), "{line:?}");
+    }
+
+    #[test]
     fn remote_text_is_escaped_in_show_and_query_tables() {
         let (vault, _docs) = vault_with_notes("low");
         let config = VaultConfig::new(vault.path());
@@ -2504,6 +2557,7 @@ mod safety_cli_tests {
             warnings: vec!["bad\u{1b}]8;;x\u{7}".into()],
             pages_with_strips: 0,
             new_safety_signals: 2,
+            safety_level: SafetyLevel::High,
         };
         let mut out = Vec::new();
         write_sync_summary(&mut out, &summary).expect("write");

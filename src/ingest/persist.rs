@@ -38,6 +38,9 @@ pub struct SyncSummary {
     /// suspicious content at the Origin.
     #[serde(default)]
     pub new_safety_signals: usize,
+    /// The level this Sync sanitized at: the Source's live setting when the Sync ran.
+    #[serde(default)]
+    pub safety_level: SafetyLevel,
 }
 
 /// How [`write_pages`] treats stored pages the Sync did not see.
@@ -213,6 +216,7 @@ pub(crate) fn write_pages(
     let mut summary = SyncSummary {
         source_name: source_name.to_string(),
         warnings,
+        safety_level,
         ..Default::default()
     };
     let target = Target {

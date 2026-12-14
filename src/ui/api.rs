@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -87,6 +88,7 @@ fn default_sync_now() -> bool {
 /// `PATCH /api/sources/{id}` body: `None` leaves a field unchanged, `[]` clears a list and
 /// `refresh_interval_secs: 0` disables scheduled Syncs.
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateSourceRequest {
     #[serde(default)]
     pub safety_level: Option<String>,
@@ -341,8 +343,15 @@ pub async fn delete_source(
 pub async fn update_source(
     State(state): State<UiState>,
     Path(id_or_slug): Path<String>,
-    Json(payload): Json<UpdateSourceRequest>,
+    payload: std::result::Result<Json<UpdateSourceRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
+    // A typo'd field (`safetyLevel`) or malformed JSON is a 400, never a silent no-op.
+    let Json(payload) = payload.map_err(|rejection| {
+        ApiError(VaultError::Validation(format!(
+            "invalid update body: {}",
+            rejection.body_text()
+        )))
+    })?;
     let source_name = resolve_source_name(&state, id_or_slug).await?;
     let params = UpdateSourceParams {
         tags: payload.tags,

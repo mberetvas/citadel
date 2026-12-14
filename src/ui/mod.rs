@@ -410,6 +410,66 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
     }
 
+    #[test]
+    fn add_dialog_enter_defaults_to_save_and_sync() {
+        // Enter submits with the form's first submit button in tree order.
+        let html = include_str!("assets/index.html");
+        let form = html
+            .split("id=\"add-source-form\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</form>").next())
+            .expect("add-source form");
+        let sync = form
+            .find("id=\"btn-submit-add-source\"")
+            .expect("sync button");
+        let save = form
+            .find("id=\"btn-save-add-source\"")
+            .expect("save button");
+        assert!(sync < save, "Save & Sync must be the default submit button");
+    }
+
+    #[tokio::test]
+    async fn update_source_rejects_unknown_fields_and_bad_json_with_400() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let docs_dir = tempdir().expect("docs tempdir");
+        std::fs::write(docs_dir.path().join("a.md"), "# A\n\nAlpha.\n").expect("write a.md");
+        let config = VaultConfig::new(vault_dir.path());
+        crate::sources::SourceLifecycle::new(config.clone())
+            .add(
+                crate::sources::AddSourceParams {
+                    origin: docs_dir.path().to_string_lossy().into_owned(),
+                    name: Some("docs".into()),
+                    ..Default::default()
+                },
+                false,
+                crate::sources::MutationPolicy::TrustedHuman,
+            )
+            .await
+            .expect("register");
+
+        let app = build_router(config);
+        for body in [
+            json!({"safetyLevel": "high"}).to_string(),
+            "{not json".to_string(),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PATCH)
+                        .uri("/api/sources/docs")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.clone()))
+                        .expect("build request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+            let json = read_json_body(resp).await;
+            assert!(json["error"].is_string(), "{json}");
+        }
+    }
+
     async fn read_json_body(resp: axum::response::Response) -> Value {
         let bytes = resp
             .into_body()
