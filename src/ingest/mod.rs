@@ -4,6 +4,7 @@ pub mod local;
 pub mod normalize;
 pub(crate) mod persist;
 mod read;
+pub mod safety;
 pub mod sections;
 mod size;
 pub mod web;
@@ -24,6 +25,9 @@ pub use read::{
     PageStatuses, SourceListing,
 };
 pub(crate) use read::{load_all_sources, load_source_by_id, load_source_by_name, read_vault};
+pub use safety::{
+    SafetyError, SafetyLevel, SafetyPolicy, SafetyPosture, SafetyReport, SANITIZER_VERSION,
+};
 pub use sections::{split_sections, SectionChunk};
 pub(crate) use size::source_sizes;
 pub use size::{format_bytes, SourceSize, VaultTotals};
