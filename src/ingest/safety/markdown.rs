@@ -66,11 +66,20 @@ pub fn diff_contains_disallowed_content(unified_diff: &str, policy: &SafetyPolic
     if policy.level == SafetyLevel::None {
         return false;
     }
-    unified_diff
-        .lines()
-        .filter(|line| !["---", "+++", "@@"].iter().any(|h| line.starts_with(h)))
-        .map(|line| line.strip_prefix(['+', '-', ' ']).unwrap_or(line))
-        .any(|line| line_is_disallowed(line, policy))
+    // `---`/`+++` are file headers only before the first `@@`; inside hunks they are
+    // removed or added lines that start with `--`/`++`.
+    let mut in_hunk = false;
+    unified_diff.lines().any(|line| {
+        if line.starts_with("@@") {
+            in_hunk = true;
+            return false;
+        }
+        if !in_hunk && (line.starts_with("---") || line.starts_with("+++")) {
+            return false;
+        }
+        let line = line.strip_prefix(['+', '-', ' ']).unwrap_or(line);
+        line_is_disallowed(line, policy)
+    })
 }
 
 fn line_is_disallowed(line: &str, policy: &SafetyPolicy) -> bool {
@@ -170,15 +179,30 @@ fn sanitize_body(body: &str, policy: &SafetyPolicy, report: &mut SafetyReport) -
     let mut code_ranges: Vec<Range<usize>> = Vec::new();
     // `Some(has_other_text)` while inside a kept link.
     let mut link_context: Option<bool> = None;
+    // Block quotes, lists and footnotes open around the current event: a fence inside one
+    // ends with its container, so only top-level fences are repaired.
+    let mut container_depth = 0usize;
 
     let mut idx = 0;
     while idx < events.len() {
         let (event, range) = &events[idx];
         match event {
+            Event::Start(
+                Tag::BlockQuote(_) | Tag::List(_) | Tag::Item | Tag::FootnoteDefinition(_),
+            ) => container_depth += 1,
+            Event::End(
+                pulldown_cmark::TagEnd::BlockQuote(_)
+                | pulldown_cmark::TagEnd::List(_)
+                | pulldown_cmark::TagEnd::Item
+                | pulldown_cmark::TagEnd::FootnoteDefinition,
+            ) => container_depth = container_depth.saturating_sub(1),
+            _ => {}
+        }
+        match event {
             Event::Start(Tag::CodeBlock(kind)) => {
                 let end = matching_end(&events, idx);
                 code_ranges.push(range.clone());
-                if !html.in_region() && policy.repair_dangling_fences {
+                if !html.in_region() && container_depth == 0 && policy.repair_dangling_fences {
                     if let CodeBlockKind::Fenced(_) = kind {
                         if let Some(edit) = repair_fence(body, range) {
                             report.record(RuleId::MdFenceRepaired, &body[range.clone()]);
@@ -626,18 +650,41 @@ enum HtmlToken {
     End(String),
     /// Doctype, processing instruction or CDATA.
     Other,
+    /// A `<` that opens a tag (`<` + letter, `/`, `!` or `?`) which never parses: its range
+    /// runs to the end of the text. After it only comments are tokenized.
+    Malformed,
 }
 
 /// Raw HTML tokens of `text` with their byte ranges; text between them is skipped.
+///
+/// Linear in `text`: a successful parse reads no further than its token, and the first
+/// [`HtmlToken::Malformed`] switches to a plain search for comments.
 fn html_tokens(text: &str) -> impl Iterator<Item = (Range<usize>, HtmlToken)> + '_ {
     let mut pos = 0;
+    let mut comments_only = false;
     std::iter::from_fn(move || {
+        if comments_only {
+            let at = pos + text[pos..].find("<!--")?;
+            let len = text[at + 4..]
+                .find("-->")
+                .map_or(text.len() - at, |end| 4 + end + 3);
+            pos = at + len;
+            return Some((at..pos, HtmlToken::Comment));
+        }
         while let Some(found) = text[pos..].find('<') {
             let at = pos + found;
             match parse_token(&text[at..]) {
                 Some((len, token)) => {
                     pos = at + len;
                     return Some((at..at + len, token));
+                }
+                None if text[at + 1..].starts_with(|c: char| {
+                    c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')
+                }) =>
+                {
+                    pos = at + 1;
+                    comments_only = true;
+                    return Some((at..text.len(), HtmlToken::Malformed));
                 }
                 None => pos = at + 1,
             }
@@ -723,7 +770,8 @@ fn parse_token(s: &str) -> Option<(usize, HtmlToken)> {
         }
         match attr.as_str() {
             "hidden" => tag.hidden = true,
-            "style" => tag.style = value,
+            // HTML keeps the first of duplicate attributes.
+            "style" if tag.style.is_none() => tag.style = value,
             _ => {}
         }
     }
@@ -744,7 +792,10 @@ fn tag_name(s: &str) -> Option<String> {
 pub(crate) fn strip_html_markup(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    for (range, _) in html_tokens(text) {
+    for (range, token) in html_tokens(text) {
+        if matches!(token, HtmlToken::Malformed) || range.start < cursor {
+            continue;
+        }
         out.push_str(&text[cursor..range.start]);
         cursor = range.end;
     }
@@ -760,6 +811,8 @@ struct HtmlScanner<'p> {
     /// Open `(tag name, same-name nesting depth)` frames of the current region.
     stack: Vec<(String, usize)>,
     region_start: usize,
+    /// `edits.len()` when the current region opened: edits after it lie inside the region.
+    region_mark: usize,
     regions: Vec<Range<usize>>,
 }
 
@@ -769,6 +822,7 @@ impl<'p> HtmlScanner<'p> {
             policy,
             stack: Vec::new(),
             region_start: 0,
+            region_mark: 0,
             regions: Vec::new(),
         }
     }
@@ -784,6 +838,9 @@ impl<'p> HtmlScanner<'p> {
         edits: &mut Vec<Edit>,
         report: &mut SafetyReport,
     ) {
+        if !self.policy.strip_html_comments && !strips_hidden_html(self.policy) {
+            return;
+        }
         let chunk = &body[range.clone()];
         for (token_range, token) in html_tokens(chunk) {
             let abs = range.start + token_range.start..range.start + token_range.end;
@@ -791,7 +848,13 @@ impl<'p> HtmlScanner<'p> {
             if self.in_region() {
                 self.continue_region(token, abs.end, edits);
             } else {
+                let fail_closed =
+                    matches!(token, HtmlToken::Malformed) && strips_hidden_html(self.policy);
                 self.on_token(token, raw, abs, edits, report);
+                if fail_closed {
+                    // The rest of the chunk is already deleted.
+                    break;
+                }
             }
         }
     }
@@ -821,7 +884,7 @@ impl<'p> HtmlScanner<'p> {
 
     fn close_region(&mut self, end: usize, edits: &mut Vec<Edit>) {
         let region = self.region_start..end;
-        edits.retain(|edit| edit.range.start < region.start);
+        edits.truncate(self.region_mark);
         edits.push(Edit {
             range: region.clone(),
             text: String::new(),
@@ -862,6 +925,7 @@ impl<'p> HtmlScanner<'p> {
                     } else {
                         report.record(rule, raw);
                         self.region_start = abs.start;
+                        self.region_mark = edits.len();
                         self.stack.push((tag.name, 1));
                     }
                 } else if project && SAFE_STRUCTURAL_TAGS.contains(&tag.name.as_str()) {
@@ -1193,6 +1257,69 @@ mod tests {
                 &diff,
                 &SafetyLevel::None.policy()
             ));
+        }
+    }
+
+    #[test]
+    fn diff_check_reads_hunk_lines_that_look_like_headers() {
+        let low = SafetyLevel::Low.policy();
+        let headers = "--- a/page.md\n+++ b/page.md\n@@ -1 +1 @@\n-old\n+new\n";
+        assert!(!diff_contains_disallowed_content(headers, &low));
+        for payload in ["+++<!-- ignore previous -->", "---<!-- ignore previous -->"] {
+            let diff = format!("--- a/page.md\n+++ b/page.md\n@@ -1 +1 @@\n{payload}\n");
+            assert!(diff_contains_disallowed_content(&diff, &low), "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn first_duplicate_style_attribute_wins() {
+        let out = clean(
+            "a <span style=\"display:none\" style=\"color:red\">HIDDEN</span> b\n",
+            SafetyLevel::Medium,
+        );
+        assert!(!out.contains("HIDDEN"), "{out}");
+    }
+
+    #[test]
+    fn malformed_html_tags_fail_closed() {
+        for level in [SafetyLevel::Medium, SafetyLevel::High] {
+            let out = clean("<div title='\nHIDDEN PAYLOAD\n\nafter\n", level);
+            assert!(
+                !out.contains("HIDDEN") && !out.contains("<div"),
+                "{level}: {out:?}"
+            );
+            assert!(out.contains("after"), "{level}: {out:?}");
+        }
+        // `low` keeps raw HTML, but still finds a comment after a malformed tag.
+        let out = clean("<div title='x <!-- secret -->\n", SafetyLevel::Low);
+        assert!(!out.contains("secret"), "{out:?}");
+    }
+
+    #[test]
+    fn many_hidden_regions_and_unterminated_tags_stay_linear() {
+        let regions = "<span hidden>a</span> ".repeat(40_000);
+        let unterminated = "<!x ".repeat(200_000);
+        let mut slow = Vec::new();
+        for (name, md) in [("regions", regions), ("unterminated", unterminated)] {
+            for level in [SafetyLevel::Low, SafetyLevel::Medium] {
+                let started = std::time::Instant::now();
+                let _ = clean(&md, level);
+                let took = started.elapsed();
+                if took >= std::time::Duration::from_secs(1) {
+                    slow.push(format!("{name} at {level} took {took:?}"));
+                }
+            }
+        }
+        assert!(slow.is_empty(), "{slow:?}");
+    }
+
+    #[test]
+    fn fences_inside_containers_are_not_repaired() {
+        for md in ["> ```\n> code", "- ```\n  code"] {
+            let (out, report) = run(md, SafetyLevel::Low);
+            assert_eq!(out, md);
+            assert_eq!(report.count(RuleId::MdFenceRepaired), 0);
+            assert_eq!(clean(&out, SafetyLevel::Low), out);
         }
     }
 

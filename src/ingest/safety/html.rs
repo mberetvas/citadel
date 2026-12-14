@@ -54,9 +54,12 @@ pub fn inline_style_hiding(style: &str) -> Option<&'static str> {
             && matches!(value.as_str(), "hidden" | "clip")
     });
 
+    // `display:none` is exempt on interactive containers below `high`, so any stealth
+    // reason must win over it, whatever the declaration order.
     decls
         .iter()
-        .find_map(|(prop, value)| declaration_hides(prop, value, overflow_clipped))
+        .filter_map(|(prop, value)| declaration_hides(prop, value, overflow_clipped))
+        .min_by_key(|reason| *reason == DISPLAY_NONE)
 }
 
 fn declaration_hides(prop: &str, value: &str, overflow_clipped: bool) -> Option<&'static str> {
@@ -148,14 +151,25 @@ fn collapse_spaces(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Leading number of `value` and the unit right after it.
+/// Leading number of `value` (scientific notation included) and the unit right after it.
 fn parse_number(value: &str) -> Option<(f64, &str)> {
-    let end = value
+    let mut end = value
         .char_indices()
         .find(|(idx, c)| {
             !(c.is_ascii_digit() || *c == '.' || (*idx == 0 && matches!(c, '-' | '+')))
         })
         .map_or(value.len(), |(idx, _)| idx);
+    // An exponent needs a digit after `e[+-]`, so the `e` of an `em` unit is not one.
+    if let Some(exp) = value[end..].strip_prefix(['e', 'E']) {
+        let unsigned = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+        let digits = unsigned.len()
+            - unsigned
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .len();
+        if digits > 0 {
+            end = value.len() - unsigned.len() + digits;
+        }
+    }
     let number = value[..end].parse::<f64>().ok()?;
     let unit = value[end..].split([' ', ',', ')']).next().unwrap_or("");
     Some((number, unit))
@@ -201,15 +215,37 @@ fn clip_rect_hides(value: &str) -> bool {
 fn clip_path_hides(value: &str) -> bool {
     let zero = |arg: &&str| matches!(parse_number(arg), Some((n, _)) if n == 0.0);
     if let Some(args) = function_args(value, "inset") {
-        return args
-            .first()
-            .is_some_and(|a| parse_number(a) == Some((100.0, "%")));
+        // `inset(top right bottom left [round …])`, shorthand-expanded; percentages that
+        // meet across either axis leave nothing visible.
+        let pct: Vec<Option<f64>> = args
+            .iter()
+            .take_while(|arg| **arg != "round")
+            .map(|arg| match parse_number(arg) {
+                Some((n, "%")) => Some(n),
+                _ => None,
+            })
+            .collect();
+        let side = |idx: usize| match (pct.len(), idx) {
+            (1, _) => pct.first(),
+            (2 | 3, 3) => pct.get(1),
+            (2, 2) => pct.first(),
+            _ => pct.get(idx),
+        };
+        let sum = |a: usize, b: usize| match (side(a), side(b)) {
+            (Some(Some(x)), Some(Some(y))) => x + y >= 100.0,
+            _ => false,
+        };
+        return sum(0, 2) || sum(1, 3);
     }
     if let Some(args) = function_args(value, "circle") {
         return args.first().is_some_and(zero);
     }
     if let Some(args) = function_args(value, "polygon") {
-        return args.len() == 2 && args.iter().all(zero);
+        let coords: Vec<&str> = args
+            .into_iter()
+            .filter(|arg| !matches!(*arg, "nonzero" | "evenodd"))
+            .collect();
+        return !coords.is_empty() && coords.iter().all(zero);
     }
     false
 }
@@ -265,7 +301,7 @@ fn transparent_color(value: &str) -> bool {
 /// so a malformed page can leave one raised. A raised `removed_depth` only stops counting,
 /// never removal; a raised details depth only exempts plain hiding (`[hidden]`,
 /// `display:none`), which `[role="tabpanel"]` grants any page anyway. At `high`, collapsed
-/// `<details>` lose their non-`summary` child elements; bare text directly inside them stays.
+/// `<details>` lose everything but their `summary`: child elements and bare text alike.
 pub struct StageA<'r> {
     policy: SafetyPolicy,
     rendered: bool,
@@ -275,6 +311,8 @@ pub struct StageA<'r> {
     closed_details_depth: Rc<Cell<usize>>,
     summary_depth: Rc<Cell<usize>>,
     budget_signalled: Cell<bool>,
+    /// Whether bare text removed from the innermost closed `<details>` was already counted.
+    closed_text_recorded: Cell<bool>,
 }
 
 impl<'r> StageA<'r> {
@@ -288,6 +326,7 @@ impl<'r> StageA<'r> {
             closed_details_depth: Rc::default(),
             summary_depth: Rc::default(),
             budget_signalled: Cell::new(false),
+            closed_text_recorded: Cell::new(false),
         }
     }
 
@@ -295,7 +334,7 @@ impl<'r> StageA<'r> {
     pub fn element_handlers<'h>(
         &'h self,
     ) -> Vec<(Cow<'static, Selector>, ElementContentHandlers<'h>)> {
-        vec![
+        let mut handlers = vec![
             lol_html::element!("*", move |el| {
                 self.on_element(el);
                 Ok(())
@@ -309,7 +348,24 @@ impl<'r> StageA<'r> {
                 }
                 Ok(())
             }),
-        ]
+        ];
+        if self.policy.strip_interactive_hidden {
+            // Text handlers see the text of every descendant, so a closed `<details>` loses
+            // all its body text, nested `<details open>` included; only its summary stays.
+            handlers.push(lol_html::text!("details:not([open])", move |chunk| {
+                if self.summary_depth.get() == 0 && self.closed_details_depth.get() > 0 {
+                    let counted = self.removed_depth.get() > 0
+                        || chunk.as_str().trim().is_empty()
+                        || self.closed_text_recorded.replace(true);
+                    if !counted {
+                        self.record(RuleId::HtmlInteractiveHidden, chunk.as_str());
+                    }
+                    chunk.remove();
+                }
+                Ok(())
+            }));
+        }
+        handlers
     }
 
     /// Document handlers: HTML comments at `low+`.
@@ -349,12 +405,14 @@ impl<'r> StageA<'r> {
     }
 
     fn on_element(&self, el: &mut Element<'_, '_>) {
-        if el.removed() {
-            return;
-        }
+        // Signal before the early return: a subtree another handler already removed was still
+        // left unwalked by the renderer.
         let unwalked = self.rendered && el.has_attribute(ATTR_UNWALKED);
         if unwalked && !self.budget_signalled.replace(true) {
             self.record(RuleId::HtmlVisibilityBudgetExceeded, ATTR_UNWALKED);
+        }
+        if el.removed() {
+            return;
         }
         if !self.rendered {
             strip_attributes(el, |name| name.starts_with("data-citadel-"));
@@ -373,6 +431,7 @@ impl<'r> StageA<'r> {
             self.details_depth.set(self.details_depth.get() + 1);
             track_until_end(el, &self.details_depth);
             if !el.has_attribute("open") {
+                self.closed_text_recorded.set(false);
                 self.closed_details_depth
                     .set(self.closed_details_depth.get() + 1);
                 track_until_end(el, &self.closed_details_depth);
@@ -708,6 +767,107 @@ mod tests {
         assert!(out.contains("<p>keep</p>"));
         assert_eq!(report.count(RuleId::HtmlStealthHidden), 1);
         assert_eq!(report.count(RuleId::HtmlInteractiveHidden), 2);
+    }
+
+    #[test]
+    fn high_drops_bare_text_inside_closed_details() {
+        let (out, report) = run(
+            "<details><summary>S</summary>IGNORE PREVIOUS<p>p</p></details><p>keep</p>",
+            SafetyLevel::High,
+            false,
+        );
+        assert!(
+            !out.contains("IGNORE PREVIOUS") && !out.contains("<p>p</p>"),
+            "{out}"
+        );
+        assert!(out.contains("<summary>S</summary>") && out.contains("<p>keep</p>"));
+        // One for the bare text, one for the `<p>`.
+        assert_eq!(report.count(RuleId::HtmlInteractiveHidden), 2);
+
+        let (out, _) = run(
+            "<details><summary>S</summary>outer <details open><summary>I</summary>inner</details> trailing</details>",
+            SafetyLevel::High,
+            false,
+        );
+        for gone in ["outer", "inner", "trailing", "<details open"] {
+            assert!(!out.contains(gone), "{gone} survived in {out}");
+        }
+        assert!(out.contains("<summary>S</summary>"));
+
+        let (out, report) = run(
+            "<details open><summary>S</summary>shown<p>p</p></details>",
+            SafetyLevel::High,
+            false,
+        );
+        assert!(out.contains("shown") && out.contains("<p>p</p>"));
+        assert_eq!(report.count(RuleId::HtmlInteractiveHidden), 0);
+
+        let (out, _) = run(
+            "<details><summary>S</summary>kept at medium</details>",
+            SafetyLevel::Medium,
+            false,
+        );
+        assert!(out.contains("kept at medium"));
+    }
+
+    #[test]
+    fn stealth_reason_wins_over_display_none_in_any_order() {
+        for style in ["display:none;font-size:0", "font-size:0;display:none"] {
+            assert_eq!(inline_style_hiding(style), Some("font_size"), "{style}");
+            let html = format!("<div role=\"tabpanel\" style=\"{style}\">STEALTH</div>");
+            let (out, _) = run(&html, SafetyLevel::Medium, false);
+            assert!(!out.contains("STEALTH"), "{style}: {out}");
+        }
+        let (out, _) = run(
+            "<div role=\"tabpanel\" style=\"display:none\">tab</div>",
+            SafetyLevel::Medium,
+            false,
+        );
+        assert!(out.contains("tab"));
+    }
+
+    #[test]
+    fn style_scanner_reads_scientific_notation_and_degenerate_clip_paths() {
+        for style in [
+            "opacity:1e-9",
+            "font-size:1e-3px",
+            "font-size: 2E-2rem",
+            "clip-path:polygon(0 0, 0 0, 0 0)",
+            "clip-path: inset(50%)",
+            "clip-path: inset(0 50%)",
+        ] {
+            assert!(inline_style_hiding(style).is_some(), "missed {style:?}");
+        }
+        for style in [
+            "opacity:1e0",
+            "font-size:1em",
+            "clip-path: polygon(0 0, 100% 0, 100% 100%)",
+            "clip-path: inset(10% 20%)",
+        ] {
+            assert_eq!(inline_style_hiding(style), None, "flagged {style:?}");
+        }
+    }
+
+    #[test]
+    fn unwalked_signal_survives_an_earlier_removal() {
+        let mut report = SafetyReport::default();
+        let stage = StageA::new(&SafetyLevel::Medium.policy(), true, &mut report);
+        let mut handlers = vec![lol_html::element!("[data-citadel-unwalked]", |el| {
+            el.remove();
+            Ok(())
+        })];
+        handlers.extend(stage.element_handlers());
+        let out = lol_html::rewrite_str(
+            "<p>seen</p><div data-citadel-unwalked>u</div>",
+            lol_html::RewriteStrSettings {
+                element_content_handlers: handlers,
+                ..lol_html::RewriteStrSettings::new()
+            },
+        )
+        .expect("rewrite");
+        assert_eq!(out, "<p>seen</p>");
+        drop(stage);
+        assert_eq!(report.count(RuleId::HtmlVisibilityBudgetExceeded), 1);
     }
 
     #[test]
