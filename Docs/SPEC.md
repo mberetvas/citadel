@@ -173,7 +173,10 @@ CREATE TABLE IF NOT EXISTS sources (
                           CHECK (status IN ('idle', 'syncing', 'ok', 'error')),
     last_synced_at        TEXT,                           -- ISO-8601 UTC
     last_error            TEXT,
-    created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    -- Schema v1: how much this Source's content is sanitized
+    safety_level          TEXT NOT NULL DEFAULT 'low'
+                          CHECK (safety_level IN ('none', 'low', 'medium', 'high'))
 );
 
 CREATE TABLE IF NOT EXISTS pages (
@@ -193,6 +196,15 @@ CREATE TABLE IF NOT EXISTS pages (
     first_seen_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     last_checked_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     last_changed_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    -- Schema v1: the sanitization this Page's stored content went through
+    applied_md_level   TEXT NOT NULL DEFAULT 'none'
+                       CHECK (applied_md_level IN ('none', 'low', 'medium', 'high')),
+    applied_html_level TEXT                                -- NULL = no HTML stage (local Pages)
+                       CHECK (applied_html_level IS NULL
+                              OR applied_html_level IN ('none', 'low', 'medium', 'high')),
+    sanitizer_version  INTEGER NOT NULL DEFAULT 0,          -- SANITIZER_VERSION at the last write
+    stripped_count     INTEGER NOT NULL DEFAULT 0,          -- constructs removed or defanged
+    safety_rule_counts TEXT,                                -- JSON object: rule id -> count
     UNIQUE (source_id, uri)
 );
 
@@ -261,7 +273,10 @@ CREATE INDEX IF NOT EXISTS idx_sync_runs_source ON sync_runs(source_id, started_
 *FTS5 synchronization* is maintained via SQLite `AFTER INSERT`, `AFTER DELETE`, and `AFTER UPDATE` triggers on `pages` and `sections` so FTS indexes never drift from base tables.
 
 ### Convenience Views (for Concise LLM Queries)
-- `v_sources`: joins `sources` with live counts of `active_pages`, `stale_pages`, `error_pages`, and `total_words`.
+- `v_sources`: joins `sources` with live counts of `active_pages`, `stale_pages`, `error_pages`, and `total_words`, plus `safety_level`, `pages_with_strips` (Pages with content and `stripped_count > 0`) and `pending_resync_pages` (Pages with content whose `applied_md_level`/`applied_html_level` differ from the Source's `safety_level`, web Pages with no `applied_html_level`, or Pages below `sanitizer_version` `SANITIZER_VERSION` on a level other than `none`). `schema.sql` drops and recreates it so a migration picks up new columns.
+
+### Schema version and migration
+`PRAGMA user_version` holds the schema version (`CURRENT_SCHEMA_VERSION = 1` in `src/db/mod.rs`). `init_db` (run by `open_rw_db`) reads it without a lock and returns at once when current. When older, it opens one `BEGIN IMMEDIATE` transaction and re-reads the version (a racing process may have migrated). A brand-new vault runs `schema.sql`. A v0 vault gets the v1 columns through `PRAGMA table_info`-gated `ALTER TABLE ... ADD COLUMN`, then `schema.sql` (recreating `v_sources`); web Sources are set to `medium` and web Pages to `applied_html_level = 'none'`, while local Pages keep `NULL`. A vault newer than the binary is refused with a configuration error. Read-only paths (`ingest::read`, `db::readonly`) never migrate: `check_schema_version` refuses an older vault, naming `citadel sync --all`, and a newer one. `schema.sql` holds no `ALTER TABLE`, transaction or `PRAGMA` statements.
 - `v_recent_changes`: joins `page_revisions`, `pages`, and `sources` ordered by `changed_at DESC`.
 
 ### Read-Only MCP Safety Guardrails (`src/db/readonly.rs`)

@@ -79,6 +79,9 @@ pub struct SourceRecord {
     pub last_synced_at: Option<String>,
     pub last_error: Option<String>,
     pub created_at: String,
+    /// How much this Source's content is sanitized; JSON from before schema v1 reads `low`.
+    #[serde(default)]
+    pub safety_level: SafetyLevel,
 }
 
 /// Source row joined with live counts from `v_sources`.
@@ -103,6 +106,12 @@ pub struct SourceSummary {
     pub stale_pages: i64,
     pub error_pages: i64,
     pub total_words: i64,
+    pub safety_level: SafetyLevel,
+    /// Pages with content stored under another level or an older sanitizer: a Sync
+    /// resanitizes them.
+    pub pending_resync_pages: i64,
+    /// Pages with content the sanitizer stripped or defanged something from.
+    pub pages_with_strips: i64,
     /// Estimated bytes the Source stores, every Page counted (see [`SourceSize`]).
     #[serde(default)]
     pub size_bytes: u64,

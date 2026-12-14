@@ -2,9 +2,9 @@ pub mod readonly;
 
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
-use crate::error::Result;
+use crate::error::{Result, VaultError};
 
 pub use readonly::{
     execute_readonly_query, execute_readonly_query_with_options, QueryOptions, QueryResult,
@@ -14,39 +14,534 @@ pub use readonly::{
 /// Embedded SQLite DDL, FTS5 triggers, and views.
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 
+/// The schema version this binary writes and reads (`PRAGMA user_version`).
+///
+/// - `0`: the schema before per-Source sanitization.
+/// - `1`: `sources.safety_level`, the `pages` safety columns, and their `v_sources` counts.
+pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+
+/// Columns migration `0 → 1` adds to a v0 vault, as `(table, column, definition)`. Each
+/// definition matches its column in `schema.sql` (a unit test compares `PRAGMA table_info`
+/// of a migrated vault with a brand-new one).
+const V1_COLUMNS: [(&str, &str, &str); 6] = [
+    (
+        "sources",
+        "safety_level",
+        "TEXT NOT NULL DEFAULT 'low' CHECK (safety_level IN ('none', 'low', 'medium', 'high'))",
+    ),
+    (
+        "pages",
+        "applied_md_level",
+        "TEXT NOT NULL DEFAULT 'none' CHECK (applied_md_level IN ('none', 'low', 'medium', 'high'))",
+    ),
+    (
+        "pages",
+        "applied_html_level",
+        "TEXT CHECK (applied_html_level IS NULL OR applied_html_level IN ('none', 'low', 'medium', 'high'))",
+    ),
+    ("pages", "sanitizer_version", "INTEGER NOT NULL DEFAULT 0"),
+    ("pages", "stripped_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("pages", "safety_rule_counts", "TEXT"),
+];
+
 /// Open a read-write SQLite connection at `path`, applying WAL pragmas and initializing the schema.
 pub fn open_rw_db(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
 
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     apply_rw_pragmas(&conn)?;
-    init_db(&conn)?;
+    init_db(&mut conn)?;
     Ok(conn)
 }
 
-/// Apply standard read-write pragmas (`WAL`, `NORMAL`, `foreign_keys`, `busy_timeout`).
+/// Apply standard read-write pragmas (`busy_timeout`, `WAL`, `NORMAL`, `foreign_keys`).
+///
+/// `busy_timeout` comes first so switching a brand-new file to WAL waits for a racing
+/// process instead of failing with `SQLITE_BUSY`.
 pub fn apply_rw_pragmas(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA foreign_keys = ON;",
     )?;
     Ok(())
 }
 
-/// Apply the embedded schema DDL idempotently to an existing connection.
-pub fn init_db(conn: &Connection) -> Result<()> {
-    conn.execute_batch(SCHEMA_SQL)?;
+/// Bring the vault's schema to [`CURRENT_SCHEMA_VERSION`].
+///
+/// A current vault returns at once, without a write lock. An older one (brand-new or v0)
+/// is created or migrated in one `BEGIN IMMEDIATE` transaction, which re-reads the version
+/// so a process that lost the race to migrate does nothing. A vault newer than this binary
+/// is refused with [`VaultError::Config`].
+pub fn init_db(conn: &mut Connection) -> Result<()> {
+    let version = schema_version(conn)?;
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(newer_vault_error(version));
+    }
+    if version == CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version = schema_version(&tx)?;
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(newer_vault_error(version));
+    }
+    if version == CURRENT_SCHEMA_VERSION {
+        // Another process migrated while this one waited for the lock.
+        tx.commit()?;
+        return Ok(());
+    }
+
+    let existing_vault = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sources'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+
+    if existing_vault {
+        // Columns before SCHEMA_SQL: it recreates v_sources, which reads them.
+        add_missing_v1_columns(&tx)?;
+        tx.execute_batch(SCHEMA_SQL)?;
+        tx.execute_batch(
+            "UPDATE sources SET safety_level = 'medium' WHERE kind = 'web';
+             UPDATE pages SET applied_html_level = 'none'
+             WHERE source_id IN (SELECT id FROM sources WHERE kind = 'web');",
+        )?;
+    } else {
+        tx.execute_batch(SCHEMA_SQL)?;
+    }
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    tx.commit()?;
     Ok(())
+}
+
+/// Refuse a vault whose schema is not [`CURRENT_SCHEMA_VERSION`], for paths that only read
+/// (and so cannot migrate). An older vault names the command that upgrades it.
+pub fn check_schema_version(conn: &Connection) -> Result<()> {
+    let version = schema_version(conn)?;
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(newer_vault_error(version));
+    }
+    if version < CURRENT_SCHEMA_VERSION {
+        return Err(VaultError::Config(format!(
+            "the vault schema is version {version}, older than this citadel's version \
+             {CURRENT_SCHEMA_VERSION}; run `citadel sync --all` (or open `citadel ui`) once \
+             to upgrade it"
+        )));
+    }
+    Ok(())
+}
+
+fn schema_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+fn newer_vault_error(version: i64) -> VaultError {
+    VaultError::Config(format!(
+        "the vault schema is version {version}, newer than this citadel supports \
+         ({CURRENT_SCHEMA_VERSION}); update citadel with `citadel update`"
+    ))
+}
+
+/// `ALTER TABLE ... ADD COLUMN` each v1 column the table does not have yet.
+fn add_missing_v1_columns(conn: &Connection) -> Result<()> {
+    for (table, column, definition) in V1_COLUMNS {
+        if !has_column(conn, table, column)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?;
+    Ok(stmt.exists([table, column])?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::VaultError;
     use tempfile::tempdir;
+
+    /// The exact schema every vault had before migration `0 → 1` (`user_version = 0`).
+    const SCHEMA_V0_SQL: &str = include_str!("testdata/schema_v0.sql");
+
+    /// A v0 vault holding one web Source and one local Source, each with a Page (the web
+    /// Source also has an empty error Page).
+    fn v0_vault(dir: &Path) -> std::path::PathBuf {
+        let db_path = dir.join("vault.db");
+        let conn = Connection::open(&db_path).expect("open v0 vault");
+        // Every v0 vault is already in WAL mode: `open_rw_db` has always set it.
+        conn.execute_batch("PRAGMA journal_mode = WAL;")
+            .expect("v0 vault in WAL mode");
+        conn.execute_batch(SCHEMA_V0_SQL).expect("apply v0 schema");
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, kind, origin) VALUES
+                 (1, 'web-docs', 'web', 'https://docs.example.com/'),
+                 (2, 'notes', 'local', '/tmp/notes');
+             INSERT INTO pages (id, source_id, uri, title, content_md, content_hash, status) VALUES
+                 (10, 1, 'https://docs.example.com/guide', 'Guide', 'Install uniqueguide.', 'h1', 'active'),
+                 (11, 1, 'https://docs.example.com/gone', 'Gone', '', 'h0', 'error'),
+                 (20, 2, 'notes.md', 'Notes', 'Local notes.', 'h2', 'active');",
+        )
+        .expect("seed v0 vault");
+        db_path
+    }
+
+    fn user_version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read user_version")
+    }
+
+    type ColumnInfo = (i64, String, String, i64, Option<String>, i64);
+
+    fn table_info(conn: &Connection, table: &str) -> Vec<ColumnInfo> {
+        conn.prepare(&format!("PRAGMA table_info({table})"))
+            .expect("prepare table_info")
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .expect("query table_info")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect table_info")
+    }
+
+    fn source_level(conn: &Connection, id: i64) -> String {
+        conn.query_row(
+            "SELECT safety_level FROM sources WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .expect("read safety_level")
+    }
+
+    fn page_html_level(conn: &Connection, id: i64) -> Option<String> {
+        conn.query_row(
+            "SELECT applied_html_level FROM pages WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .expect("read applied_html_level")
+    }
+
+    fn pending_and_strips(conn: &Connection, id: i64) -> (String, i64, i64) {
+        conn.query_row(
+            "SELECT safety_level, pending_resync_pages, pages_with_strips FROM v_sources WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read v_sources safety columns")
+    }
+
+    #[test]
+    fn brand_new_vault_starts_at_the_current_schema_version_without_backfill() {
+        let dir = tempdir().expect("tempdir");
+        let conn = open_rw_db(&dir.path().join("vault.db")).expect("open_rw_db");
+        assert_eq!(user_version(&conn), CURRENT_SCHEMA_VERSION);
+
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, kind, origin) VALUES
+                 (1, 'web-docs', 'web', 'https://docs.example.com/');
+             INSERT INTO pages (id, source_id, uri, content_md, content_hash) VALUES
+                 (10, 1, 'https://docs.example.com/guide', 'Body', 'h1');",
+        )
+        .expect("insert rows");
+        // Column defaults, not a backfill: a new web row still reads the SQL defaults.
+        assert_eq!(source_level(&conn, 1), "low");
+        assert_eq!(page_html_level(&conn, 10), None);
+        let (md_level, sanitizer_version, stripped, rule_counts): (
+            String,
+            i64,
+            i64,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT applied_md_level, sanitizer_version, stripped_count, safety_rule_counts
+                 FROM pages WHERE id = 10",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("read page safety columns");
+        assert_eq!(
+            (md_level.as_str(), sanitizer_version, stripped),
+            ("none", 0, 0)
+        );
+        assert_eq!(rule_counts, None);
+    }
+
+    #[test]
+    fn safety_columns_reject_unknown_levels() {
+        let dir = tempdir().expect("tempdir");
+        let conn = open_rw_db(&dir.path().join("vault.db")).expect("open_rw_db");
+        let bad_source = conn.execute(
+            "INSERT INTO sources (name, kind, origin, safety_level) VALUES ('x', 'local', '/x', 'max')",
+            [],
+        );
+        assert!(bad_source.is_err(), "sources.safety_level must be CHECKed");
+        conn.execute(
+            "INSERT INTO sources (id, name, kind, origin) VALUES (1, 'x', 'local', '/x')",
+            [],
+        )
+        .expect("insert source");
+        for column in ["applied_md_level", "applied_html_level"] {
+            let bad_page = conn.execute(
+                &format!(
+                    "INSERT INTO pages (source_id, uri, content_md, content_hash, {column})
+                     VALUES (1, 'a.md', 'b', 'h', 'max')"
+                ),
+                [],
+            );
+            assert!(bad_page.is_err(), "pages.{column} must be CHECKed");
+        }
+    }
+
+    #[test]
+    fn migrates_a_v0_vault_and_backfills_web_rows_only() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = v0_vault(dir.path());
+
+        let conn = open_rw_db(&db_path).expect("migrating open_rw_db");
+        assert_eq!(user_version(&conn), CURRENT_SCHEMA_VERSION);
+
+        assert_eq!(source_level(&conn, 1), "medium");
+        assert_eq!(source_level(&conn, 2), "low");
+        assert_eq!(page_html_level(&conn, 10).as_deref(), Some("none"));
+        assert_eq!(page_html_level(&conn, 11).as_deref(), Some("none"));
+        assert_eq!(page_html_level(&conn, 20), None);
+
+        // Every stored Page was written before sanitization existed: all pending a resync,
+        // except the empty error Page, which has no content to resanitize.
+        assert_eq!(pending_and_strips(&conn, 1), ("medium".to_string(), 1, 0));
+        assert_eq!(pending_and_strips(&conn, 2), ("low".to_string(), 1, 0));
+
+        // FTS rows written before the migration still match.
+        let hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH 'uniqueguide'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fts query");
+        assert_eq!(hits, 1);
+
+        // The migrated tables match a brand-new vault column for column.
+        let fresh = open_rw_db(&dir.path().join("fresh.db")).expect("fresh vault");
+        for table in ["sources", "pages"] {
+            assert_eq!(
+                table_info(&conn, table),
+                table_info(&fresh, table),
+                "{table}"
+            );
+        }
+        // The migrated CHECK constraints hold too.
+        assert!(conn
+            .execute("UPDATE sources SET safety_level = 'max' WHERE id = 1", [])
+            .is_err());
+        assert!(conn
+            .execute(
+                "UPDATE pages SET applied_html_level = 'max' WHERE id = 10",
+                []
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn migration_recreates_v_sources_with_the_safety_counts() {
+        let dir = tempdir().expect("tempdir");
+        let conn = open_rw_db(&v0_vault(dir.path())).expect("migrate");
+        // A resynced web Page at the current level and version is no longer pending.
+        conn.execute(
+            "UPDATE pages SET applied_md_level = 'medium', applied_html_level = 'medium',
+                              sanitizer_version = 1, stripped_count = 3 WHERE id = 10",
+            [],
+        )
+        .expect("mark page resynced");
+        assert_eq!(pending_and_strips(&conn, 1), ("medium".to_string(), 0, 1));
+
+        // A stale sanitizer version is pending again; a web Page with no HTML level is too.
+        conn.execute("UPDATE pages SET sanitizer_version = 0 WHERE id = 10", [])
+            .expect("stale sanitizer");
+        assert_eq!(pending_and_strips(&conn, 1).1, 1);
+        conn.execute(
+            "UPDATE pages SET sanitizer_version = 1, applied_html_level = NULL WHERE id = 10",
+            [],
+        )
+        .expect("drop html level");
+        assert_eq!(pending_and_strips(&conn, 1).1, 1);
+
+        // A local Page needs no HTML level; at level `none` the sanitizer version is moot.
+        conn.execute("UPDATE sources SET safety_level = 'none' WHERE id = 2", [])
+            .expect("local none");
+        assert_eq!(pending_and_strips(&conn, 2).1, 0);
+    }
+
+    #[test]
+    fn v_sources_pending_literal_matches_the_sanitizer_version() {
+        let marker = "p.sanitizer_version < ";
+        let occurrences: Vec<&str> = SCHEMA_SQL
+            .match_indices(marker)
+            .map(|(i, _)| &SCHEMA_SQL[i + marker.len()..])
+            .collect();
+        assert_eq!(
+            occurrences.len(),
+            1,
+            "expected one `{marker}` in schema.sql"
+        );
+        let literal: String = occurrences[0]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        assert_eq!(
+            literal.parse::<u32>().expect("numeric literal"),
+            crate::ingest::SANITIZER_VERSION,
+            "bump the v_sources literal (and the schema version) with SANITIZER_VERSION"
+        );
+    }
+
+    #[test]
+    fn schema_sql_has_no_migration_or_transaction_statements() {
+        let upper = SCHEMA_SQL.to_ascii_uppercase();
+        for banned in [
+            "ALTER TABLE",
+            "PRAGMA",
+            "COMMIT",
+            "BEGIN TRANSACTION",
+            "BEGIN IMMEDIATE",
+            "BEGIN EXCLUSIVE",
+            "BEGIN DEFERRED",
+            "BEGIN;",
+        ] {
+            assert!(
+                !upper.contains(banned),
+                "schema.sql must not contain `{banned}`"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_startups_migrate_a_v0_vault_once() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = v0_vault(dir.path());
+        assert_concurrent_opens_succeed(&db_path);
+        let conn = open_rw_db(&db_path).expect("reopen");
+        assert_eq!(user_version(&conn), CURRENT_SCHEMA_VERSION);
+        assert_eq!(source_level(&conn, 1), "medium");
+        let safety_columns = table_info(&conn, "sources")
+            .into_iter()
+            .filter(|col| col.1 == "safety_level")
+            .count();
+        assert_eq!(safety_columns, 1);
+    }
+
+    #[test]
+    fn concurrent_startups_create_a_brand_new_vault_once() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("vault.db");
+        // An empty file already in WAL mode: the race under test is creating the schema.
+        // (Several processes switching one brand-new file to WAL at once can still get
+        // SQLITE_BUSY from `PRAGMA journal_mode`, which skips the busy handler.)
+        Connection::open(&db_path)
+            .and_then(|conn| conn.execute_batch("PRAGMA journal_mode = WAL;"))
+            .expect("empty WAL vault");
+        assert_concurrent_opens_succeed(&db_path);
+        let conn = open_rw_db(&db_path).expect("reopen");
+        assert_eq!(user_version(&conn), CURRENT_SCHEMA_VERSION);
+    }
+
+    fn assert_concurrent_opens_succeed(db_path: &Path) {
+        const OPENERS: usize = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(OPENERS));
+        let handles: Vec<_> = (0..OPENERS)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let path = db_path.to_path_buf();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    open_rw_db(&path).map(|_| ())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .expect("opener thread panicked")
+                .expect("every concurrent open must succeed");
+        }
+    }
+
+    #[test]
+    fn init_db_on_a_current_vault_takes_no_write_lock() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("vault.db");
+        drop(open_rw_db(&db_path).expect("create vault"));
+
+        let writer = Connection::open(&db_path).expect("writer");
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the write lock");
+
+        let mut other = Connection::open(&db_path).expect("other");
+        other
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("no busy wait");
+        init_db(&mut other).expect("the fast path must not wait for the write lock");
+        writer.execute_batch("ROLLBACK").expect("release");
+    }
+
+    #[test]
+    fn newer_vault_is_refused_by_init_and_by_the_version_check() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("vault.db");
+        {
+            let conn = open_rw_db(&db_path).expect("create vault");
+            conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+                .expect("bump user_version");
+        }
+        let err = open_rw_db(&db_path).expect_err("a newer vault must be refused");
+        let VaultError::Config(message) = err else {
+            panic!("expected Config, got {err:?}");
+        };
+        assert!(message.contains("newer"), "{message}");
+
+        let conn = Connection::open(&db_path).expect("open");
+        let VaultError::Config(check) = check_schema_version(&conn).expect_err("newer") else {
+            panic!("expected Config");
+        };
+        assert!(check.contains("newer"), "{check}");
+        assert!(!check.contains("citadel sync --all"), "{check}");
+    }
+
+    #[test]
+    fn version_check_names_the_upgrade_command_for_an_older_vault() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = v0_vault(dir.path());
+        let conn = Connection::open(&db_path).expect("open");
+        let VaultError::Config(message) = check_schema_version(&conn).expect_err("older") else {
+            panic!("expected Config");
+        };
+        assert!(message.contains("citadel sync --all"), "{message}");
+        drop(conn);
+
+        let migrated = open_rw_db(&db_path).expect("migrate");
+        check_schema_version(&migrated).expect("a current vault passes");
+    }
 
     #[test]
     fn opens_db_in_wal_mode_with_foreign_keys() {
@@ -92,14 +587,14 @@ mod tests {
         let dir = tempdir().expect("tempdir should succeed");
         let db_path = dir.path().join("vault.db");
 
-        let conn = open_rw_db(&db_path).expect("initial open_rw_db should succeed");
+        let mut conn = open_rw_db(&db_path).expect("initial open_rw_db should succeed");
         conn.execute(
             "INSERT INTO sources (name, kind, origin) VALUES ('rust-docs', 'local', '/tmp/rust-docs')",
             [],
         )
         .expect("insert source should succeed");
 
-        init_db(&conn).expect("second init_db call should succeed");
+        init_db(&mut conn).expect("second init_db call should succeed");
         drop(conn);
 
         let reopened = open_rw_db(&db_path).expect("reopening existing db should succeed");
