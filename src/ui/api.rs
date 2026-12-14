@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -9,10 +12,13 @@ use serde_json::json;
 use crate::db::readonly::{execute_readonly_query, QueryResult};
 use crate::error::{Result, VaultError};
 use crate::ingest::{
-    self, PageListItem, PageOrder, PageQuery, PageStatuses, SourceDetail, SourceRecord,
-    SourceSummary, SyncSummary,
+    self, PageListItem, PageOrder, PageQuery, PageStatuses, SafetyLevel, SourceDetail,
+    SourceRecord, SourceSummary, SyncSummary,
 };
-use crate::sources::{AddSourceParams, MutationPolicy, Removal, RemovedSource, SourceLifecycle};
+use crate::sources::{
+    AddSourceParams, MutationPolicy, Removal, RemovedSource, SourceLifecycle, UpdateOutcome,
+    UpdateSourceParams,
+};
 use crate::ui::UiState;
 use crate::update::check::{read_status_and_claim_refresh, spawn_background_refresh, UpdateStatus};
 
@@ -33,6 +39,7 @@ impl IntoResponse for ApiError {
             VaultError::Validation(_) | VaultError::InvalidQuery(_) => StatusCode::BAD_REQUEST,
             VaultError::QueryTimeout(_) => StatusCode::REQUEST_TIMEOUT,
             VaultError::AlreadyRunning(_) => StatusCode::CONFLICT,
+            VaultError::PolicyRejected { .. } => StatusCode::FORBIDDEN,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(json!({ "error": self.0.to_string() }))).into_response()
@@ -68,10 +75,61 @@ pub struct CreateSourceRequest {
     pub render_js: bool,
     #[serde(default = "default_sync_now")]
     pub sync_now: bool,
+    /// `none`, `low`, `medium` or `high`; the kind's default when absent.
+    #[serde(default)]
+    pub safety_level: Option<String>,
 }
 
 fn default_sync_now() -> bool {
     true
+}
+
+/// `PATCH /api/sources/{id}` body: `None` leaves a field unchanged, `[]` clears a list and
+/// `refresh_interval_secs: 0` disables scheduled Syncs.
+#[derive(Debug, Deserialize, Default)]
+pub struct UpdateSourceRequest {
+    #[serde(default)]
+    pub safety_level: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_pages: Option<u32>,
+    #[serde(default)]
+    pub max_depth: Option<u32>,
+    #[serde(default)]
+    pub render_js: Option<bool>,
+    #[serde(default)]
+    pub include_patterns: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude_patterns: Option<Vec<String>>,
+    #[serde(default)]
+    pub refresh_interval_secs: Option<i64>,
+    #[serde(default)]
+    pub sync_now: Option<bool>,
+}
+
+/// `200 OK` reply to a `PATCH` without a Sync.
+#[derive(Debug, Serialize)]
+pub struct UpdateSourceResponse {
+    pub source: SourceSummary,
+    pub previous_level: SafetyLevel,
+    pub replayed_pages: usize,
+    pub notice: Option<String>,
+}
+
+/// `202 Accepted` reply to a `PATCH` with `sync_now`: the Sync runs in the background.
+#[derive(Debug, Serialize)]
+pub struct UpdateSyncingResponse {
+    pub status: &'static str,
+    pub source: SourceSummary,
+    pub previous_level: SafetyLevel,
+}
+
+/// A request's `safety_level`: `None` when absent, `400` for an unknown name.
+fn parse_safety_level(raw: Option<&str>) -> Result<Option<SafetyLevel>> {
+    raw.map(SafetyLevel::from_str)
+        .transpose()
+        .map_err(VaultError::Validation)
 }
 
 #[derive(Debug, Serialize)]
@@ -145,6 +203,13 @@ pub struct PageDetailResponse {
     pub first_seen_at: String,
     pub last_checked_at: String,
     pub last_changed_at: String,
+    /// The Stage B level the stored content was sanitized at.
+    pub applied_md_level: SafetyLevel,
+    /// The Stage A level, `None` for content that never was HTML (local pages).
+    pub applied_html_level: Option<SafetyLevel>,
+    pub stripped_count: u64,
+    /// Removals per rule id; `None` when nothing was stripped.
+    pub safety_rule_counts: Option<BTreeMap<String, u64>>,
     pub sections: Vec<PageSectionItem>,
 }
 
@@ -229,7 +294,7 @@ pub async fn create_source(
         include_patterns: payload.include_patterns,
         exclude_patterns: payload.exclude_patterns,
         render_js: payload.render_js,
-        safety_level: None,
+        safety_level: parse_safety_level(payload.safety_level.as_deref())?,
     };
 
     let added = SourceLifecycle::new(state.config.clone())
@@ -269,6 +334,73 @@ pub async fn delete_source(
         Removal::Removed(removed) => Ok((StatusCode::OK, Json(removed))),
         Removal::AlreadySyncing => Err(already_syncing(&source_name)),
     }
+}
+
+/// `PATCH /api/sources/{id}`: change a Source's level, tags, limits or patterns, optionally
+/// handing the update's Sync claim straight to a background Sync (`202`).
+pub async fn update_source(
+    State(state): State<UiState>,
+    Path(id_or_slug): Path<String>,
+    Json(payload): Json<UpdateSourceRequest>,
+) -> ApiResult<Response> {
+    let source_name = resolve_source_name(&state, id_or_slug).await?;
+    let params = UpdateSourceParams {
+        tags: payload.tags,
+        refresh_interval_secs: payload.refresh_interval_secs,
+        max_pages: payload.max_pages,
+        max_depth: payload.max_depth,
+        include_patterns: payload.include_patterns,
+        exclude_patterns: payload.exclude_patterns,
+        render_js: payload.render_js,
+        safety_level: parse_safety_level(payload.safety_level.as_deref())?,
+        sync_now: payload.sync_now.unwrap_or(false),
+    };
+    let outcome = SourceLifecycle::new(state.config.clone())
+        .update(&source_name, params, MutationPolicy::TrustedHuman)
+        .await?;
+    let UpdateOutcome::Updated {
+        source,
+        previous_level,
+        replayed_pages,
+        notice,
+        running_sync,
+    } = outcome
+    else {
+        return Err(already_syncing(&source_name));
+    };
+
+    let Some(running) = running_sync else {
+        return Ok((
+            StatusCode::OK,
+            Json(UpdateSourceResponse {
+                source,
+                previous_level,
+                replayed_pages,
+                notice,
+            }),
+        )
+            .into_response());
+    };
+    // The Sync holds the claim the update took; a client that disconnects does not stop it.
+    let name_for_task = source_name.clone();
+    tokio::spawn(async move {
+        if let Err(err) = running.finish().await {
+            tracing::error!(
+                source = %name_for_task,
+                error = %err,
+                "background source sync after an update failed"
+            );
+        }
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(UpdateSyncingResponse {
+            status: "syncing",
+            source,
+            previous_level,
+        }),
+    )
+        .into_response())
 }
 
 fn already_syncing(name: &str) -> ApiError {
@@ -407,7 +539,9 @@ fn select_page_detail(conn: &Connection, page_id: i64) -> Result<PageDetailRespo
         .query_row(
             "SELECT p.id, p.source_id, s.name, p.uri, p.title, p.content_md, p.content_hash,
                     p.word_count, p.etag, p.last_modified, p.status, p.http_status,
-                    p.error_message, p.first_seen_at, p.last_checked_at, p.last_changed_at
+                    p.error_message, p.first_seen_at, p.last_checked_at, p.last_changed_at,
+                    p.applied_md_level, p.applied_html_level, p.stripped_count,
+                    p.safety_rule_counts
              FROM pages p
              JOIN sources s ON s.id = p.source_id
              WHERE p.id = ?1",
@@ -430,6 +564,24 @@ fn select_page_detail(conn: &Connection, page_id: i64) -> Result<PageDetailRespo
                     first_seen_at: row.get(13)?,
                     last_checked_at: row.get(14)?,
                     last_changed_at: row.get(15)?,
+                    applied_md_level: level_at(row, 16)?,
+                    applied_html_level: row
+                        .get::<_, Option<String>>(17)?
+                        .map(|raw| parse_level(&raw, 17))
+                        .transpose()?,
+                    stripped_count: u64::try_from(row.get::<_, i64>(18)?).unwrap_or(0),
+                    safety_rule_counts: row
+                        .get::<_, Option<String>>(19)?
+                        .map(|raw| {
+                            serde_json::from_str(&raw).map_err(|err| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    19,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(err),
+                                )
+                            })
+                        })
+                        .transpose()?,
                     sections: Vec::new(),
                 })
             },
@@ -458,6 +610,17 @@ fn select_page_detail(conn: &Connection, page_id: i64) -> Result<PageDetailRespo
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     Ok(PageDetailResponse { sections, ..page })
+}
+
+fn level_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<SafetyLevel> {
+    parse_level(&row.get::<_, String>(index)?, index)
+}
+
+/// A stored level; the column's `CHECK` keeps it to the four names.
+fn parse_level(raw: &str, index: usize) -> rusqlite::Result<SafetyLevel> {
+    raw.parse().map_err(|err: String| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, err.into())
+    })
 }
 
 /// `GET /api/pages/{id}/diff`

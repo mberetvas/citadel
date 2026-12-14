@@ -711,6 +711,93 @@ h4 {
   color: var(--info);
 }
 
+/* Safety level and pending re-sanitization badges (Sources table) */
+.badge-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.badge-safety {
+  font-family: var(--font-mono);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+}
+
+.badge-safety-low {
+  background: var(--info-bg);
+  color: var(--info);
+}
+
+.badge-safety-medium {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.badge-safety-high {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.badge-safety-none,
+.badge-safety-unknown {
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+
+.badge-pending {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+/* Knowledge Browser: what the sanitizer removed from one page */
+.safety-panel {
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: 12px;
+}
+
+.safety-panel-summary {
+  color: var(--text-muted);
+}
+
+.safety-rule-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.safety-rule-list li {
+  display: inline-flex;
+  gap: var(--space-1);
+}
+
+.safety-rule-id {
+  font-family: var(--font-mono);
+}
+
+.safety-rule-count {
+  font-weight: 600;
+}
+
+.field-hint {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.input-textarea {
+  resize: vertical;
+  font-family: var(--font-mono);
+}
+
 .tag-list {
   display: flex;
   flex-wrap: wrap;

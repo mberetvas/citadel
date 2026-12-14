@@ -139,6 +139,7 @@
                   <th>Source</th>
                   <th>Kind</th>
                   <th>Status</th>
+                  <th>Safety</th>
                   <th class="num">Pages (active)</th>
                   <th class="num">Words</th>
                   <th class="num">Size</th>
@@ -148,7 +149,7 @@
               </thead>
               <tbody id="sources-tbody">
                 <tr>
-                  <td colspan="8" class="empty-cell">Loading sources&hellip;</td>
+                  <td colspan="9" class="empty-cell">Loading sources&hellip;</td>
                 </tr>
               </tbody>
             </table>
@@ -440,12 +441,100 @@
           </label>
         </div>
 
+        <label class="form-field" for="add-safety-level">
+          <span class="field-label">Safety Level</span>
+          <select id="add-safety-level" class="input select-input">
+            <option value="">Default (web: medium, local: low)</option>
+              <option value="none">none: store as fetched</option>
+              <option value="low">low: covert characters, comments, dangerous links</option>
+              <option value="medium">medium: also hidden HTML, raw HTML, external images</option>
+              <option value="high">high: strictest, 256 KiB page cap</option>
+          </select>
+        </label>
+
         <div id="add-source-error" class="alert alert-error" role="alert" hidden></div>
       </div>
 
       <div class="modal-footer">
         <button type="button" id="btn-cancel-add-source" class="btn btn-secondary">Cancel</button>
-        <button type="submit" id="btn-submit-add-source" class="btn btn-primary">Add &amp; Sync</button>
+        <button type="submit" id="btn-save-add-source" class="btn btn-secondary" value="save">Save</button>
+        <button type="submit" id="btn-submit-add-source" class="btn btn-primary" value="sync">Save &amp; Sync</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Edit Source Modal -->
+  <dialog id="edit-source-dialog" class="modal" closedby="any" aria-labelledby="edit-source-title">
+    <form id="edit-source-form" class="modal-card" method="dialog">
+      <div class="modal-header">
+        <h2 id="edit-source-title">Edit <span id="edit-source-name"></span></h2>
+        <button type="button" id="btn-close-edit-source" class="btn btn-ghost btn-sm btn-icon" aria-label="Close modal">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18"></path>
+            <path d="m6 6 12 12"></path>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <label class="form-field" for="edit-safety-level">
+          <span class="field-label">Safety Level</span>
+          <select id="edit-safety-level" class="input select-input">
+              <option value="none">none: store as fetched</option>
+              <option value="low">low: covert characters, comments, dangerous links</option>
+              <option value="medium">medium: also hidden HTML, raw HTML, external images</option>
+              <option value="high">high: strictest, 256 KiB page cap</option>
+          </select>
+          <span class="field-hint">Raising it re-sanitizes stored pages now; lowering it needs a Sync to restore stripped content.</span>
+        </label>
+
+        <div class="form-row">
+          <label class="form-field" for="edit-tags">
+            <span class="field-label">Tags (comma-separated)</span>
+            <input type="text" id="edit-tags" class="input" placeholder="docs, reference">
+          </label>
+          <label class="form-field" for="edit-interval">
+            <span class="field-label">Refresh Interval (secs, 0 = manual)</span>
+            <input type="number" id="edit-interval" class="input" min="0">
+          </label>
+        </div>
+
+        <div class="form-row edit-web-only">
+          <label class="form-field" for="edit-max-pages">
+            <span class="field-label">Max Pages</span>
+            <input type="number" id="edit-max-pages" class="input" min="1" max="5000">
+          </label>
+          <label class="form-field" for="edit-max-depth">
+            <span class="field-label">Max Depth</span>
+            <input type="number" id="edit-max-depth" class="input" min="1" max="20">
+          </label>
+          <label class="form-field" for="edit-render-js">
+            <span class="field-label">Render JavaScript</span>
+            <select id="edit-render-js" class="input select-input">
+              <option value="false">off</option>
+              <option value="true">on</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="form-row edit-web-only">
+          <label class="form-field" for="edit-include">
+            <span class="field-label">Include Patterns (one per line)</span>
+            <textarea id="edit-include" class="input input-textarea" rows="3"></textarea>
+          </label>
+          <label class="form-field" for="edit-exclude">
+            <span class="field-label">Exclude Patterns (one per line)</span>
+            <textarea id="edit-exclude" class="input input-textarea" rows="3"></textarea>
+          </label>
+        </div>
+
+        <div id="edit-source-error" class="alert alert-error" role="alert" hidden></div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="btn-cancel-edit-source" class="btn btn-secondary">Cancel</button>
+        <button type="submit" id="btn-save-edit-source" class="btn btn-secondary" value="save">Save</button>
+        <button type="submit" id="btn-sync-edit-source" class="btn btn-primary" value="sync">Save &amp; Sync</button>
       </div>
     </form>
   </dialog>
