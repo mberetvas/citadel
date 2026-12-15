@@ -758,14 +758,14 @@ fn obsidian_frontmatter_and_relative_images_are_preserved_below_high() {
 }
 
 #[test]
-fn katex_html_survives_medium_while_mathml_is_stripped() {
+fn katex_html_and_mathml_survive_medium() {
     let html = page(
         "<p>Energy <span class=\"katex\"><span class=\"katex-mathml\"><math><semantics><mrow><mi>MATHMLTOKEN</mi></mrow></semantics></math></span>\
          <span class=\"katex-html\" aria-hidden=\"true\"><span class=\"mord\">E=mc²</span></span></span> holds.</p>",
     );
     let (doc, _) = html_at(&html, Medium);
     assert_present(&doc, "E=mc²", "katex-html at medium");
-    assert_absent(&doc, "MATHMLTOKEN", "mathml at medium");
+    assert_present(&doc, "MATHMLTOKEN", "mathml at medium");
     for level in levels_below(Medium) {
         let (doc, _) = html_at(&html, level);
         assert_present(&doc, "E=mc²", &format!("katex-html at {level}"));

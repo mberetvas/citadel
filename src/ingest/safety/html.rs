@@ -21,9 +21,9 @@ use super::{
 pub const DISPLAY_NONE: &str = "display_none";
 
 /// Elements removed with their content at `medium+`.
-const DANGEROUS_TAGS: [&str; 12] = [
-    "template", "iframe", "object", "embed", "math", "canvas", "head", "meta", "form", "input",
-    "textarea", "select",
+const DANGEROUS_TAGS: [&str; 11] = [
+    "template", "iframe", "object", "embed", "canvas", "head", "meta", "form", "input", "textarea",
+    "select",
 ];
 
 /// Offsets at or beyond this many pixels count as moved off-screen.
@@ -299,8 +299,9 @@ fn transparent_color(value: &str) -> bool {
 ///
 /// Counters move on end tags, which `lol_html` does not fire for implicitly closed elements,
 /// so a malformed page can leave one raised. A raised `removed_depth` only stops counting,
-/// never removal; a raised details depth only exempts plain hiding (`[hidden]`,
-/// `display:none`), which `[role="tabpanel"]` grants any page anyway. At `high`, collapsed
+/// never removal; a raised closed-details depth only exempts plain hiding (`[hidden]`,
+/// `display:none`), which `[role="tabpanel"]` grants any page anyway. An open `<details>`
+/// exempts nothing: its content is on screen, so hidden content inside it is stealth. At `high`, collapsed
 /// `<details>` lose everything but their `summary`: child elements and bare text alike.
 pub struct StageA<'r> {
     policy: SafetyPolicy,
@@ -529,7 +530,7 @@ impl<'r> StageA<'r> {
             depth.get() > 0 && self.summary_depth.get() == 0 && tag != "summary"
         };
         let interactive = el.get_attribute("role").as_deref() == Some("tabpanel")
-            || in_panel(&self.details_depth);
+            || in_panel(&self.closed_details_depth);
         if plainly_hidden {
             return Some(match (interactive, policy.strip_interactive_hidden) {
                 (false, _) => RuleId::HtmlStealthHidden,
@@ -733,18 +734,17 @@ mod tests {
             <textarea>ta</textarea><select><option>s</option></select></form>\
             <picture><source srcset=x.webp><img src=x.png alt=pic></picture></body>";
         let (out, report) = run(html, SafetyLevel::Medium, false);
-        for gone in [
-            "<meta", "<title", "template", "iframe", "object", "embed", "math",
-        ] {
+        for gone in ["<meta", "<title", "template", "iframe", "object", "embed"] {
             assert!(!out.contains(gone), "{gone} survived in {out}");
         }
+        assert!(out.contains("<math>m</math>"), "MathML is content: {out}");
         for gone in ["canvas", "form", "input", "textarea", "select", "source"] {
             assert!(!out.contains(gone), "{gone} survived in {out}");
         }
         assert!(out.contains("<p>keep</p>") && out.contains("<img src=x.png alt=pic>"));
-        // head, template, iframe, object, embed, math, canvas, form, picture > source: nested
+        // head, template, iframe, object, embed, canvas, form, picture > source: nested
         // meta/title/input/textarea/select sit inside removed elements and are not counted.
-        assert_eq!(report.count(RuleId::HtmlDangerousTag), 9);
+        assert_eq!(report.count(RuleId::HtmlDangerousTag), 8);
     }
 
     #[test]
@@ -790,6 +790,17 @@ mod tests {
         let (out, report) = run(html, SafetyLevel::Medium, false);
         assert!(out.contains("tab2") && out.contains("tab3") && out.contains("panel"));
         assert!(!out.contains("stealth") && !out.contains("sneaky"));
+        assert_eq!(report.count(RuleId::HtmlStealthHidden), 2);
+    }
+
+    #[test]
+    fn medium_exempts_plain_hiding_only_inside_collapsed_details() {
+        let html = "<details><summary>C</summary><div hidden>collapsed</div></details>\
+            <details open><summary>O</summary><div hidden>payload</div>\
+            <p style=\"display:none\">more</p><p>shown</p></details>";
+        let (out, report) = run(html, SafetyLevel::Medium, false);
+        assert!(out.contains("collapsed") && out.contains("shown"), "{out}");
+        assert!(!out.contains("payload") && !out.contains("more"), "{out}");
         assert_eq!(report.count(RuleId::HtmlStealthHidden), 2);
     }
 
