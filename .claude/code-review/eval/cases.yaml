@@ -1,0 +1,97 @@
+cases:
+  - name: sha-5ec6b22
+    base: d4b5e993821891019e38705402b154318e3c4d65
+    head: 5ec6b22a814accb4691c36c898b1fe7aefcb0800
+    expected_findings:
+      - file: src/sources/claim.rs
+        line: 92
+        severity: important
+        summary: "pid_is_running shells out to `ps` and, when `ps` cannot be spawned, map_or(true, ..) treats the claim holder as alive. The Debian trixie-slim runtime image has no `ps`, so inside the container a claim left by a crashed Sync is never taken back and its Source cannot sync until MAX_CLAIM_AGE_SECS (6 hours) passes."
+        failure_scenario: "In the container, a Sync started with `container exec` is killed mid-crawl and leaves a sync_claims row for pid 42. For the next 6 hours every Sync of that Source finds pid 42 \"alive\" and refuses to run."
+      - file: src/sources/mod.rs
+        line: 175
+        severity: important
+        summary: "claim_record inserts the sync_claims row inside a blocking task and only builds the ClaimedSync guard after the await returns. If the caller's future is dropped in between (a client disconnect or cancelled request), no guard ever releases the row; it carries this process's pid and token, so try_acquire sees it as held by us and the Source stays blocked until the 6-hour age limit."
+        failure_scenario: A Web UI client disconnects right after the claim row commits; for the next 6 hours every Sync of that Source from the same server process reports it as already syncing.
+    source: fixed in 63eee26; fixed in PR 25
+  - name: sha-a74ef72
+    base: 18b7eebc5c037df94d92508648e57fc2c8be89e3
+    head: a74ef72f3a6fc9bfdf21d9dfd18e7dc76cd4a233
+    expected_findings:
+      - file: src/ui/api.rs
+        line: 186
+        severity: important
+        summary: "POST /api/sources passes payload.origin straight to ingest::add_source_async without the SSRF check that the MCP add path already applies (mcp::validate::validate_web_url), so the Web UI stores and crawls loopback, RFC1918 and link-local origins that the SPEC says must be refused unless explicitly enabled."
+        failure_scenario: A user adds http://169.254.169.254/latest/ from the Web UI with sync_now true; the server crawls the cloud metadata endpoint and stores its replies as Pages that MCP query can read.
+    source: fixed in d4b5e99
+  - name: sha-18b7eeb
+    base: b6f31bf6337fc25588c8c3ca7dd97f960e1d089b
+    head: 18b7eebc5c037df94d92508648e57fc2c8be89e3
+    expected_findings:
+      - file: src/ingest/web.rs
+        line: 256
+        severity: important
+        summary: "sync_web_source passes only the prune flag to persist_sync_outcomes, whose reconcile_missing_pages marks every stored page not seen in this run as stale. A crawl that stopped at max_pages never checked the remaining pages, so healthy pages are marked stale on every capped recrawl."
+        failure_scenario: "A Source with max_pages = 2 has /docs/p1 and /docs/p2 stored; the next crawl visits /docs/ and /docs/p1, hits the cap, and marks /docs/p2 stale though it still serves fine."
+      - file: src/ingest/web.rs
+        line: 917
+        severity: important
+        summary: "glob_to_regex copies a [...] class verbatim, so the glob negation [!d] becomes the regex class \"! or d\". The crawl whitelist (regex) and should_store (glob PatternMatcher) then disagree, and URLs that the patterns say to store are never crawled."
+        failure_scenario: "With include pattern docs/[!d]*, should_store accepts /docs/api but the spider whitelist only allows docs/ followed by \"!\" or \"d\", so /docs/api is never fetched."
+    source: fixed in b696bef; fixed in PR 26
+  - name: sha-8671795
+    base: 65690943f3f28254226ac00a7379e654889f6e32
+    head: 8671795ffc204736d3801244ce21807872c3994b
+    expected_findings: []
+    source: healthy control for sha-5ec6b22
+  - name: sha-96bedc7
+    base: c171a997a5805b006e7cd283d308899051a9a23a
+    head: 96bedc71ce7a6c824842ce4220b00c6e2494b604
+    expected_findings: []
+    source: healthy control for sha-a74ef72
+  - name: sha-03e4f4e
+    base: 48841c08e96ebed93d6ca02bae271a7db76954f1
+    head: 03e4f4e6dd8b2bd3fd8d662d188789783dfcf4a5
+    expected_findings: []
+    source: healthy control for sha-18b7eeb
+
+  - name: pr-1
+    base: ffb0e6831148933d31349c06c0acd3d1dc6ed40a
+    head: 1a0e1b4a89d13ac2c44af2888284962a0885d5a6
+    expected_findings:
+      - file: src/update/mod.rs
+        line: 481
+        severity: important
+        summary: "After stopping the daemon, restart_daemon_after_update starts a new one itself (start_daemon_with_exe) even when launchd or systemd supervises it. On macOS this races the KeepAlive relaunch and leaves a daemon outside launchd while the job fails on the lock; on Linux Restart=on-failure does not relaunch a cleanly stopped unit, so the daemon now runs unsupervised."
+        failure_scenario: "A Linux user with the systemd service installed runs the update command; the new daemon is a detached child, not the systemd unit, and when it crashes later nothing restarts it."
+    source: fixed in PR 22
+  - name: pr-15
+    base: 69b63fc2e60d6abec2e22b957c9ea75b53b028d5
+    head: 5c1d94a315d199bf1588b8de85e65836a9b349c7
+    expected_findings:
+      - file: src/doctor/mod.rs
+        line: 73
+        severity: important
+        summary: "service_installed is true whenever a citadel launchd job or systemd unit is loaded, without checking that the service file's data_dir is this vault. The doctor restart hint then tells the user to run launchctl kickstart -k / systemctl restart, which restarts another vault's daemon and leaves this one on the old version."
+        failure_scenario: "The service for ~/.citadel is loaded; the user runs doctor with --data-dir /tmp/v2, sees \"daemon runs 0.3.0, cli is 0.4.0\" with a kickstart hint, runs it, and the ~/.citadel daemon restarts while the v2 daemon keeps the old version."
+    source: fixed in PR 28
+  - name: sha-b696bef
+    base: 6ee8271053e976e08e62e140bf2f3620963e5798
+    head: b696befc91dfcae7f27c48b1ed46fe4110a50da3
+    expected_findings:
+      - file: src/ingest/web.rs
+        line: 254
+        severity: important
+        summary: "The cut-off test is outcomes.len() >= max_pages, but the outcome builder drops fetched pages (redirects out of scope, URLs that should not be stored, duplicate URIs, binary files). A crawl that used its whole max_pages budget can yield fewer outcomes, so it is treated as complete and unvisited pages are still marked stale."
+        failure_scenario: "With max_pages = 3 the crawl fetches /docs/, /docs/a and /docs/old, which redirects out of scope and is dropped; 2 outcomes < 3, so the stored /docs/c is marked stale though it was never checked."
+    source: "fixed in 73c3137, PR 11"
+  - name: pr-32
+    base: 6cf0966b442c1838595cdc830c76c8b5e0ff0a68
+    head: fd3e6b9ec8e8a6a8d36952e3a2ac857a96fd9f9d
+    expected_findings: []
+    source: healthy control for pr-15
+  - name: pr-31
+    base: 02f4a3c9ac7f3411964ff3ddadb0df0e1f1ea1bb
+    head: 6cf0966b442c1838595cdc830c76c8b5e0ff0a68
+    expected_findings: []
+    source: healthy control for pr-1
