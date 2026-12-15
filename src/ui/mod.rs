@@ -17,7 +17,7 @@ use url::{Host, Url};
 use crate::config::VaultConfig;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
-use crate::sources::{join_background_replay, spawn_background_replay};
+use crate::sources::with_background_replay;
 
 /// Default localhost port for `citadel ui`.
 pub const DEFAULT_UI_PORT: u16 = 4317;
@@ -192,16 +192,11 @@ pub async fn run_ui_with_listener(
 ) -> Result<()> {
     // Ensure vault.db and schema exist on fresh vaults before serving requests.
     drop(open_rw_db(&config.db_path())?);
-    let replay = spawn_background_replay(config.clone(), cancel.clone());
-
-    let served = axum::serve(listener, build_router(config))
-        .with_graceful_shutdown(cancel.clone().cancelled_owned())
+    let server = axum::serve(listener, build_router(config.clone()))
+        .with_graceful_shutdown(cancel.clone().cancelled_owned());
+    with_background_replay(&config, &cancel, async { server.await })
         .await
-        .map_err(|err| VaultError::Other(format!("UI server error: {err}")));
-
-    cancel.cancel();
-    join_background_replay(replay).await;
-    served
+        .map_err(|err| VaultError::Other(format!("UI server error: {err}")))
 }
 
 async fn bind_loopback_listener(port: Option<u16>) -> Result<TcpListener> {

@@ -8,14 +8,14 @@
 //! string order) or, above `none`, whose `sanitizer_version` is behind, and stamps both as each
 //! page finishes, so a rerun resumes where the last one stopped and never selects a page twice.
 
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use tokio_util::sync::CancellationToken;
 
 use super::claim::{ClaimEnv, ClaimGuard};
 use crate::config::VaultConfig;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
-use crate::ingest::persist::resanitize_stored_page;
+use crate::ingest::persist::rescrub_kept_content;
 use crate::ingest::{load_source_by_id, SafetyLevel, SourceRecord, SANITIZER_VERSION};
 
 /// Pages read (and, when pending, written in one transaction) per batch.
@@ -34,13 +34,12 @@ pub(crate) fn is_behind(applied_md: SafetyLevel, version: u32, target: SafetyLev
 /// replay writes nothing: a stopped replay leaves every finished page stamped and the rest
 /// pending, so the next replay picks up from there.
 pub(crate) fn resanitize_stored_with_claim(
-    config: &VaultConfig,
+    conn: &Connection,
     source: &SourceRecord,
     _guard: &ClaimGuard,
     stop: Option<&CancellationToken>,
 ) -> Result<usize> {
-    let mut conn = open_rw_db(&config.db_path())?;
-    replay_pages(&mut conn, source, stop, &mut || {})
+    replay_pages(conn, source, stop, &mut || {})
 }
 
 /// [`resanitize_stored_with_claim`] after taking `source`'s Sync claim; `None` when a Sync (or
@@ -78,8 +77,25 @@ pub async fn join_background_replay(handle: tokio::task::JoinHandle<()>) {
     match tokio::time::timeout(REPLAY_STOP_TIMEOUT, handle).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => tracing::warn!(error = %err, "background safety replay task failed"),
-        Err(_) => tracing::warn!("background safety replay did not stop within 2s"),
+        Err(_) => tracing::warn!(
+            timeout = ?REPLAY_STOP_TIMEOUT,
+            "background safety replay did not stop in time"
+        ),
     }
+}
+
+/// Run `work` with a [`spawn_background_replay`] pass next to it, stopped through `cancel`;
+/// once `work` ends, cancel and [`join_background_replay`].
+pub async fn with_background_replay<F: std::future::Future>(
+    config: &VaultConfig,
+    cancel: &CancellationToken,
+    work: F,
+) -> F::Output {
+    let replay = spawn_background_replay(config.clone(), cancel.clone());
+    let out = work.await;
+    cancel.cancel();
+    join_background_replay(replay).await;
+    out
 }
 
 fn background_pass(config: &VaultConfig, env: &ClaimEnv, stop: &CancellationToken) -> Result<()> {
@@ -95,20 +111,24 @@ fn background_pass(config: &VaultConfig, env: &ClaimEnv, stop: &CancellationToke
         if stop.is_cancelled() {
             break;
         }
-        let pending = match load_source_by_id(&conn, id) {
-            Ok(source) => has_pending(&conn, &source),
+        let source = match load_source_by_id(&conn, id) {
+            Ok(source) => source,
             // Removed since the list was read.
             Err(VaultError::NotFound(_)) => continue,
-            Err(err) => Err(err),
-        };
-        match pending.and_then(|pending| {
-            if pending {
-                with_claim(config, env, id, Some(stop))
-            } else {
-                Ok(Some(0))
+            Err(err) => {
+                tracing::warn!(source_id = id, error = %err, "safety replay of a source failed");
+                continue;
             }
-        }) {
-            Ok(Some(0)) => {}
+        };
+        match has_pending(&conn, &source) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(err) => {
+                tracing::warn!(source_id = id, error = %err, "safety replay of a source failed");
+                continue;
+            }
+        }
+        match with_claim(config, env, id, Some(stop)) {
             Ok(Some(replayed)) => {
                 tracing::info!(source_id = id, replayed, "replayed stored pages");
             }
@@ -139,7 +159,7 @@ fn with_claim(
         return Ok(None);
     };
     let replayed = load_source_by_id(&conn, id)
-        .and_then(|source| resanitize_stored_with_claim(config, &source, &guard, stop));
+        .and_then(|source| resanitize_stored_with_claim(&conn, &source, &guard, stop));
     let released = guard.release(&conn);
     let replayed = replayed?;
     released?;
@@ -151,30 +171,21 @@ fn with_claim(
 pub(crate) fn has_pending(conn: &Connection, source: &SourceRecord) -> Result<bool> {
     let mut stmt = conn.prepare(
         "SELECT applied_md_level, sanitizer_version FROM pages
-         WHERE source_id = ?1 AND content_md != ''",
+         WHERE source_id = ?1 AND octet_length(content_md) > 0",
     )?;
     let mut rows = stmt.query([source.id])?;
     while let Some(row) = rows.next()? {
-        let (md, version) = safety_columns(row, 0)?;
-        if is_behind(md, version, source.safety_level) {
+        if is_behind(row.get(0)?, row.get(1)?, source.safety_level) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn safety_columns(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<(SafetyLevel, u32)> {
-    let raw: String = row.get(first)?;
-    let md = raw.parse().map_err(|err: String| {
-        rusqlite::Error::FromSqlConversionFailure(first, rusqlite::types::Type::Text, err.into())
-    })?;
-    Ok((md, row.get(first + 1)?))
-}
-
 /// The replay loop; `after_batch` runs once each batch is done (a seam for tests to stop it
 /// between batches).
 fn replay_pages(
-    conn: &mut Connection,
+    conn: &Connection,
     source: &SourceRecord,
     stop: Option<&CancellationToken>,
     after_batch: &mut dyn FnMut(),
@@ -192,12 +203,11 @@ fn replay_pages(
         let batch: Vec<(i64, SafetyLevel, u32)> = {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, applied_md_level, sanitizer_version FROM pages
-                 WHERE source_id = ?1 AND content_md != '' AND id > ?2
+                 WHERE source_id = ?1 AND octet_length(content_md) > 0 AND id > ?2
                  ORDER BY id ASC LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![source.id, last_id, BATCH_SIZE], |row| {
-                let (md, version) = safety_columns(row, 1)?;
-                Ok((row.get(0)?, md, version))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
@@ -210,14 +220,12 @@ fn replay_pages(
             .map(|(id, md, _)| (id, md))
             .collect();
         if !pending.is_empty() {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             for &(page_id, applied_md) in &pending {
-                let (title, content_md): (String, String) = tx.query_row(
-                    "SELECT title, content_md FROM pages WHERE id = ?1",
-                    [page_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                resanitize_stored_page(
+                let (title, content_md): (String, String) = tx
+                    .prepare_cached("SELECT title, content_md FROM pages WHERE id = ?1")?
+                    .query_row([page_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                rescrub_kept_content(
                     &tx,
                     source.id,
                     page_id,
@@ -645,9 +653,9 @@ mod tests {
         let src = v.source("docs", SourceKind::Local, SafetyLevel::Low);
         v.plain_pages(&src, 450, SafetyLevel::None);
         let stop = CancellationToken::new();
-        let mut conn = open_rw_db(&v.config.db_path()).expect("open");
+        let conn = open_rw_db(&v.config.db_path()).expect("open");
         let replayed =
-            replay_pages(&mut conn, &src, Some(&stop), &mut || stop.cancel()).expect("replay");
+            replay_pages(&conn, &src, Some(&stop), &mut || stop.cancel()).expect("replay");
         assert_eq!(replayed, 200, "the first batch, then stop");
         assert_eq!(
             v.count("SELECT COUNT(*) FROM pages WHERE applied_md_level = 'none'"),

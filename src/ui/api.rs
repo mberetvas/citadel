@@ -573,11 +573,8 @@ fn select_page_detail(conn: &Connection, page_id: i64) -> Result<PageDetailRespo
                     first_seen_at: row.get(13)?,
                     last_checked_at: row.get(14)?,
                     last_changed_at: row.get(15)?,
-                    applied_md_level: level_at(row, 16)?,
-                    applied_html_level: row
-                        .get::<_, Option<String>>(17)?
-                        .map(|raw| parse_level(&raw, 17))
-                        .transpose()?,
+                    applied_md_level: row.get(16)?,
+                    applied_html_level: row.get(17)?,
                     stripped_count: u64::try_from(row.get::<_, i64>(18)?).unwrap_or(0),
                     safety_rule_counts: row
                         .get::<_, Option<String>>(19)?
@@ -619,17 +616,6 @@ fn select_page_detail(conn: &Connection, page_id: i64) -> Result<PageDetailRespo
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     Ok(PageDetailResponse { sections, ..page })
-}
-
-fn level_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<SafetyLevel> {
-    parse_level(&row.get::<_, String>(index)?, index)
-}
-
-/// A stored level; the column's `CHECK` keeps it to the four names.
-fn parse_level(raw: &str, index: usize) -> rusqlite::Result<SafetyLevel> {
-    raw.parse().map_err(|err: String| {
-        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, err.into())
-    })
 }
 
 /// `GET /api/pages/{id}/diff`

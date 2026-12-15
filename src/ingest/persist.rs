@@ -146,11 +146,8 @@ struct StoredSafety {
 impl StoredSafety {
     fn read(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
         Ok(Self {
-            md: level_column(row, first)?,
-            html: row
-                .get::<_, Option<String>>(first + 1)?
-                .map(|raw| parse_level(&raw, first + 1))
-                .transpose()?,
+            md: row.get(first)?,
+            html: row.get(first + 1)?,
             version: row.get(first + 2)?,
             stripped: u64::try_from(row.get::<_, i64>(first + 3)?).unwrap_or(0),
         })
@@ -162,16 +159,6 @@ impl StoredSafety {
             || self.html.is_some_and(|html| html < target.level)
             || self.version < SANITIZER_VERSION
     }
-}
-
-fn level_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<SafetyLevel> {
-    parse_level(&row.get::<_, String>(index)?, index)
-}
-
-fn parse_level(raw: &str, index: usize) -> rusqlite::Result<SafetyLevel> {
-    raw.parse().map_err(|err: String| {
-        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, err.into())
-    })
 }
 
 /// `safety_rule_counts` for `report`: `NULL` when nothing was stripped, else compact JSON.
@@ -371,8 +358,8 @@ fn write_failed(
                     uri,
                     http_status,
                     error_message,
-                    target.level.as_str(),
-                    target.html().map(|level| level.as_str()),
+                    target.level,
+                    target.html(),
                     SANITIZER_VERSION,
                 ],
             )?;
@@ -382,30 +369,15 @@ fn write_failed(
     Ok(())
 }
 
-/// Offline Stage B replay of one stored page at `level`: the content an earlier Sync stored is
-/// sanitized again without fetching anything. See [`rescrub_kept_content`].
-pub(crate) fn resanitize_stored_page(
-    tx: &Transaction<'_>,
-    source_id: i64,
-    page_id: i64,
-    level: SafetyLevel,
-    applied_md: SafetyLevel,
-    title: &str,
-    content_md: &str,
-) -> Result<()> {
-    rescrub_kept_content(tx, source_id, page_id, level, applied_md, title, content_md)
-}
-
 /// Run Stage B over a page's stored content (no size ceiling: it is already stored) at the
 /// effective level, the higher of `applied_md` and `level`, re-splitting its sections when the
 /// content changed and refreshing `pages.title` (and so `pages_fts`) when only the title
 /// changed. Stamps `applied_md_level` to that effective level at `SANITIZER_VERSION`, so the
 /// stamp never claims rules that did not run (a page stamped `high` by an older sanitizer and
 /// replayed after a lowering runs the current `high` rules); `applied_html_level` stays: no
-/// HTML was read. Never
-/// inserts a `page_revisions` row or touches `last_changed_at`; a stored diff showing what the
+/// HTML was read. Never inserts a `page_revisions` row or touches `last_changed_at`; a stored diff showing what the
 /// policy strips is overwritten in place.
-fn rescrub_kept_content(
+pub(crate) fn rescrub_kept_content(
     tx: &Transaction<'_>,
     source_id: i64,
     page_id: i64,
@@ -442,7 +414,7 @@ fn rescrub_kept_content(
          WHERE id = ?1",
         params![
             page_id,
-            policy.level.as_str(),
+            policy.level,
             SANITIZER_VERSION,
             sql_i64(report.stripped_count),
             rule_counts_json(&report)?,
@@ -505,8 +477,9 @@ fn write_ready(
         tx.execute(
             "INSERT INTO pages (
                  source_id, uri, title, content_md, content_hash, word_count,
-                 etag, last_modified, status, http_status
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9)",
+                 etag, last_modified, status, http_status, applied_md_level,
+                 applied_html_level, sanitizer_version, stripped_count, safety_rule_counts
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 source_id,
                 uri,
@@ -517,11 +490,15 @@ fn write_ready(
                 etag,
                 last_modified,
                 http_status,
+                target.level,
+                target.html(),
+                SANITIZER_VERSION,
+                sql_i64(report.stripped_count),
+                rule_counts_json(report)?,
             ],
         )?;
         let page_id = tx.last_insert_rowid();
         insert_sections(tx, page_id, source_id, chunks)?;
-        stamp_safety(tx, page_id, target, report)?;
         summary.pages_added += 1;
         return Ok(());
     };
@@ -704,8 +681,8 @@ fn stamp_safety(
                 OR safety_rule_counts IS NOT ?6)",
         params![
             page_id,
-            target.level.as_str(),
-            target.html().map(|level| level.as_str()),
+            target.level,
+            target.html(),
             SANITIZER_VERSION,
             sql_i64(report.stripped_count),
             rule_counts_json(report)?,
@@ -1293,7 +1270,7 @@ mod tests {
             .expect("page");
 
         let tx = web.conn.transaction().expect("tx");
-        resanitize_stored_page(
+        rescrub_kept_content(
             &tx,
             1,
             page_id,

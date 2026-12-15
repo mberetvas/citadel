@@ -35,7 +35,8 @@ use driver::{OriginDriver, SyncDriver};
 
 use origin::{check_private_origin, classify_origin};
 pub use replay::{
-    join_background_replay, resanitize_stored, spawn_background_replay, REPLAY_STOP_TIMEOUT,
+    join_background_replay, resanitize_stored, spawn_background_replay, with_background_replay,
+    REPLAY_STOP_TIMEOUT,
 };
 use sync::Target;
 pub use sync::{RunningSync, SyncHandle};
@@ -303,7 +304,9 @@ impl SourceLifecycle {
                 let target = source.clone();
                 let replayed = blocking(move || {
                     let replayed = if raised {
-                        replay::resanitize_stored_with_claim(&config, &target, &guard, None)
+                        crate::db::open_rw_db(&config.db_path()).and_then(|conn| {
+                            replay::resanitize_stored_with_claim(&conn, &target, &guard, None)
+                        })
                     } else {
                         Ok(0)
                     };
@@ -603,7 +606,7 @@ fn register_source_row(
             i64::from(max_depth),
             i64::from(posture.render_js),
             refresh_interval_secs,
-            posture.level.as_str(),
+            posture.level,
         ],
     )?;
 
@@ -847,7 +850,7 @@ fn update_source(
             i64::from(max_depth),
             i64::from(render_js),
             refresh_interval_secs,
-            safety_level.as_str(),
+            safety_level,
         ],
     )?;
 

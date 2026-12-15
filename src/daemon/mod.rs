@@ -19,9 +19,7 @@ use crate::config::VaultConfig;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
 use crate::ingest::{self, local::canonicalize_local_dir, SourceKind, SourceRecord, SyncSummary};
-use crate::sources::{
-    join_background_replay, spawn_background_replay, SourceLifecycle, SyncOutcome,
-};
+use crate::sources::{with_background_replay, SourceLifecycle, SyncOutcome};
 
 use info::{DaemonInfo, DaemonInfoGuard};
 
@@ -206,14 +204,13 @@ pub async fn run_daemon_until(config: VaultConfig, cancel: CancellationToken) ->
     .await
     .map_err(|err| VaultError::Other(format!("vault open task failed: {err}")))??;
 
-    let replay = spawn_background_replay(config.clone(), cancel.clone());
-    let (sched_res, watch_res) = tokio::join!(
-        run_scheduler(config.clone(), cancel.clone()),
-        run_watcher(config, cancel.clone()),
-    );
-
-    cancel.cancel();
-    join_background_replay(replay).await;
+    let tasks = async {
+        tokio::join!(
+            run_scheduler(config.clone(), cancel.clone()),
+            run_watcher(config.clone(), cancel.clone()),
+        )
+    };
+    let (sched_res, watch_res) = with_background_replay(&config, &cancel, tasks).await;
 
     sched_res?;
     watch_res?;

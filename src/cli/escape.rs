@@ -3,6 +3,8 @@
 
 use std::fmt::Write as _;
 
+use crate::ingest::safety::covert::is_covert_candidate;
+
 /// Render `text` with every covert or control character replaced by a visible token:
 /// ASCII controls (including `ESC` and `DEL`) as `\xNN`, the rest as `\u{XXXX}`.
 pub fn format_terminal_escaped(text: &str) -> String {
@@ -22,42 +24,10 @@ pub fn format_terminal_escaped(text: &str) -> String {
     out
 }
 
-/// Display width, in chars, of `text` once escaped.
-pub fn escaped_width(text: &str) -> usize {
-    format_terminal_escaped(text).chars().count()
-}
-
-/// Table column widths measured on escaped `headers` and `rows`.
-pub fn escaped_column_widths(headers: &[String], rows: &[Vec<String>]) -> Vec<usize> {
-    let mut widths: Vec<usize> = headers.iter().map(|h| escaped_width(h)).collect();
-    for row in rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(escaped_width(cell));
-        }
-    }
-    widths
-}
-
+/// Every char the sanitizer treats as covert, every control char (`\t`, `\n`, `\r`
+/// included), and the U+2028/U+2029 line separators.
 fn needs_escape(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{ad}'
-                | '\u{34f}'
-                | '\u{61c}'
-                | '\u{115f}'
-                | '\u{1160}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{ffa0}'
-                | '\u{e0000}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}'
-        )
+    ch.is_control() || is_covert_candidate(ch) || matches!(ch, '\u{2028}' | '\u{2029}')
 }
 
 #[cfg(test)]
@@ -97,17 +67,5 @@ mod tests {
     fn leaves_visible_text_alone() {
         let text = "Café 日本語 🦀 \\ path/to {braces}";
         assert_eq!(format_terminal_escaped(text), text);
-    }
-
-    #[test]
-    fn widths_are_measured_on_escaped_text() {
-        assert_eq!(escaped_width("ab\u{1b}"), 6);
-        assert_eq!(escaped_width("\u{202e}"), 8);
-        let headers = vec!["name".to_string(), "t".to_string()];
-        let rows = vec![
-            vec!["x\u{202e}".to_string(), "ok".to_string()],
-            vec!["short".to_string()],
-        ];
-        assert_eq!(escaped_column_widths(&headers, &rows), vec![9, 2]);
     }
 }

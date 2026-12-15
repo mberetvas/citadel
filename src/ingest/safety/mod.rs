@@ -142,6 +142,22 @@ impl FromStr for SafetyLevel {
     }
 }
 
+/// Stored as its lowercase name; the columns' `CHECK` keeps them to the four names.
+impl rusqlite::types::FromSql for SafetyLevel {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        value
+            .as_str()?
+            .parse()
+            .map_err(|err: String| rusqlite::types::FromSqlError::Other(err.into()))
+    }
+}
+
+impl rusqlite::types::ToSql for SafetyLevel {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(self.as_str().into())
+    }
+}
+
 /// A Source's safety posture: its level plus, for web Sources, whether `render_js` is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SafetyPosture {

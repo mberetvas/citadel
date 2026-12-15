@@ -1032,52 +1032,44 @@ fn run_edit<W: Write>(
 
     let lifecycle = SourceLifecycle::new(config.clone());
     // The update and the Sync it may start share one runtime: the Sync runs on it.
-    let (updated, synced) = block_on(async move {
-        let outcome = lifecycle
+    let (outcome, synced) = block_on(async move {
+        let mut outcome = lifecycle
             .update(name, params, MutationPolicy::TrustedHuman)
             .await?;
-        Ok::<_, crate::error::VaultError>(match outcome {
-            UpdateOutcome::Updated {
-                source,
-                previous_level,
-                replayed_pages,
-                notice,
-                running_sync,
-            } => {
-                let synced = match running_sync {
-                    Some(running) => Some(running.finish().await),
-                    None => None,
-                };
-                (
-                    Some((source, previous_level, replayed_pages, notice)),
-                    synced,
-                )
-            }
-            UpdateOutcome::AlreadySyncing => (None, None),
-        })
+        let running = match &mut outcome {
+            UpdateOutcome::Updated { running_sync, .. } => running_sync.take(),
+            UpdateOutcome::AlreadySyncing => None,
+        };
+        let synced = match running {
+            Some(running) => Some(running.finish().await),
+            None => None,
+        };
+        Ok::<_, crate::error::VaultError>((outcome, synced))
     })??;
 
-    let Some((source, previous_level, replayed_pages, notice)) = updated else {
+    let UpdateOutcome::Updated {
+        source,
+        previous_level,
+        replayed_pages,
+        notice,
+        ..
+    } = outcome
+    else {
         anyhow::bail!(
             "source '{name}' is syncing; nothing was changed, try again when it finishes"
         );
     };
-    if source.safety_level == previous_level {
-        writeln!(
-            out,
-            "Updated source '{}': safety level {}.",
-            source.name,
-            source.safety_level.as_str()
-        )?;
+    let was = if source.safety_level == previous_level {
+        String::new()
     } else {
-        writeln!(
-            out,
-            "Updated source '{}': safety level {} (was {}).",
-            source.name,
-            source.safety_level.as_str(),
-            previous_level.as_str()
-        )?;
-    }
+        format!(" (was {})", previous_level.as_str())
+    };
+    writeln!(
+        out,
+        "Updated source '{}': safety level {}{was}.",
+        source.name,
+        source.safety_level.as_str()
+    )?;
     if replayed_pages > 0 {
         writeln!(
             out,
@@ -1320,7 +1312,7 @@ fn write_source_detail<W: Write>(out: &mut W, detail: &SourceDetail) -> std::io:
         if s.tags.is_empty() {
             "-".to_string()
         } else {
-            s.tags.join(", ")
+            format_terminal_escaped(&s.tags.join(", "))
         }
     )?;
     writeln!(out, "Interval:    {}s", s.refresh_interval_secs)?;

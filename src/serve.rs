@@ -7,7 +7,6 @@ use crate::config::VaultConfig;
 use crate::daemon;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
-use crate::sources::{join_background_replay, spawn_background_replay};
 use crate::ui::build_serve_router;
 
 /// Default bind address for `citadel serve`.
@@ -28,19 +27,9 @@ pub async fn run_serve_with_listener(
     cancel: CancellationToken,
 ) -> Result<()> {
     // Ensure vault.db and schema exist on fresh vaults before serving requests or starting tasks.
-    let _conn = open_rw_db(&config.db_path())?;
-    // One offline pass over stored pages behind their Source's level; stopped with `cancel`.
-    let replay = spawn_background_replay(config.clone(), cancel.clone());
-
-    let scheduler_cfg = config.clone();
-    let scheduler_cancel = cancel.clone();
-    let scheduler_handle =
-        tokio::spawn(async move { daemon::run_scheduler(scheduler_cfg, scheduler_cancel).await });
-
-    let watcher_cfg = config.clone();
-    let watcher_cancel = cancel.clone();
-    let watcher_handle =
-        tokio::spawn(async move { daemon::run_watcher(watcher_cfg, watcher_cancel).await });
+    drop(open_rw_db(&config.db_path())?);
+    // Scheduler, watcher and the one-pass background safety replay, all stopped with `cancel`.
+    let tasks = tokio::spawn(daemon::run_daemon_until(config.clone(), cancel.clone()));
 
     let app = build_serve_router(config);
     let server_res = axum::serve(listener, app)
@@ -50,19 +39,12 @@ pub async fn run_serve_with_listener(
 
     // Ensure background tasks exit if the HTTP server returned early.
     cancel.cancel();
-    join_background_replay(replay).await;
-
-    let sched_res = scheduler_handle
+    let tasks_res = tasks
         .await
-        .map_err(|err| VaultError::Other(format!("scheduler task join error: {err}")))?;
-    let watch_res = watcher_handle
-        .await
-        .map_err(|err| VaultError::Other(format!("watcher task join error: {err}")))?;
+        .map_err(|err| VaultError::Other(format!("background task join error: {err}")))?;
 
     server_res?;
-    sched_res?;
-    watch_res?;
-    Ok(())
+    tasks_res
 }
 
 /// Bind `bind_addr` and run the unified `serve` process until `cancel` is triggered.

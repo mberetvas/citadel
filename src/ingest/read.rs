@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use super::size::{database_file_bytes, VaultTotals};
 use super::{
-    source_sizes, SafetyLevel, SourceDetail, SourceKind, SourceRecord, SourceSize, SourceSummary,
-    SyncRunRecord, DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES,
+    source_sizes, SourceDetail, SourceKind, SourceRecord, SourceSize, SourceSummary, SyncRunRecord,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES,
 };
 use crate::config::VaultConfig;
 use crate::db::{check_schema_version, DEFAULT_QUERY_TIMEOUT_MS};
@@ -572,7 +572,7 @@ fn map_source_record(row: &Row<'_>) -> rusqlite::Result<SourceRecord> {
         last_synced_at: row.get("last_synced_at")?,
         last_error: row.get("last_error")?,
         created_at: row.get("created_at")?,
-        safety_level: stored_safety_level(row)?,
+        safety_level: row.get("safety_level")?,
     })
 }
 
@@ -623,13 +623,6 @@ fn stored_limit(row: &Row<'_>, column: &str, default: u32) -> rusqlite::Result<u
     }))
 }
 
-/// A stored `safety_level`; the column's `CHECK` keeps it to the four level names.
-fn stored_safety_level(row: &Row<'_>) -> rusqlite::Result<SafetyLevel> {
-    let raw: String = row.get("safety_level")?;
-    raw.parse::<SafetyLevel>()
-        .map_err(|e| conversion_error(row, "safety_level", e.into()))
-}
-
 /// A stored non-negative count; a negative value (only a hand edit can store one) reads as 0.
 fn stored_count(row: &Row<'_>, column: &str) -> rusqlite::Result<u64> {
     let raw: i64 = row.get(column)?;
@@ -657,6 +650,7 @@ fn conversion_error(
 mod tests {
     use super::*;
     use crate::db::open_rw_db;
+    use crate::ingest::SafetyLevel;
     use tempfile::{tempdir, TempDir};
 
     /// A tempdir vault with two Sources: `alpha` (web) and `beta` (local).

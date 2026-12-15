@@ -22,7 +22,7 @@ pub fn sanitize_covert_chars<'a>(
     policy: &SafetyPolicy,
     report: &mut SafetyReport,
 ) -> Cow<'a, str> {
-    if !policy.strip_covert_chars || !input.chars().any(is_candidate) {
+    if !policy.strip_covert_chars || !input.chars().any(is_covert_candidate) {
         return Cow::Borrowed(input);
     }
 
@@ -66,7 +66,7 @@ pub fn sanitize_covert_chars<'a>(
 
 /// Whether `ch` might be removed; `false` for every char of clean text except kept emoji
 /// variation selectors, joiners and a leading BOM.
-fn is_candidate(ch: char) -> bool {
+pub(crate) fn is_covert_candidate(ch: char) -> bool {
     (ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
         || bidi(ch)
         || invisible(ch)

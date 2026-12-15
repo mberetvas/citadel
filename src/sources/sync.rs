@@ -226,7 +226,7 @@ fn finish(
                     tracing::warn!(source = %source.name, error = %record_err, "failed to record sync failure");
                 }
             }
-            sweep(lifecycle, source, &conn, &guard);
+            sweep(source, &conn, &guard);
             if let Err(err) = guard.release(&conn) {
                 tracing::warn!(source = %source.name, error = %err, "failed to release sync claim");
             }
@@ -247,15 +247,10 @@ fn finish(
 /// Source's level or the sanitizer version: pages a Cut-off Sync never reached, Stale pages,
 /// and, after a failed Sync, every stored page. Whether the Sync succeeded or not; a failed
 /// sweep is logged and never replaces the Sync's own outcome.
-fn sweep(
-    lifecycle: &SourceLifecycle,
-    source: &SourceRecord,
-    conn: &Connection,
-    guard: &ClaimGuard,
-) {
+fn sweep(source: &SourceRecord, conn: &Connection, guard: &ClaimGuard) {
     let swept = replay::has_pending(conn, source).and_then(|pending| {
         if pending {
-            replay::resanitize_stored_with_claim(&lifecycle.config, source, guard, None)
+            replay::resanitize_stored_with_claim(conn, source, guard, None)
         } else {
             Ok(0)
         }

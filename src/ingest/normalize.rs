@@ -205,25 +205,6 @@ pub fn normalize_whitespace(md: &str) -> String {
     lines.join("\n")
 }
 
-/// Extract document title from YAML frontmatter `title:`, falling back to the first H1 heading, then `fallback_stem`.
-pub fn extract_title(raw_or_normalized_md: &str, fallback_stem: &str) -> String {
-    let body = match split_yaml_frontmatter(raw_or_normalized_md) {
-        Some(fm) => {
-            if let Some(title) = extract_frontmatter_title(fm.inner) {
-                return title;
-            }
-            &raw_or_normalized_md[fm.body_start..]
-        }
-        None => strip_bom(raw_or_normalized_md),
-    };
-
-    if let Some(h1) = extract_first_h1(body) {
-        return h1;
-    }
-
-    fallback_stem.to_string()
-}
-
 /// Compute lowercase hexadecimal SHA-256 digest of `input`.
 pub fn sha256_hex(input: impl AsRef<[u8]>) -> String {
     let digest = Sha256::digest(input.as_ref());
@@ -542,7 +523,7 @@ updated: 2026-11-21
 
         let with_single_quoted_title = "---\ntitle: 'Single Quoted Title'\n---\n\nBody";
         assert_eq!(
-            extract_title(with_single_quoted_title, "fallback"),
+            normalize_markdown(with_single_quoted_title, "fallback").title,
             "Single Quoted Title"
         );
 
@@ -556,12 +537,15 @@ updated: 2026-11-21
 Body text.
 ";
         assert_eq!(
-            extract_title(with_h1_only, "ch02-fallback"),
+            normalize_markdown(with_h1_only, "ch02-fallback").title,
             "Real Markdown Title"
         );
 
         let no_title_or_h1 = "## Only Subheading\n\nSome content.";
-        assert_eq!(extract_title(no_title_or_h1, "ch03-stem"), "ch03-stem");
+        assert_eq!(
+            normalize_markdown(no_title_or_h1, "ch03-stem").title,
+            "ch03-stem"
+        );
     }
 
     #[test]
