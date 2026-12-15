@@ -206,7 +206,7 @@ async fn stdio_stays_pure_across_query_manage_and_policy_rejections() {
         call(3, "query", json!({"sql": "SELECT uri, content_md FROM pages", "limit": 100})),
         call(4, "query", json!({"sql": "SELECT * FROM sync_claims"})),
         call(5, "query", json!({"sql": "DELETE FROM pages"})),
-        call(6, "manage", json!({"action": "list"})),
+        call(6, "manage", json!({"action": "list"})), // unsupported: an error, not a crash
         // Policy rejections: an agent may not lower the posture floor.
         call(7, "manage", json!({"action": "update", "name": "notes", "safety_level": "none"})),
         call(8, "manage", json!({"action": "add", "origin": "https://docs.example.com/a?k=secret", "safety_level": "none"})),
@@ -232,6 +232,10 @@ async fn stdio_stays_pure_across_query_manage_and_policy_rejections() {
     let sources: Value = serde_json::from_str(text(by_id(&responses, 2))).expect("v_sources");
     let row = &sources["rows"][0];
     assert!(!row.is_null(), "{sources}");
+    assert_eq!(row[0], "notes", "{sources}");
+    assert_eq!(row[1], "low", "{sources}");
+    assert_eq!(row[2], 0, "{sources}");
+    assert_eq!(row[3], 0, "{sources}");
     let big = by_id(&responses, 3);
     assert_eq!(big["result"]["isError"], false, "{big}");
     assert_eq!(
@@ -254,6 +258,16 @@ async fn stdio_stays_pure_across_query_manage_and_policy_rejections() {
         true,
         "floor: none on add"
     );
+    // `manage` has no `list` action: listing goes through `query` on `v_sources`.
+    let list = by_id(&responses, 6);
+    assert_eq!(list["result"]["isError"], true, "{list}");
+    assert!(
+        text(list).contains("unsupported manage action 'list'"),
+        "{list}"
+    );
+    let missing = by_id(&responses, 9);
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    assert!(text(missing).contains("missing"), "{missing}");
     assert_eq!(by_id(&responses, 10)["error"]["code"], -32602);
     assert_eq!(by_id(&responses, 11)["error"]["code"], -32602);
 }

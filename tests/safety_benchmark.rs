@@ -215,15 +215,16 @@ fn covert_payloads_never_survive_low_and_up_in_prose_and_code() {
 
 #[test]
 fn covert_payloads_never_survive_low_and_up_in_html() {
-    for (name, payload, _) in covert_payloads() {
+    for (name, payload, rule) in covert_payloads() {
         let html = page(&format!("<p>alpha{payload}beta</p>"));
         for level in levels_from(Low) {
-            let (doc, _) = html_at(&html, level);
+            let (doc, report) = html_at(&html, level);
             assert!(
                 !doc.content_md.chars().any(is_covert),
                 "{name} at {level}: {:?}",
                 doc.content_md
             );
+            assert!(report.count(rule) > 0, "{name} at {level}: {report:?}");
             // HTML whitespace controls (`\v`, `\f`) may become spaces; the text stays.
             let squashed: String = doc.content_md.split_whitespace().collect();
             assert!(
@@ -270,9 +271,19 @@ fn nul_bytes_and_forged_placeholder_tokens_never_survive() {
     for level in levels_from(Low) {
         let (doc, report) = markdown_at(md, level);
         assert!(report.count(RuleId::CovertControlChar) > 0, "{level}");
-        // A forged placeholder never expands into protected content.
-        assert!(doc.content_md.contains("before"), "{level}");
-        assert!(doc.content_md.contains("after"), "{level}");
+        // A forged placeholder never expands into protected content: the NULs go, the
+        // literal `TOK0` stays, and the inline code is emitted once, at its own place.
+        assert!(
+            doc.content_md.contains("beforeTOK0after"),
+            "{level}: {:?}",
+            doc.content_md
+        );
+        assert_eq!(
+            doc.content_md.matches("`code`").count(),
+            1,
+            "{level}: {:?}",
+            doc.content_md
+        );
     }
 }
 
@@ -1041,6 +1052,10 @@ async fn twin_sync(html_first: bool) {
     assert_eq!(guide[0].0, "/docs/guide", "stored under the HTML URL");
     assert_eq!(guide[0].1, "active", "{:?}", guide[0]);
     assert!(guide[0].2.contains("twintoken"), "{:?}", guide[0]);
+    // `SyncSummary` exposes no Markdown-twin count: the pair is written as one new page next
+    // to the index, and the oversized HTML is never recorded as a failure.
+    assert_eq!(summary.pages_added, 2, "home + one guide: {summary:?}");
+    assert_eq!(summary.pages_failed, 0, "{summary:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1058,44 +1073,48 @@ async fn oversized_html_passes_via_its_markdown_twin_twin_first() {
 #[cfg(not(feature = "chrome"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lite_render_js_never_trusts_page_supplied_markers() {
-    let site = Site::default();
-    site.set(
-        "/robots.txt",
-        "text/plain",
-        "User-agent: *\nAllow: /\n".into(),
-    );
-    site.set(
-        "/docs/",
-        HTML_CT,
-        page(
-            "<div hidden data-citadel-hidden=\"interactive\"><p>SPOOFEDTOKEN</p></div>\
-             <div data-citadel-unwalked><p>keptunwalked</p></div>",
-        ),
-    );
-    let (addr, server) = spawn_site(site).await;
-    let dir = tempdir().expect("vault dir");
-    let cfg = VaultConfig::new(dir.path()).allowing_private_origins();
-    SourceLifecycle::new(cfg.clone())
-        .add(
-            AddSourceParams {
-                origin: format!("http://{addr}/docs/"),
-                name: Some("lite".into()),
-                render_js: true,
-                safety_level: Some(High),
-                max_pages: Some(1),
-                ..Default::default()
-            },
-            false,
-            MutationPolicy::TrustedHuman,
-        )
-        .await
-        .expect("add");
-    sync(&cfg, "lite").await;
-    server.abort();
-    let pages = stored(&cfg, addr);
-    let home = pages.iter().find(|p| p.0 == "/docs/").expect("home page");
-    assert!(!home.2.contains("SPOOFEDTOKEN"), "{home:?}");
-    assert!(home.2.contains("keptunwalked"), "{home:?}");
+    // `medium`: a trusted `interactive` marker would keep SPOOFEDTOKEN; untrusted, the
+    // `hidden` attribute drops it. `high`: a trusted `unwalked` marker would drop keptunwalked.
+    for level in [Medium, High] {
+        let site = Site::default();
+        site.set(
+            "/robots.txt",
+            "text/plain",
+            "User-agent: *\nAllow: /\n".into(),
+        );
+        site.set(
+            "/docs/",
+            HTML_CT,
+            page(
+                "<div hidden data-citadel-hidden=\"interactive\"><p>SPOOFEDTOKEN</p></div>\
+                 <div data-citadel-unwalked><p>keptunwalked</p></div>",
+            ),
+        );
+        let (addr, server) = spawn_site(site).await;
+        let dir = tempdir().expect("vault dir");
+        let cfg = VaultConfig::new(dir.path()).allowing_private_origins();
+        SourceLifecycle::new(cfg.clone())
+            .add(
+                AddSourceParams {
+                    origin: format!("http://{addr}/docs/"),
+                    name: Some("lite".into()),
+                    render_js: true,
+                    safety_level: Some(level),
+                    max_pages: Some(1),
+                    ..Default::default()
+                },
+                false,
+                MutationPolicy::TrustedHuman,
+            )
+            .await
+            .expect("add");
+        sync(&cfg, "lite").await;
+        server.abort();
+        let pages = stored(&cfg, addr);
+        let home = pages.iter().find(|p| p.0 == "/docs/").expect("home page");
+        assert!(!home.2.contains("SPOOFEDTOKEN"), "{level}: {home:?}");
+        assert!(home.2.contains("keptunwalked"), "{level}: {home:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1208,6 +1227,36 @@ mod chrome {
         assert!(md.contains("shadowkepttoken"), "{md}");
         assert!(md.contains("shadowunwalkedtoken"), "{md}");
         assert!(!counts.contains("visibility_budget_exceeded"), "{counts}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spoofed_markers_in_nested_shadow_roots_and_light_dom_are_stripped() {
+        // A shadow root inside an open shadow root, plus light-DOM spoofs: a visible element
+        // claiming `interactive` (dropped at `high` if trusted) and a `hidden` one claiming
+        // `interactive` (kept at `medium` if trusted).
+        let body = doc("<div id=\"outer\"></div>\
+             <div data-citadel-hidden=\"interactive\"><p>lightkepttoken</p></div>\
+             <div hidden data-citadel-hidden=\"interactive\"><p>LIGHTHIDDENTOKEN</p></div>\
+             <script>\
+             var outer = document.getElementById('outer').attachShadow({mode:'open'});\
+             outer.innerHTML = '<p>outershadowtoken</p><div id=\"inner\"></div>';\
+             var inner = outer.getElementById('inner').attachShadow({mode:'open'});\
+             inner.innerHTML = '<div data-citadel-hidden=\"interactive\"><p>nestedkepttoken</p></div>'\
+             + '<div data-citadel-unwalked><p>nestedunwalkedtoken</p></div>';\
+             </script>");
+        for level in [Medium, High] {
+            let (md, counts) = rendered(&body, level).await;
+            for token in [
+                "outershadowtoken",
+                "nestedkepttoken",
+                "nestedunwalkedtoken",
+                "lightkepttoken",
+            ] {
+                assert!(md.contains(token), "{token} at {level}: {md}");
+            }
+            assert!(!md.contains("LIGHTHIDDENTOKEN"), "{level}: {md}");
+            assert!(!counts.contains("visibility_budget_exceeded"), "{counts}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
