@@ -15,7 +15,8 @@ Local knowledge vault and MCP server for web documentation sites and local Markd
 
 - **Unified ingestion:** Crawl `http(s)://` docs sites (`spider`, `sitemap.xml`, `llms.txt`, optional headless Chromium) and watch local Markdown folders with incremental SHA-256 diffing and `stale`/`error` tracking.
 - **SQLite + FTS5 search:** Single-file WAL database with heading-level sections (`H1`–`H3`), breadcrumbs, FTS5 tables (`pages_fts`, `sections_fts`), and query views (`v_sources`, `v_recent_changes`).
-- **Hardened 2-tool MCP server:** Exposes `query` (strictly read-only SQLite authorizer, 5s timeout, row/byte caps) and `manage` (Private-origin-guarded URL and canonicalized path validation) over Streamable HTTP (`/mcp`) or `stdio`.
+- **Hardened 2-tool MCP server:** Exposes `query` (strictly read-only SQLite authorizer, 5s timeout, row/byte caps) and `manage` (Private-origin-guarded URL and canonicalized path validation) over Streamable HTTP (`/mcp`) or `stdio`. `query` results carry an untrusted-data notice, and `manage` can never lower a Source's safety level.
+- **LLM-safe content:** Every Sync sanitizes content before storing it, stripping hidden HTML, invisible Unicode, ANSI escapes, `javascript:` links and image-exfiltration URLs according to the Source's safety level: `none` < `low` (local default) < `medium` (web default) < `high`; `citadel inspect` shows what a level strips. Details: [Docs/NewFeatures/llm-safe-markdown.md](Docs/NewFeatures/llm-safe-markdown.md).
 - **Self-contained runtime:** Single Rust binary with bundled SQLite and `rust-embed` offline Web UI (Sources, Knowledge Browser, Changes & Health, SQL Explorer).
 
 ## Web UI
@@ -30,7 +31,7 @@ Launch the embedded offline Web UI with `citadel ui` (or open `http://127.0.0.1:
         <img src="Docs/assets/screenshots/sources-light.png" alt="Citadel Sources view showing KPI cards and indexed web and local sources">
       </picture>
       <br />
-      <strong>Sources</strong> — Track web docs and local Markdown folders, page counts, word totals, and one-click Syncs.
+      <strong>Sources</strong> — Track web docs and local Markdown folders, page counts, word totals, safety levels, and one-click Syncs.
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -103,7 +104,7 @@ Every [GitHub Release](https://github.com/mberetvas/citadel/releases) ships a `c
 
 ```bash
 V=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/mberetvas/citadel/releases/latest)
-V=${V##*/}                # latest release tag, e.g. v0.8.0 (or set one yourself)
+V=${V##*/}                # latest release tag, e.g. v0.9.0 (or set one yourself)
 T=aarch64-apple-darwin    # your target, from the list above
 curl -LO https://github.com/mberetvas/citadel/releases/download/$V/citadel-$V-$T.tar.gz
 curl -LO https://github.com/mberetvas/citadel/releases/download/$V/checksums.sha256
@@ -113,6 +114,14 @@ tar xzf citadel-$V-$T.tar.gz && install -m 755 citadel ~/.local/bin/
 ```
 
 Make sure `~/.local/bin` is on your `$PATH` (on macOS it is not by default: add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`). After that, `citadel update` keeps it current. On macOS, a binary downloaded through a **browser** is quarantined by Gatekeeper (the release is not notarized); clear it once with `xattr -d com.apple.quarantine citadel`. Downloads via `curl`, `cargo install`, and `citadel update` are not affected.
+
+### Upgrading to 0.9.0
+
+- The first 0.9.0 run migrates `vault.db` to schema v1. Existing web Sources move to the `medium` safety level, local ones to `low`.
+- Stored pages are re-sanitized offline at startup. Hidden HTML goes at each web Source's next Sync, because that needs the fetched HTML, so agents may then see less text on pages that hid content with CSS.
+- The Web UI now sends a strict Content Security Policy.
+- Refresh installed agent skills with `citadel skill install --force` (`citadel update` reminds you); otherwise agents keep the old skill text.
+- Rolling back to 0.8.x still works, but pages it Syncs are stored unsanitized and new web Sources it adds start at `low`, not `medium`. 0.9.0 re-sanitizes them when it runs again.
 
 ### Windows
 
@@ -178,7 +187,9 @@ In the container, run the same commands through `make exec`, for example `make e
 `citadel` exposes two MCP tools:
 
 - **`query`**: Execute a single read-only SQLite/FTS5 `SELECT` statement against the vault (`v_sources`, `pages`, `sections`, `pages_fts`, `sections_fts`, `v_recent_changes`) with `SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, authorizer allowlist, 5-second timeout, and row/byte caps.
-- **`manage`**: Register, update, sync, or remove sources (`add`, `update`, `sync`, `remove`) with directory canonicalization on local paths. Every entry point (CLI, UI, MCP, daemon) refuses Private origins (loopback, private network, link-local, CGNAT, `localhost`); set `CITADEL_ALLOW_PRIVATE_ORIGINS=1` to index intranet or `localhost` docs.
+- **`manage`**: Register, update, sync, or remove sources (`add`, `update`, `sync`, `remove`) with directory canonicalization on local paths. Every entry point (CLI, UI, MCP, daemon) refuses Private origins (loopback, private network, link-local, CGNAT, `localhost`); set `CITADEL_ALLOW_PRIVATE_ORIGINS=1` to index intranet or `localhost` docs. An agent cannot use `manage` to lower a Source's `safety_level` or turn off `render_js` on a `medium`/`high` Source; those changes are refused with `policy rejected (<reason code>)`.
+
+To give agents search only, hide and refuse `manage` with `citadel mcp --read-only`, `citadel serve --mcp-read-only`, or `CITADEL_MCP_READ_ONLY=1`.
 
 `citadel setup` (see [Agent Skill Installation](#agent-skill-installation)) writes these entries for Claude, Antigravity, and Codex. Use the snippets below for other clients or to configure by hand.
 
@@ -208,6 +219,8 @@ Point Antigravity or any Streamable HTTP MCP client to the endpoint below. Claud
   }
 }
 ```
+
+Read-only variant (no `manage` tool): use `"args": ["mcp", "--read-only"]`.
 
 ### Container `stdio` (`docker exec -i citadel citadel mcp`)
 
@@ -260,15 +273,17 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 
 | Command | Description |
 |---|---|
-| `citadel add <URL_OR_PATH> [--name SLUG] [OPTIONS]` | Register and sync a documentation URL or local Markdown directory. Options: `--tags`, `--interval` (e.g. `24h`, `30m`; `0` turns off scheduled Syncs), `--max-pages`, `--max-depth`, `--include`/`--exclude` (glob or prefix), `--render-js` (headless Chrome), `--no-sync`. |
-| `citadel list [--json] [--totals]` | List configured sources, page counts, health status, and the storage size of each source (`SIZE` column, an estimate in B/KB/MB/GB), with a total line under the table: `Sources: 412.0 MB · database file: 530.4 MB`. `--json` adds `size_bytes` per source; `--totals` prints only the total line (`--totals --json`: `sources_bytes`, `database_file_bytes`). |
-| `citadel show <NAME> [--json]` | Inspect source details, size breakdown (page text, sections, search index, last changes), recent sync runs, and stale/error pages. |
+| `citadel add <URL_OR_PATH> [--name SLUG] [OPTIONS]` | Register and sync a documentation URL or local Markdown directory. Options: `--tags`, `--interval` (e.g. `24h`, `30m`; `0` turns off scheduled Syncs), `--max-pages`, `--max-depth`, `--include`/`--exclude` (glob or prefix), `--render-js` (headless Chrome), `--safety-level` (`none`/`low`/`medium`/`high`; default `low` for local, `medium` for web), `--no-sync`. |
+| `citadel edit <NAME> [OPTIONS]` | Change a Source: `--safety-level`, `--tags`/`--clear-tags`, `--max-pages`, `--max-depth`, `--render-js <true\|false>`, `--include`/`--clear-include`, `--exclude`/`--clear-exclude`, `--interval`, `--sync`. Raising the safety level re-sanitizes stored pages offline; lowering it needs a Sync to restore stripped content. |
+| `citadel inspect <FILE\|-> [--as html\|md] [--safety-level L]` | Dry-run the sanitizer on a local file or stdin (default level `high`) and print each snippet a rule would strip. Writes and fetches nothing. |
+| `citadel list [--json] [--totals]` | List configured sources, page counts, health status, safety level (`SAFETY`), pages with stripped content (`STRIPS`), and the storage size of each source (`SIZE` column, an estimate in B/KB/MB/GB), with a total line under the table: `Sources: 412.0 MB · database file: 530.4 MB`. `--json` adds `size_bytes` per source; `--totals` prints only the total line (`--totals --json`: `sources_bytes`, `database_file_bytes`). |
+| `citadel show <NAME> [--json]` | Inspect source details, safety level (pages pending re-sanitization, pages with strips), size breakdown (page text, sections, search index, last changes), recent sync runs, and stale/error pages. |
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
 | `citadel ui [--port PORT] [--no-open]` | Launch the embedded local Web UI server on `127.0.0.1` (default port 4317; falls back to a free port if 4317 is taken). |
-| `citadel serve [--bind ADDR]` | Run the all-in-one server (daemon + Web UI + MCP Streamable HTTP on `/mcp`); default bind `0.0.0.0:4317` (also respects `CITADEL_BIND`). |
-| `citadel mcp` | Run the MCP server over `stdio` (newline-delimited JSON-RPC 2.0). |
+| `citadel serve [--bind ADDR] [--mcp-read-only]` | Run the all-in-one server (daemon + Web UI + MCP Streamable HTTP on `/mcp`); default bind `0.0.0.0:4317` (also respects `CITADEL_BIND`). |
+| `citadel mcp [--read-only]` | Run the MCP server over `stdio` (newline-delimited JSON-RPC 2.0); `--read-only` hides and refuses `manage`. |
 | `citadel daemon <start [--foreground]\|stop\|status\|install\|uninstall>` | Manage the background scheduler/watcher and OS service registration. |
 | `citadel doctor [--json]` | Read-only health report: versions, what is running, and where the skill and MCP entry are set up. Exits 1 if a check fails. |
 | `citadel skill install [--global [--target T] \| --path DIR] [--force]` | Install the embedded agent router `SKILL.md`. |
