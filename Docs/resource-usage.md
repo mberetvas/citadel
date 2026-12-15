@@ -120,6 +120,18 @@ Two shorter runs (100 calls each) gave the same footprint (7.6–7.7 MB) and med
 
 `citadel serve` (daemon, UI and MCP endpoint in one process) was not measured.
 
+### 8. Content safety check (0.9.0, before/after on a local fixture)
+
+Measured 2026-12-15 on the same M1 Pro, macOS 27.2.1, with release builds of `0.8.0` at the pre-feature commit `d9039bf` and of `0.9.0`. The site was a loopback fixture (two sections of 500 generated docs pages of about 12 KB of HTML each, every page carrying an HTML comment, a `display:none` block, a zero-width character and a `javascript:` link), not dlthub, so these numbers compare the two builds and not the rows above. Foreground daemon on a scratch vault; single runs.
+
+| Scenario | 0.8.0 | 0.9.0 |
+|---|---|---|
+| Sync of 500 pages (web Source at its default level) | 52 s; footprint median 19 MB, peak 40 MB; 1.4 CPU-s | 52 s; footprint median 20 MB, peak 40 MB; 1.4 CPU-s |
+| Offline replay of 500 stored pages (daemon start / `citadel edit --safety-level high`) | — | under 1 s; peak footprint 8.8 MB in both |
+| Idle, 1,000 pages, 2–12 min after the last Sync | footprint 9.7 MB, RSS 57.6 MB | footprint 10.0 MB, RSS 57.2 MB |
+
+Sanitization did not change the Sync's peak footprint, and replay peaks far below a Sync. Idle RSS stayed at about 57 MB in both builds with nothing compressed (no memory pressure), above the SPEC's ~25 MB budget; the footprint settled at 10 MB.
+
 ## Notes and limits
 
 - **Sync time depends on the network.** Citadel spends most of a Sync waiting on HTTP, so a 64 s Sync used only about 6.7 s of CPU. A slower site or network takes longer but does not use much more CPU.
