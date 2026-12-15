@@ -393,26 +393,53 @@ mod tests {
     }
 
     #[test]
-    fn v_sources_pending_literal_matches_the_sanitizer_version() {
-        let marker = "p.sanitizer_version < ";
-        let occurrences: Vec<&str> = SCHEMA_SQL
-            .match_indices(marker)
-            .map(|(i, _)| &SCHEMA_SQL[i + marker.len()..])
-            .collect();
-        assert_eq!(
-            occurrences.len(),
-            1,
-            "expected one `{marker}` in schema.sql"
-        );
-        let literal: String = occurrences[0]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        assert_eq!(
-            literal.parse::<u32>().expect("numeric literal"),
-            crate::ingest::SANITIZER_VERSION,
-            "bump the v_sources literal (and the schema version) with SANITIZER_VERSION"
-        );
+    fn v_sources_pending_matches_the_safety_stamp() {
+        use crate::ingest::safety::stamp::tests::{all_stamps, KINDS, LEVELS};
+        let dir = tempdir().expect("tempdir");
+        let conn = open_rw_db(&dir.path().join("vault.db")).expect("vault");
+        let stamps = all_stamps();
+        let mut source_id = 0_i64;
+        for level in LEVELS {
+            for kind in KINDS {
+                source_id += 1;
+                conn.execute(
+                    "INSERT INTO sources (id, name, kind, origin, safety_level)
+                     VALUES (?1, ?2, ?3, ?2, ?4)",
+                    rusqlite::params![source_id, format!("s{source_id}"), kind.as_str(), level],
+                )
+                .expect("source");
+                for (i, stamp) in stamps.iter().enumerate() {
+                    conn.execute(
+                        "INSERT INTO pages (source_id, uri, title, content_md, content_hash,
+                                            word_count, applied_md_level, applied_html_level,
+                                            sanitizer_version)
+                         VALUES (?1, ?2, '', 'x', 'h', 1, ?3, ?4, ?5)",
+                        rusqlite::params![
+                            source_id,
+                            format!("p{i}"),
+                            stamp.md,
+                            stamp.html,
+                            stamp.version
+                        ],
+                    )
+                    .expect("page");
+                }
+                let expected = stamps.iter().filter(|s| s.pending(level, kind)).count();
+                let counted: i64 = conn
+                    .query_row(
+                        "SELECT pending_resync_pages FROM v_sources WHERE id = ?1",
+                        [source_id],
+                        |row| row.get(0),
+                    )
+                    .expect("v_sources");
+                assert_eq!(
+                    usize::try_from(counted).expect("count"),
+                    expected,
+                    "v_sources disagrees with SafetyStamp::pending at {level}/{kind:?}: \
+                     keep schema.sql (and its SANITIZER_VERSION literal) in step"
+                );
+            }
+        }
     }
 
     #[test]

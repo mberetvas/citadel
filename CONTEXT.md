@@ -36,8 +36,12 @@ _Avoid_: security settings, trust profile
 One construct sanitization removed or defanged on a Page (a hidden element, covert characters, a dangerous link), counted per rule. The removed text itself is never stored.
 _Avoid_: redaction, block, filter hit
 
+**Safety stamp**:
+What a Page's stored text was last sanitized under: the Safety level of the Markdown stage, of the HTML stage (web Pages only), and the sanitizer version. Every write records it; the sanitizer version only counts above `none`, where something is sanitized.
+_Avoid_: applied levels, safety columns
+
 **Pending page**:
-A Page with content whose stored text was sanitized under another Safety level, or by an older sanitizer, than its Source now asks for. It stays readable as stored until an Offline replay or a Sync updates it.
+A Page with content whose Safety stamp differs from what its Source now asks for: another Safety level, a web Page with no HTML level, or an older sanitizer. It stays readable as stored until an Offline replay or a Sync updates it.
 _Avoid_: dirty page, unsanitized page
 
 **Offline replay**:

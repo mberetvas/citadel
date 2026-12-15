@@ -248,8 +248,8 @@ fn finish(
 /// and, after a failed Sync, every stored page. Whether the Sync succeeded or not; a failed
 /// sweep is logged and never replaces the Sync's own outcome.
 fn sweep(source: &SourceRecord, conn: &Connection, guard: &ClaimGuard) {
-    let swept = replay::has_pending(conn, source).and_then(|pending| {
-        if pending {
+    let swept = replay::has_replayable(conn, source).and_then(|replayable| {
+        if replayable {
             replay::resanitize_stored_with_claim(conn, source, guard, None)
         } else {
             Ok(0)

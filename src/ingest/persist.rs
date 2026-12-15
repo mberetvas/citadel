@@ -14,7 +14,7 @@ use crate::error::{Result, VaultError};
 use crate::ingest::normalize::{normalize_and_sanitize, unified_diff, NormalizedDocument};
 use crate::ingest::safety::{
     diff_contains_disallowed_content, sanitize_covert_chars, SafetyLevel, SafetyPolicy,
-    SafetyReport, SANITIZER_VERSION,
+    SafetyReport, SafetyStamp,
 };
 use crate::ingest::sections::{split_sections, SectionChunk};
 use crate::ingest::SourceKind;
@@ -125,39 +125,24 @@ struct Target {
 }
 
 impl Target {
-    /// `applied_html_level` for a page this Sync writes: web pages pass Stage A, local ones
-    /// have no HTML stage.
-    fn html(&self) -> Option<SafetyLevel> {
-        match self.kind {
-            SourceKind::Web => Some(self.level),
-            SourceKind::Local => None,
-        }
+    /// The stamp a page this Sync writes carries.
+    fn stamp(&self) -> SafetyStamp {
+        SafetyStamp::for_sync(self.level, self.kind)
     }
 }
 
 /// The safety columns of a stored page.
 struct StoredSafety {
-    md: SafetyLevel,
-    html: Option<SafetyLevel>,
-    version: u32,
+    stamp: SafetyStamp,
     stripped: u64,
 }
 
 impl StoredSafety {
     fn read(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
         Ok(Self {
-            md: row.get(first)?,
-            html: row.get(first + 1)?,
-            version: row.get(first + 2)?,
+            stamp: SafetyStamp::read(row, first)?,
             stripped: u64::try_from(row.get::<_, i64>(first + 3)?).unwrap_or(0),
         })
-    }
-
-    /// Whether `target` sanitizes more than this page was: a higher level, or a newer rule set.
-    fn tightened_by(&self, target: &Target) -> bool {
-        self.md < target.level
-            || self.html.is_some_and(|html| html < target.level)
-            || self.version < SANITIZER_VERSION
     }
 }
 
@@ -333,20 +318,20 @@ fn write_failed(
                  WHERE id = ?1",
                 params![page_id, http_status, error_message],
             )?;
-            let tightened = stored.md < target.level || stored.version < SANITIZER_VERSION;
-            if tightened && !content_md.is_empty() {
+            if stored.stamp.replayable(target.level) && !content_md.is_empty() {
                 rescrub_kept_content(
                     tx,
                     source_id,
                     page_id,
                     target.level,
-                    stored.md,
+                    stored.stamp,
                     &title,
                     &content_md,
                 )?;
             }
         }
         None if insert_if_missing => {
+            let stamp = target.stamp();
             tx.execute(
                 "INSERT INTO pages (
                      source_id, uri, title, content_md, content_hash, word_count,
@@ -358,9 +343,9 @@ fn write_failed(
                     uri,
                     http_status,
                     error_message,
-                    target.level,
-                    target.html(),
-                    SANITIZER_VERSION,
+                    stamp.md,
+                    stamp.html,
+                    stamp.version,
                 ],
             )?;
         }
@@ -369,24 +354,25 @@ fn write_failed(
     Ok(())
 }
 
-/// Run Stage B over a page's stored content (no size ceiling: it is already stored) at the
-/// effective level, the higher of `applied_md` and `level`, re-splitting its sections when the
-/// content changed and refreshing `pages.title` (and so `pages_fts`) when only the title
-/// changed. Stamps `applied_md_level` to that effective level at `SANITIZER_VERSION`, so the
-/// stamp never claims rules that did not run (a page stamped `high` by an older sanitizer and
-/// replayed after a lowering runs the current `high` rules); `applied_html_level` stays: no
-/// HTML was read. Never inserts a `page_revisions` row or touches `last_changed_at`; a stored diff showing what the
-/// policy strips is overwritten in place.
+/// Run Stage B over a page's stored content (no size ceiling: it is already stored) under the
+/// stamp [`SafetyStamp::after_replay`] gives `stored` toward `level`, re-splitting its sections
+/// when the content changed and refreshing `pages.title` (and so `pages_fts`) when only the
+/// title changed, then write that stamp's Markdown level and version. The stamp never claims
+/// rules that did not run (a page stamped `high` by an older sanitizer and replayed after a
+/// lowering runs the current `high` rules); `applied_html_level` stays: no HTML was read.
+/// Never inserts a `page_revisions` row or touches `last_changed_at`; a stored diff showing
+/// what the policy strips is overwritten in place.
 pub(crate) fn rescrub_kept_content(
     tx: &Transaction<'_>,
     source_id: i64,
     page_id: i64,
     level: SafetyLevel,
-    applied_md: SafetyLevel,
+    stored: SafetyStamp,
     title: &str,
     content_md: &str,
 ) -> Result<()> {
-    let policy = applied_md.max(level).policy();
+    let stamp = stored.after_replay(level);
+    let policy = stamp.md.policy();
     let mut report = SafetyReport::default();
     let doc = normalize_and_sanitize(content_md, title, &policy, &mut report);
     if doc.content_md != content_md || doc.title != title {
@@ -414,8 +400,8 @@ pub(crate) fn rescrub_kept_content(
          WHERE id = ?1",
         params![
             page_id,
-            policy.level,
-            SANITIZER_VERSION,
+            stamp.md,
+            stamp.version,
             sql_i64(report.stripped_count),
             rule_counts_json(&report)?,
         ],
@@ -474,6 +460,7 @@ fn write_ready(
         .optional()?;
 
     let Some((page_id, old_hash, old_content_md, old_status, old_title, stored)) = existing else {
+        let stamp = target.stamp();
         tx.execute(
             "INSERT INTO pages (
                  source_id, uri, title, content_md, content_hash, word_count,
@@ -490,9 +477,9 @@ fn write_ready(
                 etag,
                 last_modified,
                 http_status,
-                target.level,
-                target.html(),
-                SANITIZER_VERSION,
+                stamp.md,
+                stamp.html,
+                stamp.version,
                 sql_i64(report.stripped_count),
                 rule_counts_json(report)?,
             ],
@@ -537,9 +524,7 @@ fn write_ready(
         return Ok(());
     }
 
-    let unchanged_policy = stored.md == target.level
-        && stored.html == target.html()
-        && stored.version == SANITIZER_VERSION;
+    let unchanged_policy = stored.stamp.matches(target.level, target.kind);
     if unchanged_policy && stored.stripped == 0 && report.stripped_count > 0 {
         summary.new_safety_signals += 1;
         tracing::warn!(
@@ -549,7 +534,7 @@ fn write_ready(
             "page now holds content its safety policy strips"
         );
     }
-    let tightened = stored.tightened_by(target);
+    let tightened = stored.stamp.tightened(target.level);
     let content_changed = old_hash != doc.content_hash;
 
     if content_changed {
@@ -671,6 +656,7 @@ fn stamp_safety(
     target: &Target,
     report: &SafetyReport,
 ) -> Result<()> {
+    let stamp = target.stamp();
     tx.execute(
         "UPDATE pages
          SET applied_md_level = ?2, applied_html_level = ?3, sanitizer_version = ?4,
@@ -681,9 +667,9 @@ fn stamp_safety(
                 OR safety_rule_counts IS NOT ?6)",
         params![
             page_id,
-            target.level,
-            target.html(),
-            SANITIZER_VERSION,
+            stamp.md,
+            stamp.html,
+            stamp.version,
             sql_i64(report.stripped_count),
             rule_counts_json(report)?,
         ],
@@ -1275,7 +1261,11 @@ mod tests {
             1,
             page_id,
             SafetyLevel::Low,
-            SafetyLevel::High,
+            crate::ingest::safety::SafetyStamp {
+                md: SafetyLevel::High,
+                html: Some(SafetyLevel::High),
+                version: SANITIZER_VERSION - 1,
+            },
             &title,
             &content_md,
         )

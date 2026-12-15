@@ -7,6 +7,7 @@
 pub mod covert;
 pub mod html;
 pub mod markdown;
+pub mod stamp;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -22,6 +23,7 @@ use super::SourceKind;
 
 pub use covert::sanitize_covert_chars;
 pub use markdown::{diff_contains_disallowed_content, sanitize_markdown_body};
+pub use stamp::SafetyStamp;
 
 /// Version of the Stage B (Markdown) rule set. Bump it, with a schema migration that recreates
 /// `v_sources`, whenever a Markdown rule changes so stored pages are detected as drifted.
