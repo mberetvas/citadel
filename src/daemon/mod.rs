@@ -16,9 +16,10 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::VaultConfig;
+use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
 use crate::ingest::{self, local::canonicalize_local_dir, SourceKind, SourceRecord, SyncSummary};
-use crate::sources::{SourceLifecycle, SyncOutcome};
+use crate::sources::{with_background_replay, SourceLifecycle, SyncOutcome};
 
 use info::{DaemonInfo, DaemonInfoGuard};
 
@@ -185,18 +186,31 @@ pub async fn run_daemon_foreground(config: VaultConfig) -> Result<()> {
         signal_cancel.cancel();
     });
 
-    let scheduler_cfg = config.clone();
-    let scheduler_cancel = cancel.clone();
-    let watcher_cfg = config;
-    let watcher_cancel = cancel.clone();
-
-    let (sched_res, watch_res) = tokio::join!(
-        run_scheduler(scheduler_cfg, scheduler_cancel),
-        run_watcher(watcher_cfg, watcher_cancel),
-    );
-
+    let res = run_daemon_until(config, cancel.clone()).await;
     cancel.cancel();
     signal_task.abort();
+    res
+}
+
+/// Run the daemon's tasks until `cancel`: open (and migrate) `vault.db` first, then the
+/// one-pass background safety replay next to the scheduler and the folder watcher. The
+/// replay is cancelled with them and joined for at most 2 s.
+pub async fn run_daemon_until(config: VaultConfig, cancel: CancellationToken) -> Result<()> {
+    let db_config = config.clone();
+    tokio::task::spawn_blocking(move || {
+        db_config.ensure_data_dir()?;
+        open_rw_db(&db_config.db_path()).map(drop)
+    })
+    .await
+    .map_err(|err| VaultError::Other(format!("vault open task failed: {err}")))??;
+
+    let tasks = async {
+        tokio::join!(
+            run_scheduler(config.clone(), cancel.clone()),
+            run_watcher(config.clone(), cancel.clone()),
+        )
+    };
+    let (sched_res, watch_res) = with_background_replay(&config, &cancel, tasks).await;
 
     sched_res?;
     watch_res?;
@@ -353,16 +367,31 @@ async fn scheduled_sync(
     }
 }
 
+/// Log a finished Sync with its safety fields: `INFO`, or `WARN` when the Origin served new
+/// content the policy strips (`new_safety_signals > 0`). The level logged is the one the
+/// Sync ran at (`summary.safety_level`), never a caller's possibly stale Source snapshot.
 fn log_sync_summary(summary: &SyncSummary, message: &str) {
-    tracing::info!(
-        source = %summary.source_name,
-        added = summary.pages_added,
-        updated = summary.pages_updated,
-        unchanged = summary.pages_unchanged,
-        stale = summary.pages_stale,
-        failed = summary.pages_failed,
-        "{message}"
-    );
+    macro_rules! summary_event {
+        ($log:ident) => {
+            tracing::$log!(
+                source = %summary.source_name,
+                added = summary.pages_added,
+                updated = summary.pages_updated,
+                unchanged = summary.pages_unchanged,
+                stale = summary.pages_stale,
+                failed = summary.pages_failed,
+                safety_level = summary.safety_level.as_str(),
+                pages_with_strips = summary.pages_with_strips,
+                new_safety_signals = summary.new_safety_signals,
+                "{message}"
+            )
+        };
+    }
+    if summary.new_safety_signals > 0 {
+        summary_event!(warn);
+    } else {
+        summary_event!(info);
+    }
     for line in sync_warning_lines(summary) {
         tracing::warn!("{line}");
     }
@@ -728,6 +757,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add should succeed");
@@ -831,6 +861,7 @@ mod tests {
                     ..Default::default()
                 },
                 false,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("register");
@@ -898,6 +929,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add");
@@ -950,5 +982,140 @@ mod tests {
             body.contains("Changed while busy"),
             "follow-up sync ran: {body}"
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod safety_tests {
+    use std::time::Duration;
+
+    use tempfile::tempdir;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::ingest::SafetyLevel;
+    use crate::mcp::safety_tests::Captured;
+    use crate::sources::{AddSourceParams, MutationPolicy, SourceLifecycle};
+
+    /// A vault whose one local Source `notes` has a stored page behind its level.
+    pub(crate) async fn vault_with_pending_page(
+    ) -> (tempfile::TempDir, tempfile::TempDir, VaultConfig) {
+        let vault = tempdir().expect("vault tempdir");
+        let docs = tempdir().expect("docs tempdir");
+        std::fs::write(docs.path().join("a.md"), "# A\n\nAlpha <span>x</span>.\n").expect("write");
+        let config = VaultConfig::new(vault.path());
+        SourceLifecycle::new(config.clone())
+            .add(
+                AddSourceParams {
+                    origin: docs.path().to_string_lossy().into_owned(),
+                    name: Some("notes".into()),
+                    safety_level: Some(SafetyLevel::Low),
+                    ..Default::default()
+                },
+                true,
+                MutationPolicy::TrustedHuman,
+            )
+            .await
+            .expect("add notes");
+        let conn = crate::db::open_rw_db(&config.db_path()).expect("db");
+        conn.execute("UPDATE sources SET safety_level = 'high'", [])
+            .expect("raise level behind the pages' back");
+        assert_eq!(pending(&config), 1);
+        (vault, docs, config)
+    }
+
+    pub(crate) fn pending(config: &VaultConfig) -> i64 {
+        crate::ingest::show_source(config, "notes")
+            .expect("show notes")
+            .source
+            .pending_resync_pages
+    }
+
+    pub(crate) async fn wait_until_replayed(config: &VaultConfig) {
+        for _ in 0..200 {
+            if pending(config) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("stored pages were never replayed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_migrates_the_vault_before_its_tasks_and_stops_on_cancel() {
+        let vault = tempdir().expect("vault tempdir");
+        let config = VaultConfig::new(vault.path());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_daemon_until(config.clone(), cancel),
+        )
+        .await
+        .expect("stops promptly")
+        .expect("runs cleanly");
+        assert!(
+            config.db_path().exists(),
+            "the daemon creates and migrates vault.db"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_replays_pending_pages_at_startup() {
+        let (_vault, _docs, config) = vault_with_pending_page().await;
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_daemon_until(config.clone(), cancel.clone()));
+        wait_until_replayed(&config).await;
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("stops within the join timeout")
+            .expect("no panic")
+            .expect("runs cleanly");
+    }
+
+    fn summary(new_signals: usize, safety_level: SafetyLevel) -> SyncSummary {
+        SyncSummary {
+            source_name: "notes".into(),
+            pages_added: 1,
+            pages_updated: 0,
+            pages_unchanged: 0,
+            pages_stale: 0,
+            pages_failed: 0,
+            pruned: 0,
+            warnings: Vec::new(),
+            pages_with_strips: 3,
+            new_safety_signals: new_signals,
+            safety_level,
+        }
+    }
+
+    #[test]
+    fn sync_summary_logs_carry_safety_fields_and_warn_on_new_signals() {
+        let logs = Captured::default();
+        {
+            let _guard = logs.install();
+            log_sync_summary(&summary(0, SafetyLevel::Medium), "quiet sync");
+        }
+        let quiet = logs.text();
+        assert!(quiet.contains("INFO"), "{quiet}");
+        assert!(!quiet.contains("WARN"), "{quiet}");
+        for needle in [
+            "safety_level=\"medium\"",
+            "pages_with_strips=3",
+            "new_safety_signals=0",
+        ] {
+            assert!(quiet.contains(needle), "missing `{needle}` in {quiet}");
+        }
+
+        let logs = Captured::default();
+        {
+            let _guard = logs.install();
+            log_sync_summary(&summary(2, SafetyLevel::High), "loud sync");
+        }
+        let loud = logs.text();
+        assert!(loud.contains("WARN"), "{loud}");
+        assert!(loud.contains("new_safety_signals=2"), "{loud}");
+        assert!(loud.contains("safety_level=\"high\""), "{loud}");
     }
 }

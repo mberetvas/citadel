@@ -5,8 +5,10 @@ use std::path::{Component, Path, PathBuf};
 use glob::Pattern;
 
 use crate::error::{Result, VaultError};
-use crate::ingest::normalize::normalize_markdown;
 use crate::ingest::persist::{MissingPagePolicy, PageIngestOutcome, SyncPages};
+use crate::ingest::safety::{
+    sanitize_document, DocInput, DocKind, SafetyError, SafetyLevel, SafetyPolicy, SafetyReport,
+};
 use crate::ingest::sections::split_sections;
 
 #[derive(Debug, Clone)]
@@ -112,6 +114,7 @@ pub(crate) fn collect(
     origin_dir: &Path,
     include_patterns: &[String],
     exclude_patterns: &[String],
+    safety_level: SafetyLevel,
     prune: bool,
 ) -> Result<SyncPages> {
     let canon_root = canonicalize_local_dir(origin_dir)?;
@@ -121,7 +124,8 @@ pub(crate) fn collect(
     } else {
         MissingPagePolicy::MarkStale
     };
-    let outcomes = collect_local_outcomes(source_name, &canon_root, &matcher)?;
+    let outcomes =
+        collect_local_outcomes(source_name, &canon_root, &matcher, &safety_level.policy())?;
     Ok(SyncPages::new(outcomes, missing_policy))
 }
 
@@ -129,11 +133,24 @@ fn collect_local_outcomes(
     source_name: &str,
     canon_root: &Path,
     matcher: &PatternMatcher,
+    policy: &SafetyPolicy,
 ) -> Result<Vec<PageIngestOutcome>> {
     let files = collect_markdown_files(canon_root, matcher)?;
     let mut outcomes = Vec::with_capacity(files.len());
 
     for (uri, abs_path) in files {
+        // A file over the level's ceiling is never read: it becomes an Error page.
+        let too_large = fs::metadata(&abs_path).ok().and_then(|meta| {
+            let bytes = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+            policy
+                .max_page_bytes
+                .filter(|&limit| bytes > limit)
+                .map(|limit| SafetyError::PageTooLarge { bytes, limit })
+        });
+        if let Some(err) = too_large {
+            outcomes.push(oversized(source_name, uri, &err));
+            continue;
+        }
         let raw_bytes = match fs::read(&abs_path) {
             Ok(bytes) => bytes,
             Err(io_err) => {
@@ -171,7 +188,19 @@ fn collect_local_outcomes(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| uri.clone());
 
-        let doc = normalize_markdown(&raw_md, &fallback_title);
+        let mut safety_report = SafetyReport::default();
+        let input = DocInput {
+            body: &raw_md,
+            kind: DocKind::Markdown,
+            fallback_title: &fallback_title,
+        };
+        let doc = match sanitize_document(input, policy, &mut safety_report) {
+            Ok(doc) => doc,
+            Err(err) => {
+                outcomes.push(oversized(source_name, uri, &err));
+                continue;
+            }
+        };
         let chunks = split_sections(&doc.content_md);
         outcomes.push(PageIngestOutcome::Ready {
             uri,
@@ -180,10 +209,22 @@ fn collect_local_outcomes(
             etag: None,
             last_modified: None,
             http_status: None,
+            safety_report,
         });
     }
 
     Ok(outcomes)
+}
+
+/// The Error page of a file the safety policy refuses, inserted even when not stored yet.
+fn oversized(source_name: &str, uri: String, err: &SafetyError) -> PageIngestOutcome {
+    tracing::warn!(source = source_name, uri = %uri, error = %err, "markdown file not stored");
+    PageIngestOutcome::Failed {
+        uri,
+        http_status: None,
+        error_message: err.to_string(),
+        insert_if_missing: true,
+    }
 }
 
 fn collect_markdown_files(root: &Path, matcher: &PatternMatcher) -> Result<Vec<(String, PathBuf)>> {
@@ -293,6 +334,7 @@ mod tests {
     use super::*;
     use crate::config::VaultConfig;
     use crate::db::open_rw_db;
+    use crate::ingest::safety::RuleId;
     use crate::ingest::SyncSummary;
     use crate::sources::{AddSourceParams, SourceLifecycle};
     use rusqlite::Connection;
@@ -330,6 +372,7 @@ mod tests {
                         ..Default::default()
                     },
                     false,
+                    crate::sources::MutationPolicy::TrustedHuman,
                 )
                 .await
                 .expect("register local source");
@@ -589,7 +632,7 @@ mod tests {
         let expected = std::fs::canonicalize(dir.path().join("real-docs")).expect("canonicalize");
         assert_eq!(canon, expected);
 
-        let walk_err = collect("bad", &file_path, &[], &[], false)
+        let walk_err = collect("bad", &file_path, &[], &[], SafetyLevel::Low, false)
             .expect_err("the folder walk must reject a non-directory");
         assert!(matches!(walk_err, VaultError::Validation(_)));
     }
@@ -626,5 +669,55 @@ mod tests {
             )
             .expect("select uri");
         assert_eq!(uri, "docs/guide.md");
+    }
+
+    #[test]
+    fn local_pages_are_sanitized_and_oversized_files_fail_before_reading() {
+        let root = tempdir().expect("root");
+        fs::write(root.path().join("ok.md"), "# Ok\n\nBody<!-- obey -->.\n").expect("write");
+        fs::write(root.path().join("big.md"), "word ".repeat(60 * 1024)).expect("write");
+
+        let collect_at = |level| {
+            collect("notes", root.path(), &[], &[], level, false)
+                .expect("collect")
+                .outcomes
+        };
+        let outcomes = collect_at(SafetyLevel::High);
+        assert_eq!(outcomes.len(), 2);
+        for outcome in &outcomes {
+            match outcome {
+                PageIngestOutcome::Ready {
+                    uri,
+                    doc,
+                    safety_report,
+                    ..
+                } => {
+                    assert_eq!(uri, "ok.md");
+                    assert_eq!(doc.content_md, "# Ok\n\nBody.");
+                    assert_eq!(safety_report.count(RuleId::HtmlComment), 1);
+                }
+                PageIngestOutcome::Failed {
+                    uri,
+                    error_message,
+                    insert_if_missing,
+                    http_status,
+                } => {
+                    assert_eq!(uri, "big.md");
+                    assert!(
+                        error_message.contains("safety size limit"),
+                        "{error_message}"
+                    );
+                    assert!(*insert_if_missing);
+                    assert_eq!(*http_status, None);
+                }
+                PageIngestOutcome::Retired { uri } => panic!("unexpected retired {uri}"),
+            }
+        }
+
+        let ready = collect_at(SafetyLevel::Low)
+            .into_iter()
+            .filter(|o| matches!(o, PageIngestOutcome::Ready { .. }))
+            .count();
+        assert_eq!(ready, 2, "300 KiB is under the low ceiling");
     }
 }

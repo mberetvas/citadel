@@ -22,6 +22,36 @@ _Avoid_: internal URL, SSRF target
 Everything that changes a Source: adding, updating, removing and syncing it.
 _Avoid_: source service, source manager
 
+### Safety
+
+**Safety level**:
+How much a Source's content is sanitized before it is stored: `none`, `low`, `medium` or `high`. A new web Source starts at `medium`, a local Source at `low`. Each level expands to one fixed set of rules (a `SafetyPolicy`).
+_Avoid_: trust level, filter level, strictness
+
+**Safety posture**:
+A Source's Safety level together with, for web Sources, whether `render_js` is on. An agent over MCP may keep or raise it, never weaken it; a person (CLI, Web UI) may do either.
+_Avoid_: security settings, trust profile
+
+**Strip**:
+One construct sanitization removed or defanged on a Page (a hidden element, covert characters, a dangerous link), counted per rule. The removed text itself is never stored.
+_Avoid_: redaction, block, filter hit
+
+**Safety stamp**:
+What a Page's stored text was last sanitized under: the Safety level of the Markdown stage, of the HTML stage (web Pages only), and the sanitizer version. Every write records it; the sanitizer version only counts above `none`, where something is sanitized.
+_Avoid_: applied levels, safety columns
+
+**Pending page**:
+A Page with content whose Safety stamp differs from what its Source now asks for: another Safety level, a web Page with no HTML level, or an older sanitizer. It stays readable as stored until an Offline replay or a Sync updates it.
+_Avoid_: dirty page, unsanitized page
+
+**Offline replay**:
+Sanitizing a Source's stored Markdown again, without fetching it, under the Source's Sync claim. It only tightens: raising a level replays at once; lowering one needs a Sync to bring stripped text back.
+_Avoid_: re-sync, re-crawl, rescan
+
+**Read-only MCP**:
+An MCP server started with `--read-only` (`citadel mcp`) or `--mcp-read-only` (`citadel serve`): it offers only `query`. `citadel mcp --read-only` never creates or changes the vault; `serve` keeps its Web UI writable.
+_Avoid_: safe mode, query-only mode
+
 ### Syncing
 
 **Sync**:

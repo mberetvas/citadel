@@ -27,17 +27,9 @@ pub async fn run_serve_with_listener(
     cancel: CancellationToken,
 ) -> Result<()> {
     // Ensure vault.db and schema exist on fresh vaults before serving requests or starting tasks.
-    let _conn = open_rw_db(&config.db_path())?;
-
-    let scheduler_cfg = config.clone();
-    let scheduler_cancel = cancel.clone();
-    let scheduler_handle =
-        tokio::spawn(async move { daemon::run_scheduler(scheduler_cfg, scheduler_cancel).await });
-
-    let watcher_cfg = config.clone();
-    let watcher_cancel = cancel.clone();
-    let watcher_handle =
-        tokio::spawn(async move { daemon::run_watcher(watcher_cfg, watcher_cancel).await });
+    drop(open_rw_db(&config.db_path())?);
+    // Scheduler, watcher and the one-pass background safety replay, all stopped with `cancel`.
+    let tasks = tokio::spawn(daemon::run_daemon_until(config.clone(), cancel.clone()));
 
     let app = build_serve_router(config);
     let server_res = axum::serve(listener, app)
@@ -47,18 +39,12 @@ pub async fn run_serve_with_listener(
 
     // Ensure background tasks exit if the HTTP server returned early.
     cancel.cancel();
-
-    let sched_res = scheduler_handle
+    let tasks_res = tasks
         .await
-        .map_err(|err| VaultError::Other(format!("scheduler task join error: {err}")))?;
-    let watch_res = watcher_handle
-        .await
-        .map_err(|err| VaultError::Other(format!("watcher task join error: {err}")))?;
+        .map_err(|err| VaultError::Other(format!("background task join error: {err}")))?;
 
     server_res?;
-    sched_res?;
-    watch_res?;
-    Ok(())
+    tasks_res
 }
 
 /// Bind `bind_addr` and run the unified `serve` process until `cancel` is triggered.
@@ -185,5 +171,26 @@ mod tests {
             .expect("serve should shut down within 5s")
             .expect("serve task should not panic");
         assert!(res.is_ok(), "serve returned error on shutdown: {res:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_replays_pending_pages_and_stops_the_replay_on_shutdown() {
+        let (_vault, _docs, config) = crate::daemon::safety_tests::vault_with_pending_page().await;
+        let (listener, _addr) = bind_listener("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral loopback listener");
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_serve_with_listener(
+            config.clone(),
+            listener,
+            cancel.clone(),
+        ));
+        crate::daemon::safety_tests::wait_until_replayed(&config).await;
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("serve should shut down within 5s")
+            .expect("serve task should not panic");
+        assert!(res.is_ok(), "{res:?}");
     }
 }

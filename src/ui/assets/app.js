@@ -48,6 +48,7 @@
     sqlHasRun: false,
     lastSqlResult: null,
     addSourceKind: "web",
+    editingSource: null,
     browserSearchSeq: 0,
     totalsSeq: 0,
   };
@@ -194,6 +195,8 @@
   function sanitizeHref(rawUrl) {
     const trimmed = String(rawUrl || "").trim();
     if (!trimmed) return "";
+    // `//host` and `/\host` are protocol-relative: they leave this origin.
+    if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) return "";
     if (trimmed.startsWith("/") || trimmed.startsWith("#")) return trimmed;
     try {
       const parsed = new URL(trimmed);
@@ -207,6 +210,9 @@
   }
 
   function renderInlineMarkdown(raw) {
+    // Page text may itself contain NUL bytes (possible at level none): neutralize them first,
+    // so it can never forge a `\u0000TOK<n>\u0000` placeholder and pick rendered HTML.
+    const text = String(raw || "").replace(/\u0000/g, "\uFFFD");
     const tokens = [];
     const stash = (html) => {
       const key = `\u0000TOK${tokens.length}\u0000`;
@@ -214,7 +220,7 @@
       return key;
     };
 
-    let working = String(raw || "").replace(/`([^`\n]+)`/g, (_, code) =>
+    let working = text.replace(/`([^`\n]+)`/g, (_, code) =>
       stash(`<code>${escapeHtml(code)}</code>`)
     );
 
@@ -553,7 +559,7 @@
     } catch (err) {
       hideVaultTotals();
       if (tbody) {
-        tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">Failed to load sources: ${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">Failed to load sources: ${escapeHtml(err.message)}</td></tr>`;
       }
     }
   }
@@ -784,7 +790,7 @@
     if (!tbody) return;
     if (!sources.length) {
       tbody.innerHTML =
-        '<tr><td colspan="8" class="empty-cell">No sources indexed yet. Click <strong>+ Add Source</strong> to index a website or local Markdown folder.</td></tr>';
+        '<tr><td colspan="9" class="empty-cell">No sources indexed yet. Click <strong>+ Add Source</strong> to index a website or local Markdown folder.</td></tr>';
       return;
     }
 
@@ -803,6 +809,7 @@
           </td>
           <td data-label="Kind"><span class="badge badge-kind">${escapeHtml(s.kind)}</span></td>
           <td data-label="Status">${renderStatusBadge(s.status)}</td>
+          <td data-label="Safety">${renderSafetyBadges(s)}</td>
           ${renderPagesCell(s)}
           <td class="num" data-label="Words">${formatNumber(s.total_words)}</td>
           <td class="num" data-label="Size"><button type="button" class="pages-count-btn pages-count-active" data-action="size" data-id="${s.id}" data-name="${escapeHtml(s.name)}" title="${formatNumber(s.size_bytes)} bytes. Show the breakdown">${formatBytes(s.size_bytes)}</button></td>
@@ -811,12 +818,28 @@
             <div class="action-group">
               <button type="button" class="btn btn-secondary btn-sm" data-action="sync" data-id="${s.id}" data-name="${escapeHtml(s.name)}">Sync</button>
               <button type="button" class="btn btn-secondary btn-sm" data-action="browse" data-id="${s.id}">Browse</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="edit" data-id="${s.id}">Edit</button>
               <button type="button" class="btn btn-danger-ghost btn-sm" data-action="ask-delete" data-id="${s.id}" data-name="${escapeHtml(s.name)}">Remove</button>
             </div>
           </td>
         </tr>`;
       })
       .join("");
+  }
+
+  const SAFETY_LEVELS = ["none", "low", "medium", "high"];
+
+  // The Source's safety level, plus a badge while stored pages wait for re-sanitization.
+  function renderSafetyBadges(s) {
+    const level = SAFETY_LEVELS.includes(s.safety_level) ? s.safety_level : "unknown";
+    const strips = Number(s.pages_with_strips || 0);
+    const pending = Number(s.pending_resync_pages || 0);
+    const levelBadge = `<span class="badge badge-safety badge-safety-${level}" title="${formatNumber(strips)} pages had content stripped">${escapeHtml(level)}</span>`;
+    const pendingBadge =
+      pending > 0
+        ? ` <span class="badge badge-pending" title="Stored pages sanitized under another level; a replay or Sync updates them">${formatNumber(pending)} pending</span>`
+        : "";
+    return `<div class="badge-group">${levelBadge}${pendingBadge}</div>`;
   }
 
   function openConfirmDeleteModal(id, name) {
@@ -884,6 +907,11 @@
       } finally {
         btn.disabled = false;
       }
+      return;
+    }
+
+    if (action === "edit") {
+      await openEditSourceModal(id);
       return;
     }
 
@@ -981,12 +1009,15 @@
     const intervalVal = Number(el("add-interval").value);
     const maxPagesVal = Number(el("add-max-pages").value);
     const maxDepthVal = Number(el("add-max-depth").value);
+    const safetyLevel = el("add-safety-level").value;
+    const syncNow = !(event.submitter && event.submitter.value === "save");
 
     const payload = {
       origin,
-      sync_now: true,
+      sync_now: syncNow,
     };
     if (name) payload.name = name;
+    if (safetyLevel) payload.safety_level = safetyLevel;
     if (tagsRaw) {
       payload.tags = tagsRaw
         .split(",")
@@ -1005,8 +1036,10 @@
       }
     }
 
+    const saveBtn = el("btn-save-add-source");
     submitBtn.disabled = true;
-    submitBtn.textContent = "Adding…";
+    saveBtn.disabled = true;
+    (syncNow ? submitBtn : saveBtn).textContent = syncNow ? "Adding…" : "Saving…";
     try {
       const created = await apiRequest("/api/sources", {
         method: "POST",
@@ -1020,7 +1053,138 @@
       errorBox.hidden = false;
     } finally {
       submitBtn.disabled = false;
-      submitBtn.textContent = "Add & Sync";
+      saveBtn.disabled = false;
+      submitBtn.textContent = "Save & Sync";
+      saveBtn.textContent = "Save";
+    }
+  }
+
+  // Edit Source Modal: PATCH /api/sources/{id} with only the fields that changed, so a tag
+  // edit never waits on (or conflicts with) a running Sync.
+  function splitLines(raw) {
+    return String(raw || "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+
+  function splitTags(raw) {
+    return String(raw || "")
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+  }
+
+  function sameList(a, b) {
+    return a.length === b.length && a.every((v, i) => v === b[i]);
+  }
+
+  async function openEditSourceModal(id) {
+    const errorBox = el("edit-source-error");
+    errorBox.hidden = true;
+    errorBox.textContent = "";
+    try {
+      const detail = await apiRequest(`/api/sources/${id}`);
+      const s = detail.source;
+      state.editingSource = s;
+      el("edit-source-name").textContent = s.name;
+      el("edit-safety-level").value = s.safety_level;
+      el("edit-tags").value = (s.tags || []).join(", ");
+      el("edit-interval").value = String(s.refresh_interval_secs);
+      el("edit-max-pages").value = String(s.max_pages);
+      el("edit-max-depth").value = String(s.max_depth);
+      el("edit-render-js").value = s.render_js ? "true" : "false";
+      el("edit-include").value = (s.include_patterns || []).join("\n");
+      el("edit-exclude").value = (s.exclude_patterns || []).join("\n");
+      const isWeb = s.kind === "web";
+      document.querySelectorAll("#edit-source-dialog .edit-web-only").forEach((node) => {
+        node.hidden = !isWeb;
+        node.querySelectorAll("input, select, textarea").forEach((ctrl) => {
+          ctrl.disabled = !isWeb;
+        });
+      });
+      const dialog = el("edit-source-dialog");
+      if (dialog && typeof dialog.showModal === "function") dialog.showModal();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  function closeEditSourceModal() {
+    state.editingSource = null;
+    const dialog = el("edit-source-dialog");
+    if (dialog && dialog.open) dialog.close();
+  }
+
+  function editSourcePayload(s, syncNow) {
+    const payload = {};
+    const level = el("edit-safety-level").value;
+    if (level !== s.safety_level) payload.safety_level = level;
+    const tags = splitTags(el("edit-tags").value);
+    if (!sameList(tags, s.tags || [])) payload.tags = tags;
+    const interval = Number(el("edit-interval").value);
+    if (Number.isFinite(interval) && interval >= 0 && interval !== s.refresh_interval_secs) {
+      payload.refresh_interval_secs = interval;
+    }
+    if (s.kind === "web") {
+      const maxPages = Number(el("edit-max-pages").value);
+      if (Number.isFinite(maxPages) && maxPages > 0 && maxPages !== s.max_pages) {
+        payload.max_pages = maxPages;
+      }
+      const maxDepth = Number(el("edit-max-depth").value);
+      if (Number.isFinite(maxDepth) && maxDepth > 0 && maxDepth !== s.max_depth) {
+        payload.max_depth = maxDepth;
+      }
+      const renderJs = el("edit-render-js").value === "true";
+      if (renderJs !== s.render_js) payload.render_js = renderJs;
+      const include = splitLines(el("edit-include").value);
+      if (!sameList(include, s.include_patterns || [])) payload.include_patterns = include;
+      const exclude = splitLines(el("edit-exclude").value);
+      if (!sameList(exclude, s.exclude_patterns || [])) payload.exclude_patterns = exclude;
+    }
+    if (syncNow) payload.sync_now = true;
+    return payload;
+  }
+
+  async function handleEditSourceSubmit(event) {
+    event.preventDefault();
+    const s = state.editingSource;
+    if (!s) return;
+    const errorBox = el("edit-source-error");
+    errorBox.hidden = true;
+    const syncNow = Boolean(event.submitter && event.submitter.value === "sync");
+    const payload = editSourcePayload(s, syncNow);
+    if (!Object.keys(payload).length) {
+      closeEditSourceModal();
+      return;
+    }
+    const buttons = [el("btn-save-edit-source"), el("btn-sync-edit-source")];
+    buttons.forEach((b) => {
+      b.disabled = true;
+    });
+    try {
+      const result = await apiRequest(`/api/sources/${s.id}`, {
+        method: "PATCH",
+        body: payload,
+      });
+      closeEditSourceModal();
+      if (result && result.status === "syncing") {
+        showToast(`Saved ${s.name}; Sync started`);
+      } else if (result && result.notice) {
+        showToast(result.notice);
+      } else if (result && result.replayed_pages > 0) {
+        showToast(`Saved ${s.name}; re-sanitized ${formatNumber(result.replayed_pages)} pages`);
+      } else {
+        showToast(`Saved ${s.name}`);
+      }
+      await loadSourcesView();
+    } catch (err) {
+      errorBox.textContent = err.message;
+      errorBox.hidden = false;
+    } finally {
+      buttons.forEach((b) => {
+        b.disabled = false;
+      });
     }
   }
 
@@ -1230,9 +1394,45 @@
           <span class="mono" title="${escapeHtml(formatTimestamp(page.last_changed_at))}">Changed ${escapeHtml(formatRelativeTime(page.last_changed_at))}</span>
         </div>
         ${renderPageStatusBanner(page)}
+        <div class="safety-panel" id="page-safety-panel" hidden></div>
       </div>
       <div class="detail-body">${contentHtml}</div>
     `;
+    renderSafetyPanel(page);
+  }
+
+  // Per-page sanitizer summary, built with textContent only: rule ids come from the vault.
+  function renderSafetyPanel(page) {
+    const panel = el("page-safety-panel");
+    if (!panel) return;
+    panel.replaceChildren();
+    const summary = document.createElement("div");
+    summary.className = "safety-panel-summary";
+    const levels = [`Markdown: ${page.applied_md_level || "none"}`];
+    if (page.applied_html_level) levels.push(`HTML: ${page.applied_html_level}`);
+    const count = Number(page.stripped_count || 0);
+    summary.textContent = `Sanitized at ${levels.join(", ")} · ${formatNumber(count)} removed`;
+    panel.appendChild(summary);
+
+    const counts = page.safety_rule_counts || {};
+    const rules = Object.keys(counts).sort();
+    if (rules.length) {
+      const list = document.createElement("ul");
+      list.className = "safety-rule-list";
+      rules.forEach((rule) => {
+        const item = document.createElement("li");
+        const id = document.createElement("span");
+        id.className = "safety-rule-id";
+        id.textContent = rule;
+        const n = document.createElement("span");
+        n.className = "safety-rule-count";
+        n.textContent = formatNumber(Number(counts[rule]) || 0);
+        item.append(id, n);
+        list.appendChild(item);
+      });
+      panel.appendChild(list);
+    }
+    panel.hidden = false;
   }
 
   // View 3: Changes & Health
@@ -1655,6 +1855,9 @@
     el("btn-close-add-source").addEventListener("click", closeAddSourceModal);
     el("btn-cancel-add-source").addEventListener("click", closeAddSourceModal);
     el("add-source-form").addEventListener("submit", (e) => void handleAddSourceSubmit(e));
+    el("btn-close-edit-source").addEventListener("click", closeEditSourceModal);
+    el("btn-cancel-edit-source").addEventListener("click", closeEditSourceModal);
+    el("edit-source-form").addEventListener("submit", (e) => void handleEditSourceSubmit(e));
 
     el("btn-close-confirm-delete").addEventListener("click", closeConfirmDeleteModal);
     el("btn-cancel-confirm-delete").addEventListener("click", closeConfirmDeleteModal);
@@ -1663,7 +1866,12 @@
     el("btn-close-size-breakdown").addEventListener("click", () => el("size-breakdown-dialog").close());
 
     // Backdrop light-dismiss fallback for browsers without native `closedby="any"`
-    [el("add-source-dialog"), el("confirm-delete-dialog"), el("size-breakdown-dialog")].forEach((dlg) => {
+    [
+      el("add-source-dialog"),
+      el("edit-source-dialog"),
+      el("confirm-delete-dialog"),
+      el("size-breakdown-dialog"),
+    ].forEach((dlg) => {
       if (!dlg) return;
       dlg.addEventListener("click", (event) => {
         if (event.target === dlg) {

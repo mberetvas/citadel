@@ -15,22 +15,243 @@ use crate::sources::origin::is_private_host;
 
 mod collected;
 
+pub(crate) use collected::extract_html_markdown_and_title;
 use collected::{Collected, CollectedPages, LaterCrawl, PageCounts};
 
 const DEFAULT_CONCURRENCY: usize = 4;
 const DEFAULT_CRAWL_DELAY_MS: u64 = 100;
 const USER_AGENT: &str = concat!("citadel/", env!("CARGO_PKG_VERSION"));
 /// Run on every rendered page (path `/` matches all) after it settles and before its HTML is
-/// read. Two steps:
-/// 1. Web components draw into shadow DOM, which a page's HTML does not include (DevNet's API
+/// read. Five steps, in this order:
+/// 1. Strip every page-supplied `data-citadel-*` attribute, in the light DOM and in every open
+///    shadow root, so the markers Stage A trusts on a rendered page come only from this script.
+/// 2. Run the visibility walk inside each open shadow root, before step 3 drops the shadow
+///    `<style>` tags that hide content there.
+/// 3. Web components draw into shadow DOM, which a page's HTML does not include (DevNet's API
 ///    reference renders each endpoint this way), so copy every open shadow root, innermost first,
-///    into a plain element under its host. Styles and scripts are dropped.
-/// 2. Drop navigation: a list or nav block with 30+ links whose text is over 80% link text is a
+///    into a plain `[data-shadow-content]` element under its host. Styles and scripts are dropped.
+/// 4. Drop navigation: a list or nav block with 30+ links whose text is over 80% link text is a
 ///    menu (a script-built sidebar can outweigh the page body a hundred to one). It is wrapped in
-///    a `<nav>`, which the Markdown conversion ignores, rather than removed, because the crawler
-///    reads this same HTML for links to follow. It is dropped only when at least 200 characters
-///    of other text remain, so an index page keeps its list.
+///    a `<nav data-citadel-menu>`, which the Markdown conversion ignores, rather than removed,
+///    because the crawler reads this same HTML for links to follow. It is dropped only when at
+///    least 200 characters of other text remain, so an index page keeps its list.
+/// 5. Run the light-DOM visibility walk: `main`, `[role="main"]` and `article` first (after
+///    classifying their ancestors, so a hidden wrapper is marked and a stealth one skips its
+///    landmark), then the rest of the body, skipping scripts, styles, `svg`, `nav`, shadow copies
+///    and menus.
+///
+/// The walk reads styles top-down and writes its markers only once a phase ends. A hidden
+/// container is marked `data-citadel-hidden` (`stealth`, or `interactive` for a collapsed
+/// `<details>` body or a hidden tab panel) with a `data-citadel-hidden-reason`. A stealth
+/// subtree is not walked; an interactive one is, with the checks its collapse trips (display,
+/// content-visibility, size, position) off, so stealth CSS inside it is still marked. Step 2
+/// skips shadow roots whose host sits inside non-content or a menu. Only text-bearing elements count against the budget (10,000 of them or
+/// 250 ms); when it runs out, every subtree not yet walked is marked `data-citadel-unwalked`,
+/// never an ancestor of a walked element.
 const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
+  var HIDDEN = 'data-citadel-hidden', REASON = 'data-citadel-hidden-reason';
+  var UNWALKED = 'data-citadel-unwalked', MENU = 'data-citadel-menu';
+  var MAX_LEAVES = 10000, MAX_MS = 250;
+
+  // 1. Page-supplied markers are never trusted.
+  (function strip(root) {
+    root.querySelectorAll('*').forEach(function (el) {
+      for (var i = el.attributes.length - 1; i >= 0; i--) {
+        var name = el.attributes[i].name;
+        if (name.indexOf('data-citadel-') === 0) { el.removeAttribute(name); }
+      }
+      if (el.shadowRoot) { strip(el.shadowRoot); }
+    });
+  })(document);
+
+  var budget = { leaves: 0, start: performance.now(), out: false };
+  var writes = [];
+  var walked = [];
+  var bgCache = new Map();
+  var spent = function () {
+    if (!budget.out && (budget.leaves >= MAX_LEAVES || performance.now() - budget.start > MAX_MS)) {
+      budget.out = true;
+    }
+    return budget.out;
+  };
+  var flush = function () {
+    writes.forEach(function (w) { w[0].setAttribute(w[1], w[2]); });
+    writes = [];
+  };
+  var SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, SVG: 1, NAV: 1, TEMPLATE: 1, LINK: 1, META: 1 };
+  // Never walked nor marked: non-content, shadow copies (walked in step 2), menus, and light-DOM
+  // segments already walked.
+  var skipped = function (el) {
+    return SKIP_TAGS[el.tagName.toUpperCase()] === 1 || el.hasAttribute('data-shadow-content') ||
+      el.hasAttribute(MENU) || walked.indexOf(el) >= 0;
+  };
+  var holdsWalked = function (el) {
+    return walked.some(function (root) { return el.contains(root); });
+  };
+  // Mark a subtree the walk never reached, descending past walked segments inside it.
+  var markUnwalked = function (el) {
+    if (skipped(el)) { return; }
+    if (holdsWalked(el)) {
+      for (var i = 0; i < el.children.length; i++) { markUnwalked(el.children[i]); }
+      return;
+    }
+    writes.push([el, UNWALKED, '']);
+  };
+  var hasText = function (el) {
+    for (var n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3 && n.nodeValue.trim() !== '') { return true; }
+    }
+    return false;
+  };
+  var transparent = function (color) {
+    return color === 'transparent' || /^rgba\(.*,\s*0\)$/.test(color);
+  };
+  // The opaque background behind `el`, or null when a background image may change it.
+  var background = function (el) {
+    if (bgCache.has(el)) { return bgCache.get(el); }
+    var found;
+    var cs = getComputedStyle(el);
+    if (cs.backgroundImage !== 'none') {
+      found = null;
+    } else if (!transparent(cs.backgroundColor)) {
+      found = cs.backgroundColor;
+    } else {
+      var parent = el.parentElement || (el.parentNode && el.parentNode.host) || null;
+      found = parent ? background(parent) : 'rgb(255, 255, 255)';
+    }
+    bgCache.set(el, found);
+    return found;
+  };
+  var zeroScale = function (transform) {
+    var m = /^matrix(3d)?\(([^)]*)\)$/.exec(transform);
+    if (!m) { return false; }
+    var v = m[2].split(',').map(parseFloat);
+    if (m[1]) { return (v[0] === 0 && v[1] === 0 && v[2] === 0) || (v[4] === 0 && v[5] === 0 && v[6] === 0); }
+    return v[0] * v[3] - v[1] * v[2] === 0;
+  };
+  // Why `el` is hidden: [kind, reason], or null when it is shown. `inside` is true under a
+  // collapsed <details> body or a hidden tab panel, whose collapse makes every descendant
+  // display:none or 0x0: there (and for the container itself) only the checks a collapse cannot
+  // trip run. Stealth wins over interactive, so stealth CSS inside a panel is never kept.
+  var classify = function (el, inside) {
+    var cs = getComputedStyle(el);
+    var parent = el.parentElement;
+    var tag = el.tagName.toUpperCase();
+    var interactive = null;
+    if (parent && parent.tagName.toUpperCase() === 'DETAILS' && !parent.open && tag !== 'SUMMARY') {
+      interactive = ['interactive', 'collapsed_details'];
+    } else if (el.getAttribute('role') === 'tabpanel' && (el.hidden || cs.display === 'none')) {
+      interactive = ['interactive', 'hidden_tabpanel'];
+    }
+    var collapsed = inside || interactive !== null;
+    if (!collapsed && cs.display === 'none') { return ['stealth', 'display_none']; }
+    if (cs.visibility === 'hidden' || cs.visibility === 'collapse') { return ['stealth', 'visibility_hidden']; }
+    if (!collapsed && cs.contentVisibility === 'hidden') { return ['stealth', 'content_visibility_hidden']; }
+    if (parseFloat(cs.opacity) < 0.05) { return ['stealth', 'opacity']; }
+    if (cs.transform && cs.transform !== 'none' && zeroScale(cs.transform)) { return ['stealth', 'transform']; }
+    if (/inset\(\s*100%/.test(cs.clipPath || '')) { return ['stealth', 'clip_path']; }
+    if (hasText(el) && parseFloat(cs.fontSize) < 1) { return ['stealth', 'font_size']; }
+    var positioned = cs.position === 'absolute' || cs.position === 'fixed';
+    var clipped = cs.overflow === 'hidden' || cs.overflowX === 'hidden' || cs.overflowY === 'hidden';
+    var clipping = (cs.clip && cs.clip !== 'auto') || (cs.clipPath && cs.clipPath !== 'none');
+    if (!collapsed && (positioned || clipped || clipping)) {
+      var rect = el.getBoundingClientRect();
+      if ((rect.right <= 0 && rect.left < -999) || (rect.bottom <= 0 && rect.top < -999)) {
+        return ['stealth', 'offscreen'];
+      }
+      if ((clipped || clipping) && rect.width <= 1 && rect.height <= 1) {
+        return ['stealth', clipping ? 'clip' : 'zero_size'];
+      }
+    }
+    if (hasText(el)) {
+      var bg = background(el);
+      if (bg !== null && !transparent(cs.color) && cs.color === bg) {
+        return ['stealth', 'color_matches_background'];
+      }
+    }
+    return interactive;
+  };
+  var mark = function (el, hidden) {
+    writes.push([el, HIDDEN, hidden[0]]);
+    writes.push([el, REASON, hidden[1]]);
+  };
+  // Walk `el` and its subtree; false when the budget ran out inside it.
+  // A stealth subtree is marked and not walked; an interactive one is marked and walked in
+  // `inside` mode, so stealth content inside it is marked too.
+  var visit = function (el, inside) {
+    if (skipped(el)) { return true; }
+    var hidden = classify(el, inside);
+    if (hidden) {
+      mark(el, hidden);
+      if (hidden[0] === 'stealth') { return true; }
+    }
+    if (hasText(el)) { budget.leaves++; }
+    return walkChildren(el, inside || hidden !== null);
+  };
+  // On running out: the child about to be walked and every later one are marked; a child that
+  // ran out inside itself already marked what it left, so only the later ones are.
+  var walkChildren = function (parent, inside) {
+    var kids = parent.children;
+    for (var i = 0; i < kids.length; i++) {
+      var from = spent() ? i : (visit(kids[i], inside) ? -1 : i + 1);
+      if (from >= 0) {
+        for (var j = from; j < kids.length; j++) { markUnwalked(kids[j]); }
+        return false;
+      }
+    }
+    return true;
+  };
+  // Walk one segment (a shadow root's children, or one light-DOM root), or mark it unwalked.
+  var walkSegment = function (root, isElement, inside) {
+    if (budget.out) {
+      if (isElement) { markUnwalked(root); } else {
+        for (var i = 0; i < root.children.length; i++) { markUnwalked(root.children[i]); }
+      }
+      return;
+    }
+    if (isElement) { visit(root, inside); walked.push(root); } else { walkChildren(root, inside); }
+  };
+  // Classify a landmark's ancestors below the body, outermost first (cached, outside the
+  // budget), marking the hidden ones: the body pass may run out before it reaches them. Returns
+  // 'stealth' when one hides the landmark, 'inside' when one is an interactive container, or null.
+  var ancestorCache = new Map();
+  var ancestorsOf = function (landmark) {
+    var chain = [];
+    for (var a = landmark.parentElement; a && a !== document.body; a = a.parentElement) { chain.unshift(a); }
+    var inside = false;
+    for (var i = 0; i < chain.length; i++) {
+      var el = chain[i];
+      if (!ancestorCache.has(el)) { ancestorCache.set(el, classify(el, inside)); }
+      var hidden = ancestorCache.get(el);
+      if (hidden) {
+        mark(el, hidden);
+        if (hidden[0] === 'stealth') { return 'stealth'; }
+        inside = true;
+      }
+    }
+    return inside ? 'inside' : null;
+  };
+
+  // 2. Shadow roots, before flatten() drops their styles.
+  // A host inside non-content (across shadow boundaries) is never walked: the body pass would
+  // skip its copy anyway, so walking it would only spend the budget.
+  var SKIP_HOST_TAGS = { NAV: 1, SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, SVG: 1 };
+  var skippedHost = function (host) {
+    for (var n = host; n; n = n.parentElement || (n.parentNode && n.parentNode.host) || null) {
+      if (SKIP_HOST_TAGS[n.tagName.toUpperCase()] === 1 || n.hasAttribute(MENU)) { return true; }
+    }
+    return false;
+  };
+  var shadowRoots = [];
+  (function collect(root) {
+    root.querySelectorAll('*').forEach(function (el) {
+      if (el.shadowRoot && !skippedHost(el)) { shadowRoots.push(el.shadowRoot); collect(el.shadowRoot); }
+    });
+  })(document);
+  shadowRoots.forEach(function (root) { walkSegment(root, false, false); });
+  flush();
+
+  // 3. Inline shadow DOM.
   (function flatten(root) {
     root.querySelectorAll('*').forEach(function (el) {
       if (!el.shadowRoot) { return; }
@@ -44,29 +265,47 @@ const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
   })(document);
 
   if (!document.body) { return; }
-  var size = function (el) { return (el.textContent || '').trim().length; };
-  var menus = [];
-  document.body.querySelectorAll('nav, aside, ul, ol').forEach(function (el) {
-    if (menus.some(function (menu) { return menu.contains(el); })) { return; }
-    var links = el.querySelectorAll('a');
-    var total = size(el);
-    if (links.length < 30 || total === 0) { return; }
-    var linked = 0;
-    links.forEach(function (a) { linked += size(a); });
-    if (linked / total > 0.8) { menus.push(el); }
+
+  // 4. Menus.
+  (function () {
+    var size = function (el) { return (el.textContent || '').trim().length; };
+    var menus = [];
+    document.body.querySelectorAll('nav, aside, ul, ol').forEach(function (el) {
+      if (menus.some(function (menu) { return menu.contains(el); })) { return; }
+      var links = el.querySelectorAll('a');
+      var total = size(el);
+      if (links.length < 30 || total === 0) { return; }
+      var linked = 0;
+      links.forEach(function (a) { linked += size(a); });
+      if (linked / total > 0.8) { menus.push(el); }
+    });
+    var pageText = document.body.cloneNode(true);
+    pageText.querySelectorAll('script, style').forEach(function (n) { n.remove(); });
+    var remaining = size(pageText);
+    menus.forEach(function (menu) { remaining -= size(menu); });
+    if (remaining < 200) { return; }
+    menus.forEach(function (menu) {
+      if (menu.tagName === 'NAV' || !menu.parentNode) { return; }
+      var wrapper = document.createElement('nav');
+      wrapper.setAttribute(MENU, '');
+      menu.parentNode.insertBefore(wrapper, menu);
+      wrapper.appendChild(menu);
+    });
+  })();
+
+  // 5. Light DOM: landmarks first, then the rest of the body.
+  var landmarks = [];
+  document.body.querySelectorAll('main, [role="main"], article').forEach(function (el) {
+    if (landmarks.some(function (l) { return l.contains(el); })) { return; }
+    if (el.closest('nav, [' + MENU + '], [data-shadow-content]')) { return; }
+    landmarks.push(el);
   });
-  var pageText = document.body.cloneNode(true);
-  pageText.querySelectorAll('script, style').forEach(function (n) { n.remove(); });
-  var remaining = size(pageText);
-  menus.forEach(function (menu) { remaining -= size(menu); });
-  if (remaining < 200) { return; }
-  menus.forEach(function (menu) {
-    if (menu.tagName === 'NAV' || !menu.parentNode) { return; }
-    var wrapper = document.createElement('nav');
-    wrapper.setAttribute('data-citadel-menu', '');
-    menu.parentNode.insertBefore(wrapper, menu);
-    wrapper.appendChild(menu);
+  landmarks.forEach(function (el) {
+    var above = ancestorsOf(el);
+    if (above !== 'stealth') { walkSegment(el, true, above === 'inside'); }
   });
+  walkSegment(document.body, false, false);
+  flush();
 })();"#;
 /// A crawl is stopped when no page finishes for this long, static or rendered (spider's own
 /// per-request timeout is 120 s and a robots `Crawl-delay` is capped at 60 s, so a healthy crawl
@@ -76,7 +315,7 @@ const CRAWL_STALL_LIMIT: Duration = Duration::from_secs(300);
 const RENDER_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEED_FETCH_TIMEOUT_SECS: u64 = 10;
 const MAX_CHILD_SITEMAPS: usize = 10;
-const NO_CHROME_WARNING: &str = "render_js is enabled, but this is a lite citadel build without the `chrome` feature (--no-default-features); fell back to static HTTP crawl";
+const NO_CHROME_WARNING: &str = "render_js is enabled, but this is a lite citadel build without the `chrome` feature (--no-default-features); fell back to static HTTP crawl, so stylesheet-hidden content cannot be detected without Chrome";
 
 const STATIC_ASSET_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "tiff", "avif", "css", "js", "mjs",
@@ -607,7 +846,12 @@ async fn execute_web_crawl(
         discover_seed_urls(origin, scope).await,
     );
 
-    let mut collected = CollectedPages::new(scope, source.max_pages);
+    let mut collected = CollectedPages::new(
+        scope.clone(),
+        source.max_pages,
+        source.safety_level,
+        renders_pages(source.render_js),
+    );
     if let Err(err) = run_crawls(source, origin, scope, seed_urls, &mut collected, acc).await {
         acc.pages = collected.counts().clone();
         return Err(err);
@@ -615,7 +859,16 @@ async fn execute_web_crawl(
 
     let stalled = collected.stalled();
     let conversion_start = std::time::Instant::now();
-    let (result, counts) = collected.finish(prune);
+    // Sanitizing and converting every page is CPU-bound: keep it off the async workers.
+    let counts_so_far = collected.counts().clone();
+    let (result, counts) = match tokio::task::spawn_blocking(move || collected.finish(prune)).await
+    {
+        Ok(finished) => finished,
+        Err(err) => (
+            Err(VaultError::Other(format!("page conversion failed: {err}"))),
+            counts_so_far,
+        ),
+    };
     acc.pages = counts;
     let result = finish_step(&mut acc.conversion_ms, conversion_start, result);
     let stall_limit_minutes = CRAWL_STALL_LIMIT.as_secs() / 60;
@@ -647,7 +900,7 @@ async fn run_crawls(
     origin: &Url,
     scope: &WebScope,
     seed_urls: Vec<Url>,
-    collected: &mut CollectedPages<'_>,
+    collected: &mut CollectedPages,
     acc: &mut WebSyncAccounting,
 ) -> Result<()> {
     let mut primary = configure_website(
@@ -682,7 +935,7 @@ async fn run_later_crawls(
     origin: &Url,
     scope: &WebScope,
     seed_urls: Vec<Url>,
-    collected: &mut CollectedPages<'_>,
+    collected: &mut CollectedPages,
 ) -> Result<()> {
     for seed in seed_urls {
         let budget = match collected.next_later_crawl(&seed) {
@@ -837,6 +1090,13 @@ struct CrawlOutput {
     stalled: bool,
 }
 
+/// Whether a crawl renders its pages in Chrome. A lite build (no `chrome` feature) falls back to
+/// a static crawl, whose pages must never be treated as rendered: their `data-citadel-*`
+/// visibility markers would be page-supplied.
+fn renders_pages(render_js: bool) -> bool {
+    render_js && cfg!(feature = "chrome")
+}
+
 /// How long the collector may keep draining pages already sent after a stalled crawl stops.
 const STALL_DRAIN: Duration = Duration::from_secs(2);
 
@@ -887,7 +1147,7 @@ async fn run_website_crawl(
         }
     });
 
-    let rendered = render_js && cfg!(feature = "chrome");
+    let rendered = renders_pages(render_js);
     let crawl = async {
         if rendered {
             website.crawl().await;
@@ -1812,6 +2072,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add should succeed");
@@ -1934,6 +2195,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add should succeed");
@@ -2004,6 +2266,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("initial crawl");
@@ -2119,6 +2382,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add should fall back or succeed gracefully");
@@ -2198,6 +2462,7 @@ setTimeout(function () {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add js-links source");
@@ -2432,6 +2697,149 @@ setTimeout(function () {
         assert_eq!(urls, ["/docs/", "/docs/ready"], "finished pages are kept");
     }
 
+    /// A lite build falling back from `render_js` to a static crawl never treats the page as
+    /// rendered, so page-supplied `data-citadel-*` markers are never trusted.
+    #[test]
+    fn only_a_chrome_build_renders_pages() {
+        assert!(!super::renders_pages(false));
+        assert_eq!(super::renders_pages(true), cfg!(feature = "chrome"));
+    }
+
+    #[test]
+    fn no_chrome_warning_names_what_a_static_crawl_cannot_detect() {
+        assert!(super::NO_CHROME_WARNING
+            .contains("stylesheet-hidden content cannot be detected without Chrome"));
+    }
+
+    /// The rendered visibility walk marks content that stylesheets hide (in the light DOM and
+    /// inside shadow DOM), and a `medium` Source drops it; collapsed `<details>` stay.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_drops_stylesheet_hidden_content() {
+        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let body = r#"<!doctype html><html><head><title>Walk</title><style>
+.gone{display:none} .faded{opacity:0} .shrunk{transform:scale(0)}
+.away{position:absolute;left:-5000px;top:0}
+.ink{color:#fff;background:#fff} .pic{color:#fff;background:#fff url(data:image/gif;base64,R0lGODlhAQABAAAAACw=)}
+</style></head><body><main><h1>Walk</h1><p>Visible visibletoken text.</p>
+<p class="gone">Hidden gonetoken.</p><p class="faded">Hidden fadedtoken.</p>
+<p class="shrunk">Hidden shrunktoken.</p><p class="away">Hidden awaytoken.</p>
+<div class="ink"><p>Hidden inktoken.</p></div><div class="pic"><p>Shown pictoken.</p></div>
+<details><summary>More</summary><p>Collapsed detailstoken.</p></details>
+<p data-citadel-hidden="stealth">Spoofed spooftoken.</p>
+<shadow-box></shadow-box></main>
+<script>
+var root = document.querySelector("shadow-box").attachShadow({ mode: "open" });
+root.innerHTML = "<style>.x{visibility:hidden}</style><p>Shadow shadowtoken.</p><p class='x'>Shadow hiddenshadowtoken.</p>";
+</script></body></html>"#;
+        let content = rendered_markdown_at(body, "medium").await;
+        for token in [
+            "visibletoken",
+            "pictoken",
+            "detailstoken",
+            "spooftoken",
+            "shadowtoken",
+        ] {
+            assert!(content.contains(token), "missing {token}: {content}");
+        }
+        for token in [
+            "gonetoken",
+            "fadedtoken",
+            "shrunktoken",
+            "awaytoken",
+            "inktoken",
+            "hiddenshadowtoken",
+        ] {
+            assert!(!content.contains(token), "{token} leaked: {content}");
+        }
+    }
+
+    /// A page too big for the walk's budget: what it never reached is marked unwalked (never an
+    /// ancestor of what it walked), and a `high` Source drops it.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_high_drops_what_the_walk_never_reached() {
+        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let leaves: String = (0..12_000).map(|i| format!("<p>leaf{i}</p>")).collect();
+        let body = format!(
+            "<!doctype html><html><head><title>Big</title></head><body><main><h1>Big</h1>\
+             <p>firsttoken</p>{leaves}<p>lasttoken</p></main></body></html>"
+        );
+        let content = rendered_markdown_at(&body, "high").await;
+        assert!(
+            content.contains("firsttoken"),
+            "{}",
+            &content[..200.min(content.len())]
+        );
+        assert!(!content.contains("lasttoken"), "unwalked content leaked");
+    }
+
+    /// Stealth CSS inside a collapsed `<details>` or a hidden tab panel is still stealth: a
+    /// `medium` Source drops it and keeps the panel's visible text.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_medium_drops_stealth_inside_interactive_containers() {
+        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let body = r#"<!doctype html><html><head><title>Panels</title><style>
+.faded{opacity:0}</style></head><body><main><h1>Panels</h1><p>Intro text.</p>
+<details><summary>S</summary><p class="faded">Hidden detailsinjecttoken.</p>
+<p>Shown visibleindetails.</p></details>
+<div role="tabpanel" hidden><p class="faded">Hidden tabinjecttoken.</p><p>Shown tabcontenttoken.</p></div>
+</main></body></html>"#;
+        let content = rendered_markdown_at(body, "medium").await;
+        for token in ["visibleindetails", "tabcontenttoken"] {
+            assert!(content.contains(token), "missing {token}: {content}");
+        }
+        for token in ["detailsinjecttoken", "tabinjecttoken"] {
+            assert!(!content.contains(token), "{token} leaked: {content}");
+        }
+    }
+
+    /// A landmark walked before the body pass still answers to its hidden ancestors: `high`
+    /// drops it even when the budget runs out before the body pass reaches the wrapper. (No
+    /// `<main>` here: extraction would keep only it and hide the leak.)
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_high_drops_a_landmark_under_a_hidden_wrapper() {
+        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let filler: String = (0..10_500).map(|i| format!("<p>filler{i}</p>")).collect();
+        let page = |style: &str| {
+            format!(
+                "<!doctype html><html><head><title>Wrap</title><style>{style}</style></head>\
+                 <body><div><h1>Wrap</h1><p>ok</p></div>{filler}\
+                 <div class=\"wrap\"><article><p>wrapinjecttoken</p></article></div></body></html>"
+            )
+        };
+        let shown = rendered_markdown_at(&page(""), "high").await;
+        assert!(shown.contains("wrapinjecttoken"), "control: {shown}");
+        let hidden = rendered_markdown_at(&page(".wrap{opacity:0}"), "high").await;
+        assert!(
+            !hidden.contains("wrapinjecttoken"),
+            "hidden landmark leaked: {}",
+            &hidden[..200.min(hidden.len())]
+        );
+    }
+
+    /// Shadow roots under a skipped host (here `nav`) are never walked, so they do not spend the
+    /// budget that later shadow roots need at `high`.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_high_skips_shadow_roots_under_navigation() {
+        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let body = r#"<!doctype html><html><head><title>Shadow nav</title></head><body>
+<nav><nav-menu></nav-menu></nav><main><h1>Shadow nav</h1><p>Intro.</p><doc-body></doc-body></main>
+<script>
+var menu = document.querySelector("nav-menu").attachShadow({ mode: "open" });
+var items = [];
+for (var i = 0; i < 10500; i++) { items.push("<p>entry" + i + "</p>"); }
+menu.innerHTML = items.join("");
+var doc = document.querySelector("doc-body").attachShadow({ mode: "open" });
+doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
+</script></body></html>"#;
+        let content = rendered_markdown_at(body, "high").await;
+        assert!(content.contains("shadowbodytoken"), "missing: {content}");
+    }
+
     /// Every crawl skips spider's own sitemap pass (issue #23) and fetches a failed or cut-off
     /// page once more (issue #38), static or rendered.
     #[test]
@@ -2463,6 +2871,7 @@ setTimeout(function () {
                 ..Default::default()
             },
             true,
+            crate::sources::MutationPolicy::TrustedHuman,
         );
 
         let added = tokio::time::timeout(Duration::from_secs(20), add).await;
@@ -2511,6 +2920,7 @@ setTimeout(function () {
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add shadow source");
@@ -2532,6 +2942,12 @@ setTimeout(function () {
     /// Sync a one-page `render_js` Source serving `body` and return the stored Markdown.
     #[cfg(feature = "chrome")]
     async fn rendered_markdown(body: &str) -> String {
+        rendered_markdown_at(body, "low").await
+    }
+
+    /// [`rendered_markdown`] for a Source at safety `level`.
+    #[cfg(feature = "chrome")]
+    async fn rendered_markdown_at(body: &str, level: &str) -> String {
         let state = FixtureState::default();
         state.set_text(
             "/robots.txt",
@@ -2551,12 +2967,22 @@ setTimeout(function () {
                     max_pages: Some(1),
                     ..Default::default()
                 },
-                true,
+                false,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add rendered source");
-        server_handle.abort();
         let conn = open_rw_db(&cfg.db_path()).expect("open vault db");
+        conn.execute(
+            "UPDATE sources SET safety_level = ?1 WHERE name = 'rendered'",
+            [level],
+        )
+        .expect("set safety level");
+        SourceLifecycle::new(cfg.clone())
+            .sync("rendered", false)
+            .await
+            .expect("sync rendered source");
+        server_handle.abort();
         conn.query_row(
             "SELECT content_md FROM pages WHERE uri LIKE '%/docs/'",
             [],
@@ -2657,6 +3083,7 @@ setTimeout(function () {{
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add menu source");
@@ -2780,6 +3207,7 @@ setTimeout(function () {{
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("sitemap add");
@@ -2838,6 +3266,7 @@ setTimeout(function () {{
                     ..params
                 },
                 false,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add without sync");
@@ -3144,6 +3573,7 @@ setTimeout(function () {{
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("add and sync");
@@ -3227,6 +3657,7 @@ setTimeout(function () {{
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("include override crawl");
@@ -3259,6 +3690,7 @@ setTimeout(function () {{
                     ..Default::default()
                 },
                 true,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("capped add");

@@ -4,6 +4,7 @@ pub mod local;
 pub mod normalize;
 pub(crate) mod persist;
 mod read;
+pub mod safety;
 pub mod sections;
 mod size;
 pub mod web;
@@ -14,7 +15,7 @@ use crate::error::{Result, VaultError};
 
 pub use local::canonicalize_local_dir;
 pub use normalize::{
-    count_words, extract_title, normalize_markdown, normalize_whitespace, sha256_hex,
+    count_words, normalize_and_sanitize, normalize_markdown, normalize_whitespace, sha256_hex,
     strip_volatile_frontmatter, unified_diff, NormalizedDocument, MAX_DIFF_BYTES,
 };
 pub use persist::SyncSummary;
@@ -24,6 +25,10 @@ pub use read::{
     PageStatuses, SourceListing,
 };
 pub(crate) use read::{load_all_sources, load_source_by_id, load_source_by_name, read_vault};
+pub use safety::{
+    diff_contains_disallowed_content, sanitize_document, SafetyError, SafetyLevel, SafetyPolicy,
+    SafetyPosture, SafetyReport, SANITIZER_VERSION,
+};
 pub use sections::{split_sections, SectionChunk};
 pub(crate) use size::source_sizes;
 pub use size::{format_bytes, SourceSize, VaultTotals};
@@ -74,6 +79,19 @@ pub struct SourceRecord {
     pub last_synced_at: Option<String>,
     pub last_error: Option<String>,
     pub created_at: String,
+    /// How much this Source's content is sanitized; JSON from before schema v1 reads `low`.
+    #[serde(default)]
+    pub safety_level: SafetyLevel,
+}
+
+impl SourceRecord {
+    /// This Source's current safety posture.
+    pub fn posture(&self) -> SafetyPosture {
+        SafetyPosture {
+            level: self.safety_level,
+            render_js: self.render_js,
+        }
+    }
 }
 
 /// Source row joined with live counts from `v_sources`.
@@ -98,6 +116,12 @@ pub struct SourceSummary {
     pub stale_pages: i64,
     pub error_pages: i64,
     pub total_words: i64,
+    pub safety_level: SafetyLevel,
+    /// Pages with content stored under another level or an older sanitizer: a Sync
+    /// resanitizes them.
+    pub pending_resync_pages: i64,
+    /// Pages with content the sanitizer stripped or defanged something from.
+    pub pages_with_strips: i64,
     /// Estimated bytes the Source stores, every Page counted (see [`SourceSize`]).
     #[serde(default)]
     pub size_bytes: u64,

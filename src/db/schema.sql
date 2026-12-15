@@ -14,7 +14,10 @@ CREATE TABLE IF NOT EXISTS sources (
                           CHECK (status IN ('idle', 'syncing', 'ok', 'error')),
     last_synced_at        TEXT,                           -- ISO-8601 UTC
     last_error            TEXT,
-    created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    -- Schema v1: how much this Source's content is sanitized
+    safety_level          TEXT NOT NULL DEFAULT 'low'
+                          CHECK (safety_level IN ('none', 'low', 'medium', 'high'))
 );
 
 CREATE TABLE IF NOT EXISTS pages (
@@ -34,6 +37,15 @@ CREATE TABLE IF NOT EXISTS pages (
     first_seen_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     last_checked_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     last_changed_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    -- Schema v1: the sanitization this Page's stored content went through
+    applied_md_level   TEXT NOT NULL DEFAULT 'none'
+                       CHECK (applied_md_level IN ('none', 'low', 'medium', 'high')),
+    applied_html_level TEXT                                -- NULL = no HTML stage (local Pages)
+                       CHECK (applied_html_level IS NULL
+                              OR applied_html_level IN ('none', 'low', 'medium', 'high')),
+    sanitizer_version  INTEGER NOT NULL DEFAULT 0,          -- SANITIZER_VERSION at the last write
+    stripped_count     INTEGER NOT NULL DEFAULT 0,          -- constructs removed or defanged
+    safety_rule_counts TEXT,                                -- JSON object: rule id -> count
     UNIQUE (source_id, uri)
 );
 
@@ -136,8 +148,11 @@ WHEN old.id IS NOT new.id OR old.heading_path IS NOT new.heading_path OR old.con
     VALUES (new.id, new.heading_path, new.content_md);
 END;
 
--- Convenience views for concise LLM and UI queries
-CREATE VIEW IF NOT EXISTS v_sources AS
+-- Convenience views for concise LLM and UI queries.
+-- v_sources is dropped and recreated so a migration picks up its new columns.
+-- The sanitizer_version literal in pending_resync_pages is SANITIZER_VERSION (a unit test checks it).
+DROP VIEW IF EXISTS v_sources;
+CREATE VIEW v_sources AS
 SELECT
     s.id,
     s.name,
@@ -154,10 +169,19 @@ SELECT
     s.last_synced_at,
     s.last_error,
     s.created_at,
+    s.safety_level,
     COALESCE(SUM(CASE WHEN p.status = 'active' THEN 1 ELSE 0 END), 0) AS active_pages,
     COALESCE(SUM(CASE WHEN p.status = 'stale' THEN 1 ELSE 0 END), 0) AS stale_pages,
     COALESCE(SUM(CASE WHEN p.status = 'error' THEN 1 ELSE 0 END), 0) AS error_pages,
-    COALESCE(SUM(p.word_count), 0) AS total_words
+    COALESCE(SUM(p.word_count), 0) AS total_words,
+    COALESCE(SUM(CASE WHEN p.content_md != '' AND p.stripped_count > 0 THEN 1 ELSE 0 END), 0)
+        AS pages_with_strips,
+    COALESCE(SUM(CASE WHEN p.content_md != '' AND (
+        p.applied_md_level != s.safety_level
+        OR (p.applied_html_level IS NOT NULL AND p.applied_html_level != s.safety_level)
+        OR (s.kind = 'web' AND p.applied_html_level IS NULL)
+        OR (s.safety_level != 'none' AND p.sanitizer_version < 1)
+    ) THEN 1 ELSE 0 END), 0) AS pending_resync_pages
 FROM sources s
 LEFT JOIN pages p ON p.source_id = s.id
 GROUP BY s.id;

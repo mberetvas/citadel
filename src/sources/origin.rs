@@ -79,12 +79,92 @@ fn parse_web_origin(raw: &str) -> Result<Url> {
             "origin URL must not contain embedded user credentials".into(),
         ));
     }
-    match parsed.host_str() {
-        Some(host) if !host.trim_end_matches('.').is_empty() => Ok(parsed),
-        _ => Err(VaultError::Validation(format!(
-            "origin URL '{trimmed}' must include a valid host"
-        ))),
+    let mut parsed = match parsed.host_str() {
+        Some(host) if !host.trim_end_matches('.').is_empty() => parsed,
+        _ => {
+            return Err(VaultError::Validation(format!(
+                "origin URL '{trimmed}' must include a valid host"
+            )))
+        }
+    };
+    // `#fragment` never reaches a server, and `example.com.` names the same host as
+    // `example.com`: drop both so one Origin has one spelling. `?query` is kept.
+    parsed.set_fragment(None);
+    let dotless = match parsed.host() {
+        Some(Host::Domain(domain)) if domain.ends_with('.') => {
+            Some(domain.trim_end_matches('.').to_string())
+        }
+        _ => None,
+    };
+    if let Some(domain) = dotless {
+        parsed.set_host(Some(&domain)).map_err(|err| {
+            VaultError::Validation(format!("invalid origin URL host '{trimmed}': {err}"))
+        })?;
     }
+    Ok(parsed)
+}
+
+/// The part of the web a web Origin covers, for comparing two Sources' coverage:
+/// `(host, non_default_port, path_prefix, has_residual_percent_escape)`.
+///
+/// Spellings of one location give one key: the scheme (`http`/`https`), the default ports
+/// `80` and `443`, a trailing domain `.`, the query and the fragment are ignored (both default
+/// ports fold under either scheme, so `http://h:443/` and `https://h:80/` match `h`: a
+/// conservative over-match, never an under-match, for the posture floor);
+/// percent-escapes of unreserved ASCII are decoded, the path's ASCII is folded to lowercase,
+/// runs of `/` collapse to one, and the path always ends in `/` so `/doc` never prefixes
+/// `/docs`. A `%` left in the path (a reserved or non-ASCII escape) sets the last field: such
+/// a path cannot be compared reliably, so the posture floor then compares the whole host.
+pub(crate) fn origin_coverage_key(url: &Url) -> (String, Option<u16>, String, bool) {
+    let host = match url.host() {
+        Some(Host::Domain(domain)) => domain.trim_end_matches('.').to_ascii_lowercase(),
+        Some(Host::Ipv4(ip)) => ip.to_string(),
+        Some(Host::Ipv6(ip)) => format!("[{ip}]"),
+        None => String::new(),
+    };
+    let port = url.port().filter(|port| !matches!(port, 80 | 443));
+
+    let decoded = decode_unreserved(url.path()).to_ascii_lowercase();
+    let mut path = String::with_capacity(decoded.len() + 2);
+    for ch in decoded.chars() {
+        if ch == '/' && path.ends_with('/') {
+            continue;
+        }
+        path.push(ch);
+    }
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+    if !path.ends_with('/') {
+        path.push('/');
+    }
+    let has_residual_percent_escape = path.contains('%');
+    (host, port, path, has_residual_percent_escape)
+}
+
+/// Decode `%XX` escapes of unreserved ASCII (`A-Z a-z 0-9 - . _ ~`); leave every other
+/// escape as written.
+fn decode_unreserved(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            if let Some(byte) = hex.filter(|b| b.is_ascii_alphanumeric() || b"-._~".contains(b)) {
+                out.push(char::from(byte));
+                i += 3;
+                continue;
+            }
+        }
+        // Push the whole (possibly multi-byte) character starting here.
+        let ch_len = path[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&path[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
 }
 
 fn looks_like_url(origin: &str) -> bool {
@@ -248,6 +328,63 @@ mod tests {
             check_private_origin(target, true)
                 .unwrap_or_else(|e| panic!("expected {target} allowed: {e}"));
         }
+    }
+
+    #[test]
+    fn parse_web_origin_strips_fragment_and_trailing_domain_dot_but_keeps_query() {
+        let url = parse_web_origin("https://Docs.Example.com./guide/?v=2#intro").expect("parse");
+        assert_eq!(url.as_str(), "https://docs.example.com/guide/?v=2");
+        // An IP host never loses anything; only `Host::Domain` is trimmed.
+        let ip = parse_web_origin("http://8.8.8.8/docs#x").expect("parse ip");
+        assert_eq!(ip.as_str(), "http://8.8.8.8/docs");
+        let (_, origin) = classify_origin("https://example.com./docs#top").expect("classify");
+        assert_eq!(origin, "https://example.com/docs");
+    }
+
+    fn key(raw: &str) -> (String, Option<u16>, String, bool) {
+        origin_coverage_key(&Url::parse(raw).expect("url"))
+    }
+
+    #[test]
+    fn coverage_key_ignores_scheme_default_ports_dot_query_and_fragment() {
+        let base = key("https://docs.example.com/guide/");
+        assert_eq!(
+            base,
+            ("docs.example.com".into(), None, "/guide/".into(), false)
+        );
+        for same in [
+            "http://docs.example.com/guide/",
+            "https://docs.example.com:443/guide/",
+            "http://docs.example.com:80/guide/",
+            "http://docs.example.com:443/guide/",
+            "https://docs.example.com./guide/",
+            "https://docs.example.com/guide/?lang=en",
+            "https://docs.example.com/guide/#top",
+            "https://DOCS.example.com/GUIDE/",
+            "https://docs.example.com//guide//",
+            "https://docs.example.com/%67uide/",
+            "https://docs.example.com/guide",
+        ] {
+            assert_eq!(key(same), base, "{same} covers the same prefix");
+        }
+        assert_eq!(key("https://docs.example.com:8443/guide/").1, Some(8443));
+    }
+
+    #[test]
+    fn coverage_key_keeps_path_boundaries_and_flags_residual_escapes() {
+        assert_eq!(key("https://e.com/doc").2, "/doc/");
+        assert_eq!(key("https://e.com/docs").2, "/docs/");
+        assert!(!key("https://e.com/docs")
+            .2
+            .starts_with(&key("https://e.com/doc").2));
+        assert_eq!(key("https://e.com").2, "/");
+        assert_eq!(key("https://e.com/a%7Eb/").2, "/a~b/");
+        let escaped = key("https://e.com/a%2Fb/");
+        assert_eq!(escaped.2, "/a%2fb/");
+        assert!(escaped.3, "a reserved escape stays and flags the key");
+        assert!(key("https://e.com/caf%C3%A9/").3);
+        assert!(!key("https://e.com/plain/").3);
+        assert_eq!(key("http://[2606:4700::1111]:80/x").0, "[2606:4700::1111]");
     }
 
     #[test]

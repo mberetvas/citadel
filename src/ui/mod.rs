@@ -11,11 +11,13 @@ use axum::{Json, Router};
 use rust_embed::RustEmbed;
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use crate::config::VaultConfig;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
+use crate::sources::with_background_replay;
 
 /// Default localhost port for `citadel ui`.
 pub const DEFAULT_UI_PORT: u16 = 4317;
@@ -45,7 +47,9 @@ impl UiState {
 
 /// Build the Axum router for the local Web UI REST API and embedded static assets.
 pub fn build_router(config: VaultConfig) -> Router {
-    build_ui_routes(UiState::new(config)).layer(middleware::from_fn(origin_host_guard))
+    build_ui_routes(UiState::new(config))
+        .layer(middleware::from_fn(origin_host_guard))
+        .layer(middleware::from_fn(security_headers))
 }
 
 /// Build the unified `citadel serve` router combining the embedded Web UI (`/`),
@@ -54,6 +58,31 @@ pub fn build_serve_router(config: VaultConfig) -> Router {
     build_ui_routes(UiState::new(config.clone()))
         .merge(crate::mcp::http::mcp_router(config))
         .layer(middleware::from_fn(origin_host_guard))
+        .layer(middleware::from_fn(security_headers))
+}
+
+/// `Content-Security-Policy` for every UI, API and MCP response: same-origin scripts and
+/// styles only (no inline `style="..."`), no plugins, framing, `<base>` or foreign forms.
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+/// Outermost layer: every response, the origin guard's refusals included, carries the CSP,
+/// `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 fn build_ui_routes(state: UiState) -> Router {
@@ -67,7 +96,9 @@ fn build_ui_routes(state: UiState) -> Router {
         )
         .route(
             "/api/sources/{id}",
-            get(api::get_source).delete(api::delete_source),
+            get(api::get_source)
+                .patch(api::update_source)
+                .delete(api::delete_source),
         )
         .route("/api/sources/{id}/sync", post(api::sync_source))
         .route("/api/sources/{id}/pages", get(api::list_source_pages))
@@ -127,9 +158,6 @@ fn content_type_for_path(path: &str) -> String {
 
 /// Bind and serve the local Web UI HTTP server strictly on `127.0.0.1`.
 pub async fn run_ui_server(config: VaultConfig, port: Option<u16>, no_open: bool) -> Result<()> {
-    // Ensure vault.db and schema exist on fresh vaults before serving requests.
-    let _conn = open_rw_db(&config.db_path())?;
-
     let listener = bind_loopback_listener(port).await?;
     let actual_port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{actual_port}");
@@ -143,12 +171,32 @@ pub async fn run_ui_server(config: VaultConfig, port: Option<u16>, no_open: bool
         }
     }
 
-    axum::serve(listener, build_router(config))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|err| VaultError::Other(format!("UI server error: {err}")))?;
+    let cancel = CancellationToken::new();
+    let signal_cancel = cancel.clone();
+    let signal_task = tokio::spawn(async move {
+        shutdown_signal().await;
+        signal_cancel.cancel();
+    });
+    let res = run_ui_with_listener(config, listener, cancel.clone()).await;
+    cancel.cancel();
+    signal_task.abort();
+    res
+}
 
-    Ok(())
+/// Serve the Web UI on `listener` until `cancel`, with the one-pass background safety replay
+/// running next to it; shutdown cancels the replay and waits for it at most 2 s.
+pub async fn run_ui_with_listener(
+    config: VaultConfig,
+    listener: TcpListener,
+    cancel: CancellationToken,
+) -> Result<()> {
+    // Ensure vault.db and schema exist on fresh vaults before serving requests.
+    drop(open_rw_db(&config.db_path())?);
+    let server = axum::serve(listener, build_router(config.clone()))
+        .with_graceful_shutdown(cancel.clone().cancelled_owned());
+    with_background_replay(&config, &cancel, async { server.await })
+        .await
+        .map_err(|err| VaultError::Other(format!("UI server error: {err}")))
 }
 
 async fn bind_loopback_listener(port: Option<u16>) -> Result<TcpListener> {
@@ -313,6 +361,7 @@ mod tests {
                     ..Default::default()
                 },
                 false,
+                crate::sources::MutationPolicy::TrustedHuman,
             )
             .await
             .expect("register");
@@ -354,6 +403,66 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+
+    #[test]
+    fn add_dialog_enter_defaults_to_save_and_sync() {
+        // Enter submits with the form's first submit button in tree order.
+        let html = include_str!("assets/index.html");
+        let form = html
+            .split("id=\"add-source-form\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</form>").next())
+            .expect("add-source form");
+        let sync = form
+            .find("id=\"btn-submit-add-source\"")
+            .expect("sync button");
+        let save = form
+            .find("id=\"btn-save-add-source\"")
+            .expect("save button");
+        assert!(sync < save, "Save & Sync must be the default submit button");
+    }
+
+    #[tokio::test]
+    async fn update_source_rejects_unknown_fields_and_bad_json_with_400() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let docs_dir = tempdir().expect("docs tempdir");
+        std::fs::write(docs_dir.path().join("a.md"), "# A\n\nAlpha.\n").expect("write a.md");
+        let config = VaultConfig::new(vault_dir.path());
+        crate::sources::SourceLifecycle::new(config.clone())
+            .add(
+                crate::sources::AddSourceParams {
+                    origin: docs_dir.path().to_string_lossy().into_owned(),
+                    name: Some("docs".into()),
+                    ..Default::default()
+                },
+                false,
+                crate::sources::MutationPolicy::TrustedHuman,
+            )
+            .await
+            .expect("register");
+
+        let app = build_router(config);
+        for body in [
+            json!({"safetyLevel": "high"}).to_string(),
+            "{not json".to_string(),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PATCH)
+                        .uri("/api/sources/docs")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.clone()))
+                        .expect("build request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+            let json = read_json_body(resp).await;
+            assert!(json["error"].is_string(), "{json}");
+        }
     }
 
     async fn read_json_body(resp: axum::response::Response) -> Value {
@@ -864,6 +973,7 @@ mod tests {
                         ..Default::default()
                     },
                     true,
+                    crate::sources::MutationPolicy::TrustedHuman,
                 )
                 .await
                 .expect("add initial source");
@@ -1464,5 +1574,383 @@ mod tests {
             refreshed.is_some(),
             "stale cache must be refreshed from the configured release URL"
         );
+    }
+}
+
+#[cfg(test)]
+mod safety_ui_tests {
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::{json, Value};
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::ingest::SafetyLevel;
+    use crate::sources::{AddSourceParams, MutationPolicy, SourceLifecycle};
+
+    const CSP: &str = "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+    async fn send(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some(json) => {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                Body::from(json.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(req.body(body).expect("request"))
+            .await
+            .expect("response");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    async fn notes_vault(
+        level: SafetyLevel,
+    ) -> (tempfile::TempDir, tempfile::TempDir, VaultConfig) {
+        let vault = tempdir().expect("vault tempdir");
+        let docs = tempdir().expect("docs tempdir");
+        std::fs::write(
+            docs.path().join("a.md"),
+            "# A\n\nAlpha <span>x</span> <!-- c -->.\n",
+        )
+        .expect("write");
+        let config = VaultConfig::new(vault.path());
+        SourceLifecycle::new(config.clone())
+            .add(
+                AddSourceParams {
+                    origin: docs.path().to_string_lossy().into_owned(),
+                    name: Some("notes".into()),
+                    safety_level: Some(level),
+                    ..Default::default()
+                },
+                true,
+                MutationPolicy::TrustedHuman,
+            )
+            .await
+            .expect("add notes");
+        (vault, docs, config)
+    }
+
+    #[tokio::test]
+    async fn both_routers_send_security_headers_on_every_route() {
+        let vault = tempdir().expect("vault tempdir");
+        let config = VaultConfig::new(vault.path());
+        let ui = build_router(config.clone());
+        let serve = build_serve_router(config);
+        for (app, uri) in [
+            (&ui, "/"),
+            (&ui, "/app.js"),
+            (&ui, "/api/health"),
+            (&ui, "/missing.png"),
+            (&serve, "/"),
+            (&serve, "/api/health"),
+            (&serve, "/mcp"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::get(uri).body(Body::empty()).expect("req"))
+                .await
+                .expect("resp");
+            let headers = resp.headers();
+            assert_eq!(
+                headers.get("content-security-policy").expect(uri),
+                CSP,
+                "{uri}"
+            );
+            assert_eq!(headers.get("x-content-type-options").expect(uri), "nosniff");
+            assert_eq!(headers.get("referrer-policy").expect(uri), "no-referrer");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_source_accepts_an_optional_safety_level() {
+        let vault = tempdir().expect("vault tempdir");
+        let docs = tempdir().expect("docs tempdir");
+        let app = build_router(VaultConfig::new(vault.path()));
+        let origin = docs.path().to_string_lossy().into_owned();
+
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/api/sources",
+            Some(json!({"origin": origin, "name": "bad", "safety_level": "extreme", "sync_now": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/api/sources",
+            Some(json!({"origin": origin, "name": "notes", "safety_level": "high", "sync_now": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["source"]["safety_level"], "high");
+    }
+
+    #[tokio::test]
+    async fn patch_source_updates_fields_and_reports_the_replay() {
+        let (_vault, _docs, config) = notes_vault(SafetyLevel::Low).await;
+        let app = build_router(config.clone());
+        let (status, _) = send(&app, Method::PATCH, "/api/sources/nope", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            "/api/sources/notes",
+            Some(json!({"safety_level": "bogus"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            "/api/sources/notes",
+            Some(json!({"max_pages": 999_999})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            "/api/sources/notes",
+            Some(json!({
+                "safety_level": "high",
+                "tags": ["a", "b"],
+                "refresh_interval_secs": 0
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["previous_level"], "low");
+        assert_eq!(body["source"]["safety_level"], "high");
+        assert_eq!(body["source"]["tags"], json!(["a", "b"]));
+        assert_eq!(body["source"]["refresh_interval_secs"], 0);
+        assert_eq!(body["replayed_pages"], 1);
+        assert!(body["notice"].is_null());
+
+        let id = body["source"]["id"].as_i64().expect("id");
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/sources/{id}"),
+            Some(json!({"tags": [], "safety_level": "low"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["source"]["tags"], json!([]));
+        assert!(body["notice"].as_str().expect("notice").contains("lowered"));
+    }
+
+    #[tokio::test]
+    async fn patch_with_sync_now_is_accepted_and_conflicts_while_syncing() {
+        let (_vault, _docs, config) = notes_vault(SafetyLevel::Low).await;
+        let app = build_router(config.clone());
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            "/api/sources/notes",
+            Some(json!({"safety_level": "medium", "sync_now": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "syncing");
+        assert_eq!(body["previous_level"], "low");
+        assert_eq!(body["source"]["name"], "notes");
+
+        // Wait for that Sync to release its claim, then hold the claim from another process.
+        for _ in 0..200 {
+            let detail = crate::ingest::show_source(&config, "notes").expect("show");
+            if detail.source.status != "syncing" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let conn = open_rw_db(&config.db_path()).expect("db");
+        let mut held = false;
+        for _ in 0..200 {
+            held = conn
+                .execute(
+                    "INSERT OR IGNORE INTO sync_claims (source_id, pid, instance_token, claimed_at)
+                     SELECT id, ?1, 'other', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     FROM sources WHERE name = 'notes'",
+                    [i64::from(std::os::unix::process::parent_id())],
+                )
+                .expect("claim")
+                == 1;
+            if held {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(held, "the first Sync never released its claim");
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            "/api/sources/notes",
+            Some(json!({"safety_level": "high"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
+    #[test]
+    fn policy_rejections_map_to_forbidden() {
+        let resp = api::ApiError(VaultError::policy_rejected(
+            crate::error::policy_reason::LEVEL_DOWNGRADE_FORBIDDEN,
+            "no",
+        ))
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn patch_is_behind_the_origin_guard() {
+        let (_vault, _docs, config) = notes_vault(SafetyLevel::Low).await;
+        let app = build_router(config);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/api/sources/notes")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"safety_level": "none"}).to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn page_detail_exposes_safety_fields_and_query_stays_unframed() {
+        let (_vault, _docs, config) = notes_vault(SafetyLevel::Medium).await;
+        let app = build_router(config);
+        let (_, pages) = send(&app, Method::GET, "/api/pages", None).await;
+        let id = pages[0]["id"].as_i64().expect("page id");
+        let (status, page) = send(&app, Method::GET, &format!("/api/pages/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["applied_md_level"], "medium");
+        assert!(
+            page["applied_html_level"].is_null(),
+            "local pages skip Stage A"
+        );
+        assert!(
+            page["stripped_count"].as_u64().expect("count") >= 2,
+            "{page}"
+        );
+        let rules = page["safety_rule_counts"].as_object().expect("rule counts");
+        assert_eq!(rules["html.comment"], 1, "{page}");
+
+        let (status, result) = send(
+            &app,
+            Method::POST,
+            "/api/query",
+            Some(json!({"sql": "SELECT name FROM v_sources"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(result.get("untrusted_data_notice").is_none(), "{result}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ui_server_replays_pending_pages_and_stops_on_cancel() {
+        let (_vault, _docs, config) = crate::daemon::safety_tests::vault_with_pending_page().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(run_ui_with_listener(
+            config.clone(),
+            listener,
+            cancel.clone(),
+        ));
+        crate::daemon::safety_tests::wait_until_replayed(&config).await;
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("stops promptly")
+            .expect("no panic")
+            .expect("runs cleanly");
+    }
+
+    fn asset(path: &str) -> String {
+        let file = UiAssets::get(path).expect("embedded asset");
+        String::from_utf8(file.data.into_owned()).expect("utf-8 asset")
+    }
+
+    #[test]
+    fn assets_neutralize_nul_placeholders_and_protocol_relative_links() {
+        let js = asset("app.js");
+        let nul = js
+            .find("\\u0000/g, \"\\uFFFD\"")
+            .expect("NUL bytes replaced with U+FFFD");
+        let stash = js
+            .find("const key = `\\u0000TOK")
+            .expect("placeholder stash");
+        assert!(
+            nul < stash,
+            "NUL must be replaced before placeholders are stashed"
+        );
+        assert!(
+            js.contains("trimmed.startsWith(\"//\")"),
+            "sanitizeHref rejects //"
+        );
+    }
+
+    #[test]
+    fn assets_carry_safety_controls_with_classes_only() {
+        let html = asset("index.html");
+        let js = asset("app.js");
+        for (name, text) in [("index.html", &html), ("app.js", &js)] {
+            assert!(!text.contains("style=\""), "inline style in {name}");
+            assert!(!text.contains("style='"), "inline style in {name}");
+        }
+        for needle in [
+            "edit-source-dialog",
+            "add-safety-level",
+            "edit-safety-level",
+            "Save &amp; Sync",
+        ] {
+            assert!(html.contains(needle), "index.html missing {needle}");
+        }
+        assert!(html.contains(">Save<"), "a plain Save button");
+        for needle in [
+            "badge-safety",
+            "badge-pending",
+            "safety_rule_counts",
+            "safety-rule-list",
+            "method: \"PATCH\"",
+        ] {
+            assert!(js.contains(needle), "app.js missing {needle}");
+        }
+        let css = asset("style.css");
+        for class in [
+            ".badge-safety",
+            ".badge-pending",
+            ".safety-panel",
+            ".safety-rule-list",
+        ] {
+            assert!(css.contains(class), "style.css missing {class}");
+        }
+        assert!(html.contains("id=\"app-version\" class=\"version-pill\">v0.7.0<"));
     }
 }

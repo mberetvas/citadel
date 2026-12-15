@@ -15,7 +15,7 @@ use super::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES,
 };
 use crate::config::VaultConfig;
-use crate::db::DEFAULT_QUERY_TIMEOUT_MS;
+use crate::db::{check_schema_version, DEFAULT_QUERY_TIMEOUT_MS};
 use crate::error::{Result, VaultError};
 
 /// One row of a Page list: a Page's metadata without its content.
@@ -33,6 +33,9 @@ pub struct PageListItem {
     pub first_seen_at: String,
     pub last_checked_at: String,
     pub last_changed_at: String,
+    /// Constructs the sanitizer removed or defanged from this Page's content.
+    #[serde(default)]
+    pub stripped_count: u64,
 }
 
 /// The set of Page statuses a Page list keeps; the empty set keeps every Page.
@@ -120,11 +123,15 @@ impl PageOrder {
 
 const SOURCE_COLUMNS: &str = "id, name, kind, origin, tags, include_patterns, exclude_patterns,
      max_pages, max_depth, render_js, refresh_interval_secs,
-     status, last_synced_at, last_error, created_at";
+     status, last_synced_at, last_error, created_at, safety_level";
+
+/// The `v_sources` counts a [`SourceSummary`] carries, after [`SOURCE_COLUMNS`].
+const SUMMARY_COUNTS: &str = "active_pages, stale_pages, error_pages, total_words,
+     pending_resync_pages, pages_with_strips";
 
 const PAGE_LIST_SELECT: &str = "SELECT p.id, p.source_id, s.name AS source_name, p.uri, p.title,
             p.word_count, p.status, p.http_status, p.error_message,
-            p.first_seen_at, p.last_checked_at, p.last_changed_at
+            p.first_seen_at, p.last_checked_at, p.last_changed_at, p.stripped_count
      FROM pages p
      JOIN sources s ON s.id = p.source_id";
 
@@ -236,6 +243,7 @@ fn map_page_list_item(row: &Row<'_>) -> rusqlite::Result<PageListItem> {
         first_seen_at: row.get("first_seen_at")?,
         last_checked_at: row.get("last_checked_at")?,
         last_changed_at: row.get("last_changed_at")?,
+        stripped_count: stored_count(row, "stripped_count")?,
     })
 }
 
@@ -301,7 +309,7 @@ pub fn list_sources_with_totals(config: &VaultConfig) -> Result<SourceListing> {
 
 fn select_source_summaries(conn: &Connection) -> Result<Vec<SourceSummary>> {
     let sql = format!(
-        "SELECT {SOURCE_COLUMNS}, active_pages, stale_pages, error_pages, total_words
+        "SELECT {SOURCE_COLUMNS}, {SUMMARY_COUNTS}
          FROM v_sources ORDER BY name ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -338,7 +346,7 @@ pub fn show_source(config: &VaultConfig, name: &str) -> Result<SourceDetail> {
 fn select_source_detail(conn: &Connection, name: &str) -> Result<SourceDetail> {
     let not_found = || VaultError::NotFound(format!("source '{name}' not found"));
     let sql = format!(
-        "SELECT {SOURCE_COLUMNS}, active_pages, stale_pages, error_pages, total_words
+        "SELECT {SOURCE_COLUMNS}, {SUMMARY_COUNTS}
          FROM v_sources WHERE name = ?1"
     );
     let mut source = conn
@@ -490,12 +498,15 @@ fn read_vault_within<T>(
     if !path.exists() {
         return absent();
     }
-    // Read-only, and skipping the schema batch that `open_rw_db` re-runs.
+    // Read-only, so it never migrates: `check_schema_version` refuses another version.
     let conn = Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(READ_BUSY_TIMEOUT)?;
+    // Before the deadline starts: a vault at another schema version gets an actionable
+    // error, not a missing-column one.
+    check_schema_version(&conn)?;
     let started = Instant::now();
     conn.progress_handler(1000, Some(move || started.elapsed() >= timeout))?;
     read(&conn).map_err(|err| match err {
@@ -561,6 +572,7 @@ fn map_source_record(row: &Row<'_>) -> rusqlite::Result<SourceRecord> {
         last_synced_at: row.get("last_synced_at")?,
         last_error: row.get("last_error")?,
         created_at: row.get("created_at")?,
+        safety_level: row.get("safety_level")?,
     })
 }
 
@@ -582,10 +594,13 @@ fn map_source_summary(row: &Row<'_>) -> rusqlite::Result<SourceSummary> {
         last_synced_at: base.last_synced_at,
         last_error: base.last_error,
         created_at: base.created_at,
+        safety_level: base.safety_level,
         active_pages: row.get("active_pages")?,
         stale_pages: row.get("stale_pages")?,
         error_pages: row.get("error_pages")?,
         total_words: row.get("total_words")?,
+        pending_resync_pages: row.get("pending_resync_pages")?,
+        pages_with_strips: row.get("pages_with_strips")?,
         size_bytes: 0,
     })
 }
@@ -606,6 +621,12 @@ fn stored_limit(row: &Row<'_>, column: &str, default: u32) -> rusqlite::Result<u
         );
         default
     }))
+}
+
+/// A stored non-negative count; a negative value (only a hand edit can store one) reads as 0.
+fn stored_count(row: &Row<'_>, column: &str) -> rusqlite::Result<u64> {
+    let raw: i64 = row.get(column)?;
+    Ok(u64::try_from(raw).unwrap_or(0))
 }
 
 fn json_list(row: &Row<'_>, column: &str) -> rusqlite::Result<Vec<String>> {
@@ -629,6 +650,7 @@ fn conversion_error(
 mod tests {
     use super::*;
     use crate::db::open_rw_db;
+    use crate::ingest::SafetyLevel;
     use tempfile::{tempdir, TempDir};
 
     /// A tempdir vault with two Sources: `alpha` (web) and `beta` (local).
@@ -1342,5 +1364,87 @@ mod tests {
         assert!(due.is_empty(), "retried before its interval: {due:?}");
         let due_later = due_web_sources(&config, now_epoch + 3_000).expect("due later");
         assert_eq!(due_later.len(), 1);
+    }
+
+    #[test]
+    fn read_models_expose_the_safety_fields() {
+        let (_dir, config) = seeded_vault();
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute_batch(
+            "UPDATE sources SET safety_level = 'medium' WHERE id = 1;
+             UPDATE pages SET applied_md_level = 'medium', applied_html_level = 'medium',
+                              sanitizer_version = 1, stripped_count = 4
+             WHERE uri = 'https://alpha.example.com/guide';",
+        )
+        .expect("mark alpha guide sanitized");
+        drop(conn);
+
+        let alpha = find_source(&config, "alpha").expect("find alpha");
+        assert_eq!(alpha.safety_level, SafetyLevel::Medium);
+        let beta = find_source_by_name(&config, "beta").expect("find beta");
+        assert_eq!(beta.safety_level, SafetyLevel::Low);
+
+        let listed = list_sources(&config).expect("list");
+        let alpha_summary = listed.iter().find(|s| s.name == "alpha").expect("alpha");
+        assert_eq!(alpha_summary.safety_level, SafetyLevel::Medium);
+        // The guide is current; the error and stale Pages were never sanitized.
+        assert_eq!(alpha_summary.pending_resync_pages, 2);
+        assert_eq!(alpha_summary.pages_with_strips, 1);
+        let detail = show_source(&config, "alpha").expect("show alpha");
+        assert_eq!(detail.source.pending_resync_pages, 2);
+        assert_eq!(detail.source.pages_with_strips, 1);
+        assert_eq!(detail.source.safety_level, SafetyLevel::Medium);
+
+        let pages = list_pages(&config, &PageQuery::default()).expect("pages");
+        let guide = pages
+            .iter()
+            .find(|p| p.uri == "https://alpha.example.com/guide")
+            .expect("guide");
+        assert_eq!(guide.stripped_count, 4);
+        assert!(pages
+            .iter()
+            .filter(|p| p.uri != guide.uri)
+            .all(|p| p.stripped_count == 0));
+    }
+
+    #[test]
+    fn read_models_deserialize_without_the_safety_fields() {
+        let record: SourceRecord = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "a", "kind": "web", "origin": "https://a.example/",
+            "tags": [], "include_patterns": [], "exclude_patterns": [],
+            "max_pages": 500, "max_depth": 5, "render_js": false,
+            "refresh_interval_secs": 0, "status": "idle", "last_synced_at": null,
+            "last_error": null, "created_at": "2026-12-01T00:00:00Z"
+        }))
+        .expect("older SourceRecord JSON");
+        assert_eq!(record.safety_level, SafetyLevel::Low);
+        let page: PageListItem = serde_json::from_value(serde_json::json!({
+            "id": 1, "source_id": 1, "source_name": "a", "uri": "x", "title": "",
+            "word_count": 0, "status": "active", "http_status": null, "error_message": null,
+            "first_seen_at": "t", "last_checked_at": "t", "last_changed_at": "t"
+        }))
+        .expect("older PageListItem JSON");
+        assert_eq!(page.stripped_count, 0);
+    }
+
+    #[test]
+    fn reads_refuse_a_vault_at_another_schema_version() {
+        let (_dir, config) = seeded_vault();
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.pragma_update(None, "user_version", 0)
+            .expect("roll user_version back");
+        let err = list_sources(&config).expect_err("an older vault must be refused");
+        let VaultError::Config(message) = err else {
+            panic!("expected Config, got {err:?}");
+        };
+        assert!(message.contains("citadel sync --all"), "{message}");
+
+        conn.pragma_update(None, "user_version", crate::db::CURRENT_SCHEMA_VERSION + 1)
+            .expect("bump user_version");
+        let err = list_pages(&config, &PageQuery::default()).expect_err("newer vault");
+        let VaultError::Config(message) = err else {
+            panic!("expected Config, got {err:?}");
+        };
+        assert!(message.contains("newer"), "{message}");
     }
 }
