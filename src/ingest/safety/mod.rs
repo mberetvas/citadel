@@ -92,6 +92,7 @@ impl SafetyLevel {
         let high = self == Self::High;
         SafetyPolicy {
             level: self,
+            rewrite_markdown: at_least_low,
             strip_covert_chars: at_least_low,
             strip_html_comments: at_least_low,
             defang_dangerous_uris: at_least_low,
@@ -206,6 +207,8 @@ pub enum ImageMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SafetyPolicy {
     pub level: SafetyLevel,
+    /// Run Stage B at all; off, the Markdown is kept byte for byte.
+    pub rewrite_markdown: bool,
     pub strip_covert_chars: bool,
     pub strip_html_comments: bool,
     pub defang_dangerous_uris: bool,
@@ -346,6 +349,13 @@ impl SafetyReport {
             rule_id: rule.as_str(),
             text: truncate_snippet(removed),
         });
+    }
+
+    /// Replace the text of snippet `index`, truncated like any snippet.
+    pub(crate) fn set_snippet_text(&mut self, index: usize, text: &str) {
+        if let Some(snippet) = self.snippets.as_mut().and_then(|s| s.get_mut(index)) {
+            snippet.text = truncate_snippet(text);
+        }
     }
 
     /// Count of removals by `rule`.

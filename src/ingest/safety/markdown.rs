@@ -11,7 +11,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 
 use super::covert::sanitize_covert_chars;
 use super::html::inline_style_hiding;
-use super::{ImageMode, RawHtmlMode, RuleId, SafetyLevel, SafetyPolicy, SafetyReport};
+use super::{ImageMode, RawHtmlMode, RuleId, SafetyPolicy, SafetyReport};
 use crate::ingest::normalize::{parse_yaml_top_key, split_yaml_frontmatter};
 
 /// Most chars of alt text kept when an image becomes `[Image: <alt>]`.
@@ -44,7 +44,7 @@ pub fn sanitize_markdown_body(
     policy: &SafetyPolicy,
     report: &mut SafetyReport,
 ) -> String {
-    if policy.level == SafetyLevel::None {
+    if !policy.rewrite_markdown {
         return md.to_string();
     }
     let (mut out, body) = match split_yaml_frontmatter(md) {
@@ -63,7 +63,7 @@ pub fn sanitize_markdown_body(
 /// Reads added, removed and context lines alike, one line at a time, so fence state never
 /// hides a payload: a clean half-fenced hunk passes, a payload after `+```` does not.
 pub fn diff_contains_disallowed_content(unified_diff: &str, policy: &SafetyPolicy) -> bool {
-    if policy.level == SafetyLevel::None {
+    if !policy.rewrite_markdown {
         return false;
     }
     // `---`/`+++` are file headers only before the first `@@`; inside hunks they are

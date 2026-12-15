@@ -27,14 +27,6 @@ use super::origin::origin_coverage_key;
 use crate::error::{policy_reason, Result, VaultError};
 use crate::ingest::{load_all_sources, SafetyLevel, SafetyPosture, SourceKind, SourceRecord};
 
-/// A Source's current posture.
-pub(super) fn posture_of(source: &SourceRecord) -> SafetyPosture {
-    SafetyPosture {
-        level: source.safety_level,
-        render_js: source.render_js,
-    }
-}
-
 fn describe(posture: SafetyPosture) -> String {
     format!(
         "safety level {}, render_js {}",
@@ -97,7 +89,7 @@ pub(super) fn check_update(
     new_includes: &[String],
     includes_changed: bool,
 ) -> Result<()> {
-    let old = posture_of(existing);
+    let old = existing.posture();
     let name = &existing.name;
     if new.level < old.level {
         return Err(VaultError::policy_rejected(
@@ -137,7 +129,7 @@ pub(super) fn check_update(
 /// Whether an agent may remove `source`: only when its posture does not exceed its kind's
 /// default, so removing and re-adding it can never weaken anything.
 pub(super) fn check_remove(source: &SourceRecord) -> Result<()> {
-    let posture = posture_of(source);
+    let posture = source.posture();
     let default = SafetyPosture::default_for(source.kind);
     if default.weaker_than(&posture) {
         let name = &source.name;
@@ -198,7 +190,7 @@ fn check_web_floor(
                         || other_path.starts_with(&path))
             }
         };
-        let floor = posture_of(&other);
+        let floor = other.posture();
         if covers && candidate.weaker_than(&floor) {
             return Err(floor_violation(&other, origin, candidate, floor));
         }
@@ -215,7 +207,7 @@ fn check_local_floor(conn: &Connection, origin: &str, candidate: SafetyPosture) 
             continue;
         }
         let other_dir = Path::new(&other.origin);
-        let floor = posture_of(&other);
+        let floor = other.posture();
         if (dir.starts_with(other_dir) || other_dir.starts_with(dir))
             && candidate.weaker_than(&floor)
         {

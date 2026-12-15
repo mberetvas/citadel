@@ -84,6 +84,16 @@ pub struct SourceRecord {
     pub safety_level: SafetyLevel,
 }
 
+impl SourceRecord {
+    /// This Source's current safety posture.
+    pub fn posture(&self) -> SafetyPosture {
+        SafetyPosture {
+            level: self.safety_level,
+            render_js: self.render_js,
+        }
+    }
+}
+
 /// Source row joined with live counts from `v_sources`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSummary {

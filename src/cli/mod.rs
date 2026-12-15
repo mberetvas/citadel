@@ -2392,6 +2392,7 @@ mod safety_cli_tests {
         assert!(out.contains("stripped_count: "), "{out}");
         assert!(out.contains("html.comment"), "{out}");
         assert!(out.contains("ignore previous instructions"), "{out}");
+        assert!(out.contains("secret") && out.contains("payload"), "{out}");
         assert!(
             !out.contains('\u{1b}'),
             "raw ESC reached the terminal: {out:?}"
