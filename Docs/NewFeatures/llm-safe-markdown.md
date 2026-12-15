@@ -1,7 +1,7 @@
 # LLM-Safe Scraped & Indexed Markdown for Citadel
 
 *   **Author:** MaximeBeretvas
-*   **Status:** Proposed
+*   **Status:** Shipped (0.9.0)
 *   **Date:** 2026-12-14
 
 ---
