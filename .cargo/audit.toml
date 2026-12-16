@@ -1,0 +1,14 @@
+# cargo-audit configuration, read by `cargo audit` locally and by the release workflow's
+# `audit` job. Every exception needs a Reason and a Review by date (tests/ci_workflows.rs).
+# Remove an entry, and this file once empty, as soon as the fix lands.
+
+[advisories]
+ignore = [
+    # libsqlite3-sys 0.38.2: bundled C SQLite CVE-2026-119375 (CVSS 4.0 AV:L/UI:P, 6.8).
+    # Reason: the fix needs libsqlite3-sys >= 0.39, so rusqlite 0.40 -> 0.44, a breaking
+    # upgrade of src/db/ tracked as the next task. Exploiting it needs local access and a
+    # user action; Citadel opens only its own vault.db. Shipping 0.9.1 now delivers the
+    # remotely reachable serde_json fix (RUSTSEC-2026-0650) without waiting on it.
+    # Review by: 2027-01-15
+    "RUSTSEC-2026-0459",
+]
