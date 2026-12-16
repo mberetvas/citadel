@@ -12,13 +12,42 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Panics keep file:line, but target/ (and so each cache entry) shrinks and links faster.
+  # The test profile inherits dev, so this covers cargo test too.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
-  checks:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  # Decides whether the Rust jobs run. A PR that only touches prose skips them; every push to
+  # main runs them. Plain git, no third-party action.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The PR merge commit and its first parent, the base branch tip.
+          fetch-depth: 2
+          persist-credentials: false
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          # Prose no test reads and no build embeds. README.md, the Dockerfile, the Makefile,
+          # src/skill/SKILL.md and the workflows are read by tests or compiled in: keep them out.
+          DOCS_ONLY: '^(Docs/|CONTEXT\.md$|REVIEW\.md$|AGENTS\.md$|CLAUDE\.md$)'
+        run: |
+          code=true
+          if [ "$EVENT" = pull_request ] \
+            && ! git diff --name-only HEAD^1 HEAD | grep -qvE "$DOCS_ONLY"; then
+            code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -26,15 +55,77 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
+      # Only main saves caches; PRs restore from main. The repository cache is near its limit.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # Ubuntu 23.10+ blocks the unprivileged user namespaces Chrome's sandbox needs
-      # ("No usable sandbox!"). Lift that on the runner; Citadel keeps the sandbox on natively.
-      - if: runner.os == 'Linux'
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      # Default features include chrome; the render_js tests use the runner's preinstalled Chrome.
-      - run: cargo test --locked
       # Lite build (make install-lite / build-lite) must keep compiling and passing.
       - run: cargo clippy --all-targets --locked --no-default-features -- -D warnings
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Ubuntu 23.10+ blocks the unprivileged user namespaces Chrome's sandbox needs
+      # ("No usable sandbox!"). Lift that on the runner; Citadel keeps the sandbox on natively.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # Default features include chrome; the render_js tests use the runner's preinstalled Chrome.
+      - run: cargo test --locked
+
+  test-lite:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked --no-default-features
+
+  # One macOS job: macOS runners queue longest, so it does only what Linux cannot cover, the
+  # target_os = "macos" code (launchd, update) under clippy and the default-feature tests.
+  test-macos:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --locked --no-default-features -- -D warnings
+      - run: cargo test --locked
+
+  # The only required status check. GitHub counts a skipped required check as passed, so this
+  # job always runs and fails itself when a job it needs failed or was cancelled. Skipped jobs
+  # (a prose-only PR) pass.
+  ci-ok:
+    needs: [changes, lint, test, test-lite, test-macos]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: |
+          echo "::error::a required CI job failed or was cancelled"
+          exit 1
+      - run: echo "all required CI jobs passed or were skipped"

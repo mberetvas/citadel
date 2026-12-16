@@ -728,8 +728,14 @@ The `Makefile` drives Docker by default (`RUNTIME ?= docker`); Apple's macOS OCI
 
 ### PR Checks Gate (`.github/workflows/ci.yml`)
 - Runs on every `pull_request` and on `push` to `main`, with `contents: read` only; a newer push to the same ref cancels the older run.
-- Matrix `ubuntu-latest` and `macos-latest`, each running the AGENTS.md checks gate: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
-- Both jobs, `checks (ubuntu-latest)` and `checks (macos-latest)`, are required status checks on `main`, so a red PR cannot be merged.
+- Parallel jobs run the AGENTS.md checks gate:
+  - `lint` (Ubuntu): `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings`, with default features and with `--no-default-features`.
+  - `test` (Ubuntu): `cargo test --locked`, after lifting the AppArmor user-namespace limit for Chrome's sandbox.
+  - `test-lite` (Ubuntu): `cargo test --locked --no-default-features`.
+  - `test-macos` (`macos-latest`): both clippy runs and `cargo test --locked`. It covers the `target_os = "macos"` code; macOS runners queue longest, so this job does only that.
+- `changes` runs first. A PR whose files all match `Docs/`, `CONTEXT.md`, `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` skips the Rust jobs; README.md, the Dockerfile, the Makefile, `src/skill/SKILL.md` and the workflows are read by tests or compiled in, so they never skip. A push to `main` always runs every job.
+- `ci-ok` needs every job, always runs, and fails when one failed or was cancelled. It is the only required status check on `main`: a skipped required check would count as passed, and the job layout can change without touching the ruleset.
+- Caches (`Swatinem/rust-cache`) are saved only on `main`; PRs restore from it. `CARGO_PROFILE_DEV_DEBUG=line-tables-only` keeps `target/` small while panics keep file:line.
 
 ### Release (`.github/workflows/release.yml`)
 - Trigger: push of a plain `vX.Y.Z` tag (`v[0-9]+.[0-9]+.[0-9]+`). Pre-release tags such as `v1.0.0-rc.1` do not trigger it, because a published release becomes `releases/latest` and reaches every `citadel update`.

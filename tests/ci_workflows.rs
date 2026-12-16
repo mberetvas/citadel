@@ -33,6 +33,58 @@ fn ci_workflow_runs_the_checks_gate_on_prs() {
     );
 }
 
+/// The only required status check is the `ci-ok` aggregate, so the job layout can change without
+/// touching the ruleset. GitHub counts a skipped required check as passed, so `ci-ok` must always
+/// run and fail itself when any job it needs failed or was cancelled.
+#[test]
+fn ci_workflow_gates_merges_through_one_aggregate_job() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    for needle in [
+        "  ci-ok:",
+        "needs: [changes, lint, test, test-lite, test-macos]",
+        "if: always()",
+        "contains(needs.*.result, 'failure')",
+        "contains(needs.*.result, 'cancelled')",
+    ] {
+        assert!(ci.contains(needle), "ci.yml must contain {needle:?}");
+    }
+}
+
+/// The repository's Actions cache is near its 10 GB limit: only main saves caches (PRs restore
+/// from main), and line-tables-only debug info keeps target/ small while panics keep file:line.
+#[test]
+fn ci_workflow_keeps_the_cache_small() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    assert!(ci.contains("CARGO_PROFILE_DEV_DEBUG: line-tables-only"));
+    let caches = ci.matches("Swatinem/rust-cache@").count();
+    let main_only = ci
+        .matches("save-if: ${{ github.ref == 'refs/heads/main' }}")
+        .count();
+    assert!(
+        caches > 0 && caches == main_only,
+        "every rust-cache step must save on main only"
+    );
+}
+
+/// A PR that only touches prose skips the Rust jobs. The list stays narrow: README.md, the
+/// Dockerfile, the Makefile, src/skill/SKILL.md and the workflows are read by tests or compiled in.
+#[test]
+fn ci_workflow_skips_rust_jobs_only_for_prose_only_prs() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    let pattern = ci
+        .lines()
+        .find_map(|l| l.split_once("DOCS_ONLY: ").map(|(_, p)| p.trim()))
+        .expect("ci.yml must define the DOCS_ONLY path pattern");
+    assert_eq!(
+        pattern,
+        r"'^(Docs/|CONTEXT\.md$|REVIEW\.md$|AGENTS\.md$|CLAUDE\.md$)'"
+    );
+    assert!(
+        !ci.contains("paths-ignore"),
+        "paths-ignore leaves required checks pending forever"
+    );
+}
+
 #[test]
 fn release_workflow_matches_update_asset_contract() {
     let rel = read_repo_file(".github/workflows/release.yml");
