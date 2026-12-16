@@ -1125,13 +1125,17 @@ async fn lite_render_js_never_trusts_page_supplied_markers() {
 mod chrome {
     use super::*;
 
-    /// One browser at a time, so launches do not starve each other.
-    static CHROME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// At most two browsers at once, so launches do not starve each other (CI runners have 3 to
+    /// 4 vCPUs).
+    static CHROME_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
     /// Sync a one-page `render_js` Source at `level` serving `body`; return `(content_md,
     /// rule_counts_json)` of the page.
     async fn rendered(body: &str, level: SafetyLevel) -> (String, String) {
-        let _guard = CHROME_LOCK.lock().await;
+        let _guard = CHROME_SLOTS
+            .acquire()
+            .await
+            .expect("CHROME_SLOTS is never closed");
         let site = Site::default();
         site.set(
             "/robots.txt",
