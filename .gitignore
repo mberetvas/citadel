@@ -1,6 +1,6 @@
 /target/
 target/
-.cargo/
+.cargo/config.toml
 vendor/
 *.db
 *.db-wal

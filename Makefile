@@ -26,7 +26,7 @@ install-lite:
 build:
 ifeq ($(RUNTIME),container)
 	@mkdir -p .cargo
-	@trap 'rm -rf vendor .cargo' EXIT; \
+	@trap 'rm -rf vendor .cargo/config.toml' EXIT; \
 	cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml; \
 	container build --build-arg FEATURES="$(FEATURES)" -t $(IMAGE) .
 else

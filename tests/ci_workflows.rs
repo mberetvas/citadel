@@ -161,3 +161,68 @@ fn release_workflow_audits_dependencies_before_building() {
         assert!(rel.contains(needle), "release.yml must contain {needle:?}");
     }
 }
+
+/// An audit exception is a dated decision, not a silent skip: every advisory ignored in
+/// .cargo/audit.toml carries a reason and a review date in the comment block above it.
+#[test]
+fn audit_exceptions_carry_a_reason_and_review_date() {
+    let cfg = read_repo_file(".cargo/audit.toml");
+    let lines: Vec<&str> = cfg.lines().collect();
+    let mut ids = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let Some(id) = line
+            .trim()
+            .trim_end_matches(',')
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .filter(|s| s.starts_with("RUSTSEC-"))
+        else {
+            continue;
+        };
+        ids += 1;
+        let comments: Vec<&str> = lines[..i]
+            .iter()
+            .rev()
+            .take_while(|l| l.trim_start().starts_with('#'))
+            .copied()
+            .collect();
+        assert!(
+            comments.iter().any(|l| l.contains("Reason:")),
+            "{id}: add a `# Reason:` comment above it"
+        );
+        assert!(
+            comments.iter().any(|l| {
+                l.split("Review by: ").nth(1).is_some_and(|d| {
+                    let d = d.trim();
+                    d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-'
+                })
+            }),
+            "{id}: add a `# Review by: YYYY-MM-DD` comment above it"
+        );
+    }
+    assert!(
+        ids > 0,
+        ".cargo/audit.toml ignores no advisory: delete the file instead"
+    );
+}
+
+/// .cargo/audit.toml is committed, so the container build cleans up only the vendoring files
+/// it writes, and git ignores only those.
+#[test]
+fn container_build_keeps_the_committed_audit_config() {
+    let makefile = read_repo_file("Makefile");
+    assert!(
+        makefile.contains("rm -rf vendor .cargo/config.toml"),
+        "Makefile must remove only vendor/ and .cargo/config.toml"
+    );
+    assert!(
+        !makefile.contains("rm -rf vendor .cargo'"),
+        "Makefile must not delete the whole .cargo/ directory"
+    );
+    let gitignore = read_repo_file(".gitignore");
+    assert!(
+        gitignore.lines().any(|l| l.trim() == ".cargo/config.toml")
+            && !gitignore.lines().any(|l| l.trim() == ".cargo/"),
+        ".gitignore must ignore .cargo/config.toml, not all of .cargo/"
+    );
+}
