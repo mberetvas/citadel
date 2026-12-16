@@ -1,6 +1,6 @@
-# REVIEW.md — Grounded Verification & Feedback Loops
+# VERIFICATION.md — Grounded Verification & Feedback Loops
 
-> **Purpose:** Objective, tool-agnostic feedback loops so every LLM grounds its output in real observed behavior—never guesses. Uses only standard cross-platform tools (`cargo`, `curl`, headless Chrome/Chromium, Apple `container`) with **zero admin rights** and **zero proprietary IDE dependencies**.
+> **Purpose:** Objective, tool-agnostic feedback loops so every LLM grounds its output in real observed behavior—never guesses. Uses only standard cross-platform tools (`cargo`, `curl`, headless Chrome/Chromium, Docker) with **zero admin rights** and **zero proprietary IDE dependencies**.
 
 ## Core Grounding Rule
 Never claim a Rust invariant, MCP response, CLI flow, or UI layout works from reading code alone. Run the loop for every touched surface below, inspect the actual output (including PNG screenshots for UI changes), fix any defect, and cite the evidence in your `HumanAudit` handoff.
@@ -22,7 +22,7 @@ Never claim a Rust invariant, MCP response, CLI flow, or UI layout works from re
 
 ## 1. Rust & SQLite Safety Loop (`src/**`, `src/db/**`)
 
-Run the full check gate from [AGENTS.md](./AGENTS.md):
+Run the full check gate from [AGENTS.md](../AGENTS.md):
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
