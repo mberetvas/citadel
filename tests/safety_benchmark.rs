@@ -1132,8 +1132,18 @@ mod chrome {
     /// Sync a one-page `render_js` Source at `level` serving `body`; return `(content_md,
     /// rule_counts_json)` of the page.
     async fn rendered(body: &str, level: SafetyLevel) -> (String, String) {
+        rendered_with_slots(body, level, 1).await
+    }
+
+    /// `rendered` with no other browser running: for a page that must finish the visibility
+    /// walk inside its 250 ms budget, which a second Chrome on a 4-vCPU runner can push past.
+    async fn rendered_alone(body: &str, level: SafetyLevel) -> (String, String) {
+        rendered_with_slots(body, level, 2).await
+    }
+
+    async fn rendered_with_slots(body: &str, level: SafetyLevel, slots: u32) -> (String, String) {
         let _guard = CHROME_SLOTS
-            .acquire()
+            .acquire_many(slots)
             .await
             .expect("CHROME_SLOTS is never closed");
         let site = Site::default();
@@ -1290,7 +1300,8 @@ mod chrome {
     #[tokio::test(flavor = "multi_thread")]
     async fn ten_thousand_empty_spans_do_not_exhaust_the_budget() {
         let spans = "<span></span>".repeat(10_001);
-        let (md, counts) = rendered(&doc(&format!("{spans}<p>afterspanstoken</p>")), High).await;
+        let (md, counts) =
+            rendered_alone(&doc(&format!("{spans}<p>afterspanstoken</p>")), High).await;
         assert!(
             md.contains("afterspanstoken"),
             "{}",
