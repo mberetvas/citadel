@@ -2357,7 +2357,7 @@ mod tests {
     #[tokio::test]
     async fn render_js_without_chrome_feature_returns_clear_warning() {
         #[cfg(feature = "chrome")]
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let _chrome = chrome_slots(1).await;
         let state = FixtureState::default();
         state.set_html(
             "/docs/",
@@ -2405,10 +2405,19 @@ mod tests {
         }
     }
 
-    /// Held by every test that launches Chrome, so browsers start one test at a time and do not
-    /// starve timing-sensitive tests running in parallel.
+    /// One permit per Chrome a test launches: at most two browsers run at once, so they do not
+    /// starve timing-sensitive tests running in parallel (CI runners have 3 to 4 vCPUs).
     #[cfg(feature = "chrome")]
-    static CHROME_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static CHROME_TEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+    /// Wait for `browsers` Chrome slots; hold the returned permit for the whole test.
+    #[cfg(feature = "chrome")]
+    async fn chrome_slots(browsers: u32) -> tokio::sync::SemaphorePermit<'static> {
+        CHROME_TEST_SLOTS
+            .acquire_many(browsers)
+            .await
+            .expect("CHROME_TEST_SLOTS is never closed")
+    }
 
     /// Fixture site whose only links to `/docs/a` and `/docs/b` are added by JavaScript after a
     /// short delay, like DevNet PubHub builds its sidebar from embedded JSON.
@@ -2499,7 +2508,7 @@ setTimeout(function () {
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_crawl_follows_script_built_links() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let _chrome = chrome_slots(1).await;
         let summary = add_js_links_source(true).await;
         assert_eq!(
             summary.pages_added, 3,
@@ -2716,7 +2725,7 @@ setTimeout(function () {
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_drops_stylesheet_hidden_content() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let _chrome = chrome_slots(1).await;
         let body = r#"<!doctype html><html><head><title>Walk</title><style>
 .gone{display:none} .faded{opacity:0} .shrunk{transform:scale(0)}
 .away{position:absolute;left:-5000px;top:0}
@@ -2759,7 +2768,7 @@ root.innerHTML = "<style>.x{visibility:hidden}</style><p>Shadow shadowtoken.</p>
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_high_drops_what_the_walk_never_reached() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let _chrome = chrome_slots(1).await;
         let leaves: String = (0..12_000).map(|i| format!("<p>leaf{i}</p>")).collect();
         let body = format!(
             "<!doctype html><html><head><title>Big</title></head><body><main><h1>Big</h1>\
@@ -2779,7 +2788,7 @@ root.innerHTML = "<style>.x{visibility:hidden}</style><p>Shadow shadowtoken.</p>
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_medium_drops_stealth_inside_interactive_containers() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let _chrome = chrome_slots(1).await;
         let body = r#"<!doctype html><html><head><title>Panels</title><style>
 .faded{opacity:0}</style></head><body><main><h1>Panels</h1><p>Intro text.</p>
 <details><summary>S</summary><p class="faded">Hidden detailsinjecttoken.</p>
@@ -2801,7 +2810,7 @@ root.innerHTML = "<style>.x{visibility:hidden}</style><p>Shadow shadowtoken.</p>
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_high_drops_a_landmark_under_a_hidden_wrapper() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let _chrome = chrome_slots(1).await;
         let filler: String = (0..10_500).map(|i| format!("<p>filler{i}</p>")).collect();
         let page = |style: &str| {
             format!(
@@ -2825,7 +2834,7 @@ root.innerHTML = "<style>.x{visibility:hidden}</style><p>Shadow shadowtoken.</p>
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_high_skips_shadow_roots_under_navigation() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let _chrome = chrome_slots(1).await;
         let body = r#"<!doctype html><html><head><title>Shadow nav</title></head><body>
 <nav><nav-menu></nav-menu></nav><main><h1>Shadow nav</h1><p>Intro.</p><doc-body></doc-body></main>
 <script>
@@ -2889,7 +2898,7 @@ doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_stores_content_drawn_inside_shadow_dom() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let _chrome = chrome_slots(1).await;
         let state = FixtureState::default();
         state.set_text("/robots.txt", StatusCode::OK, "User-agent: *\nAllow: /\n");
         // Like DevNet's API reference: the body is rendered by a web component into shadow DOM,
@@ -3001,7 +3010,7 @@ setTimeout(function () {
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_drops_a_big_navigation_list_next_to_real_content() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let _chrome = chrome_slots(1).await;
         let body = format!(
             "<html><head><title>Endpoint</title></head><body><div><ul>{}</ul></div>\
              <div><h1>Get Things</h1><p>{}</p></div></body></html>",
@@ -3019,7 +3028,7 @@ setTimeout(function () {
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_keeps_a_link_list_that_is_the_page_content() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let _chrome = chrome_slots(1).await;
         let body = format!(
             "<html><head><title>Index</title></head><body><h1>Index</h1><ul>{}</ul></body></html>",
             link_list(60)
@@ -3034,7 +3043,7 @@ setTimeout(function () {
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_follows_links_of_a_dropped_navigation_list() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        let _chrome = chrome_slots(1).await;
         let state = FixtureState::default();
         state.set_text("/robots.txt", StatusCode::OK, "User-agent: *\nAllow: /\n");
         // A script-built sidebar big enough to count as a menu, next to real page content: it
@@ -3113,7 +3122,8 @@ setTimeout(function () {{
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_render_js_syncs_each_get_their_own_browser() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        // Two Syncs, two browsers.
+        let _chrome = chrome_slots(2).await;
         crate::init_tracing();
         let (first, second) = tokio::join!(add_js_links_source(true), add_js_links_source(true));
         assert_eq!(first.pages_added, 3, "first sync: {first:?}");
@@ -3123,7 +3133,8 @@ setTimeout(function () {{
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_without_reachable_browser_is_an_actionable_error() {
-        let _chrome = CHROME_TEST_LOCK.lock().await;
+        // No Chrome slot: this test launches no browser, it only waits out spider's retries
+        // against a closed port (about 35 s), which may overlap the browser tests.
         use super::{configure_website, ensure_render_browser, WebScope};
         use url::Url;
 
