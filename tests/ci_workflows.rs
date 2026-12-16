@@ -136,13 +136,27 @@ fn release_workflow_builds_from_main_and_attests_provenance() {
     let rel = read_repo_file(".github/workflows/release.yml");
     for needle in [
         "verify-on-main",
-        "needs: verify-on-main",
         "fetch-depth: 0",
         "git merge-base --is-ancestor \"$GITHUB_SHA\" origin/main",
         "actions/attest-build-provenance@",
         "subject-path: '*.tar.gz'",
         "id-token: write",
         "attestations: write",
+    ] {
+        assert!(rel.contains(needle), "release.yml must contain {needle:?}");
+    }
+}
+
+/// No release ships a Cargo.lock with a known RustSec vulnerability: the audit gates the build.
+#[test]
+fn release_workflow_audits_dependencies_before_building() {
+    let rel = read_repo_file(".github/workflows/release.yml");
+    for needle in [
+        "  audit:",
+        "needs: [verify-on-main, audit]",
+        "cargo install cargo-audit --version",
+        "--locked",
+        "cargo audit",
     ] {
         assert!(rel.contains(needle), "release.yml must contain {needle:?}");
     }
