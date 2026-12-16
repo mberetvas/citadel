@@ -734,6 +734,8 @@ The `Makefile` drives Docker by default (`RUNTIME ?= docker`); Apple's macOS OCI
 ### Release (`.github/workflows/release.yml`)
 - Trigger: push of a plain `vX.Y.Z` tag (`v[0-9]+.[0-9]+.[0-9]+`). Pre-release tags such as `v1.0.0-rc.1` do not trigger it, because a published release becomes `releases/latest` and reaches every `citadel update`.
 - Guard: the tag must equal `v` + `Cargo.toml` `version`.
+- `verify-on-main` runs first (`build` needs it): it fetches full history and fails unless the tagged commit is an ancestor of `origin/main` (`git merge-base --is-ancestor`). It catches a tag on an unmerged commit by mistake; it is not a security control, because it runs from the tagged commit's own `release.yml`. The control is the "Protect release tags" ruleset: only the repository admin (`mberetvas`) can create, move or delete `v*` tags.
+- Every action is pinned to a full commit SHA, and every checkout sets `persist-credentials: false`; the repository requires SHA pinning. Dependabot (`github-actions` only) keeps the pins current.
 - Build matrix (`cargo build --release --locked --target <target>`):
 
 | Target | Runner |
@@ -743,12 +745,16 @@ The `Makefile` drives Docker by default (`RUNTIME ?= docker`); Apple's macOS OCI
 | `x86_64-unknown-linux-gnu` | `ubuntu-22.04` |
 | `aarch64-unknown-linux-gnu` | `ubuntu-22.04-arm` |
 
-- Each build packs `citadel-vX.Y.Z-<target>.tar.gz` with `citadel` at the root. A `publish` job (the only job with `contents: write`) writes `checksums.sha256` and runs `gh release create <tag> --generate-notes` with all assets.
+- Each build packs `citadel-vX.Y.Z-<target>.tar.gz` with `citadel` at the root. A `publish` job (the only job with write permissions: `contents`, `id-token` and `attestations`) writes `checksums.sha256`, signs a build provenance attestation for every tarball (`actions/attest-build-provenance`), and runs `gh release create <tag> --generate-notes` with all assets. Releases are immutable once published.
 
 ### Release Process
 1. Bump `version` in `Cargo.toml` and `Cargo.lock` (SemVer: fix → patch, feat → minor, breaking change → major), in the PR that changes the binary or on a release branch; merge it to `main` through the PR gate.
-2. `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. Check the Release page lists the four tarballs and `checksums.sha256`; `citadel update --check` on an older build reports the new version.
+2. `mberetvas` runs `git tag vX.Y.Z && git push origin vX.Y.Z` on the merged `main` commit. Only that admin account can push `v*` tags; `MaximeBeretvas` and the agents that push as it are refused. An agent stops after the merge and asks the user to push the tag, and asks before ever using the `mberetvas` token (`gh auth token -u mberetvas`) for a tag or release.
+3. Check the Release page lists the four tarballs and `checksums.sha256`; `citadel update --check` on an older build reports the new version; `gh attestation verify citadel-vX.Y.Z-<target>.tar.gz -R mberetvas/citadel` succeeds.
+
+Releases are immutable: once published, their assets cannot change and their tag cannot be reused.
+- If `publish` fails while the release is still a draft, delete the draft (`gh release delete vX.Y.Z`) and re-run the workflow.
+- If a published release is wrong, ship the fix as the next patch version.
 
 ### Out of Scope
-Windows CI, binaries, self-update and daemon (Windows is not yet tested); container image builds in CI (no Apple `container` on GitHub runners); macOS signing/notarization; dependency auditing; automated version bumps.
+Windows CI, binaries, self-update and daemon (Windows is not yet tested); container image builds in CI (no Apple `container` on GitHub runners); macOS signing/notarization; CI dependency auditing (Dependabot alerts and security-fix PRs cover crates); automated version bumps.

@@ -96,3 +96,54 @@ fn readme_install_resolves_the_latest_release() {
         "README.md must not hard-code a release tag"
     );
 }
+
+/// A moved tag or branch ref could swap the code an action runs, so every action is pinned to
+/// a full commit SHA.
+fn assert_actions_pinned_to_sha(workflow: &str, name: &str) {
+    for line in workflow.lines() {
+        let Some(rest) = line
+            .trim_start()
+            .trim_start_matches("- ")
+            .strip_prefix("uses:")
+        else {
+            continue;
+        };
+        let target = rest.split('#').next().unwrap_or_default().trim();
+        let sha = target.rsplit_once('@').map(|(_, r)| r).unwrap_or_default();
+        assert!(
+            sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "{name}: `{target}` must be pinned to a full 40-hex commit SHA"
+        );
+    }
+    assert!(
+        workflow.contains("persist-credentials: false"),
+        "{name}: checkout must not keep the token in .git/config"
+    );
+}
+
+#[test]
+fn workflows_pin_actions_and_drop_checkout_credentials() {
+    assert_actions_pinned_to_sha(&read_repo_file(".github/workflows/ci.yml"), "ci.yml");
+    assert_actions_pinned_to_sha(
+        &read_repo_file(".github/workflows/release.yml"),
+        "release.yml",
+    );
+}
+
+/// Only commits on main are released, and each release carries a build provenance attestation.
+#[test]
+fn release_workflow_builds_from_main_and_attests_provenance() {
+    let rel = read_repo_file(".github/workflows/release.yml");
+    for needle in [
+        "verify-on-main",
+        "needs: verify-on-main",
+        "fetch-depth: 0",
+        "git merge-base --is-ancestor \"$GITHUB_SHA\" origin/main",
+        "actions/attest-build-provenance@",
+        "subject-path: '*.tar.gz'",
+        "id-token: write",
+        "attestations: write",
+    ] {
+        assert!(rel.contains(needle), "release.yml must contain {needle:?}");
+    }
+}
