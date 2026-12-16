@@ -1,0 +1,10 @@
+# GitHub Actions only: Dependabot keeps the SHA pins in .github/workflows current.
+# Crates are left out on purpose: every Cargo.lock change ships in the binary and needs a
+# version bump and release (AGENTS.md step 5). Crates still get Dependabot security alerts
+# and security-fix PRs, enabled in the repository settings.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
