@@ -208,8 +208,8 @@ Lessons (one rule per finding).
 
 - One branch, `mb/security-hardening`, one commit per atomic task, one PR. Suggested
   order: symlinks; bind default and Host guard; gate; resolver and redirect policy; proxy
-  stand-down; pin spike and pin; docs and version bump. Atomic task specs go under
-  `Docs/AtomicTasks/security-hardening/`.
+  stand-down; pin spike and pin; docs and version bump. The atomic tasks are the tasks of
+  `Docs/superpowers/plans/2026-12-22-security-hardening.md`.
 - Version **0.10.0**: the bind default and the stricter refusals are breaking changes.
   After the merge the owner pushes the tag as `mberetvas`.
 - Release notes name four behaviour changes: the `serve` default bind; reads refused under
