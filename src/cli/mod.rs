@@ -11,6 +11,7 @@ pub use crate::skill::SkillTarget;
 use crate::config::VaultConfig;
 use crate::db::{execute_readonly_query, QueryResult};
 use crate::ingest::safety::{DocInput, DocKind, MAX_RAW_HTML_BYTES};
+use crate::ingest::web::gaps::{coverage_gaps, GapReport};
 use crate::ingest::{
     self, parse_duration_secs, sanitize_document, SafetyLevel, SafetyReport, SourceDetail,
     SourceSummary, SyncSummary,
@@ -169,6 +170,20 @@ pub enum Commands {
         /// Source slug name.
         name: String,
         /// Output as JSON (sizes in exact bytes).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List the URLs a web Source's pages link to that the vault lacks. Reads only.
+    Gaps {
+        /// Web Source name (every web Source when omitted).
+        name: Option<String>,
+
+        /// Entries shown per list and Source.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
+
+        /// Output as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -468,6 +483,7 @@ fn checks_for_update(command: &Commands) -> bool {
             | Commands::Doctor { .. }
             | Commands::List { json: true, .. }
             | Commands::Show { json: true, .. }
+            | Commands::Gaps { json: true, .. }
             | Commands::Query {
                 format: QueryFormat::Json,
                 ..
@@ -618,6 +634,16 @@ fn dispatch_command<W: Write>(
                 writeln!(out)?;
             } else {
                 write_source_detail(out, &detail)?;
+            }
+            Ok(())
+        }
+        Commands::Gaps { name, limit, json } => {
+            let report = coverage_gaps(&config, name.as_deref(), limit as usize)?;
+            if json {
+                serde_json::to_writer_pretty(&mut *out, &report)?;
+                writeln!(out)?;
+            } else {
+                write_gaps(out, &report)?;
             }
             Ok(())
         }
@@ -1291,6 +1317,101 @@ fn write_size_breakdown<W: Write>(out: &mut W, detail: &SourceDetail) -> std::io
 }
 
 /// The vault total line: the Sources' sum next to the database file size.
+fn write_gaps<W: Write>(out: &mut W, report: &GapReport) -> std::io::Result<()> {
+    if report.sources.is_empty() {
+        return writeln!(out, "No web Sources to check.");
+    }
+    for (index, source) in report.sources.iter().enumerate() {
+        if index > 0 {
+            writeln!(out)?;
+        }
+        writeln!(
+            out,
+            "{}: {} pages stored (max_pages {})",
+            source.name, source.pages, source.max_pages
+        )?;
+        if let Some(error) = &source.error {
+            writeln!(out, "  error: {}", format_terminal_escaped(error))?;
+            continue;
+        }
+        if !source.missed.is_empty() {
+            writeln!(
+                out,
+                "  missed ({} URLs; linking pages, URL):",
+                source.totals.missed
+            )?;
+            for gap in &source.missed {
+                writeln!(
+                    out,
+                    "    {:>4}  {}",
+                    gap.linked_from,
+                    format_terminal_escaped(&gap.url)
+                )?;
+            }
+            write_left_out(out, source.totals.missed - source.missed.len())?;
+        }
+        if !source.out_of_scope.is_empty() {
+            writeln!(
+                out,
+                "  out of scope ({}):",
+                counted(source.totals.out_of_scope, "URL")
+            )?;
+            for group in &source.out_of_scope {
+                write_group(out, &group.prefix, group.urls, group.linked_from)?;
+            }
+            let left = source.out_of_scope_groups - source.out_of_scope.len();
+            write_left_out(out, left)?;
+        }
+        if !source.external.is_empty() {
+            writeln!(
+                out,
+                "  external ({}):",
+                counted(source.totals.external, "URL")
+            )?;
+            for group in &source.external {
+                write_group(out, &group.host, group.urls, group.linked_from)?;
+            }
+            let left = source.external_groups - source.external.len();
+            write_left_out(out, left)?;
+        }
+        if source.missed.is_empty() && source.out_of_scope.is_empty() && source.external.is_empty()
+        {
+            writeln!(out, "  no gaps")?;
+        }
+        if let Some(hint) = &source.hint {
+            writeln!(out, "  hint: {hint}")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_group<W: Write>(
+    out: &mut W,
+    name: &str,
+    urls: usize,
+    linked_from: usize,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "    {}  {}, linked from {}",
+        format_terminal_escaped(name),
+        counted(urls, "URL"),
+        counted(linked_from, "page")
+    )
+}
+
+fn write_left_out<W: Write>(out: &mut W, left: usize) -> std::io::Result<()> {
+    if left > 0 {
+        writeln!(out, "    ... and {left} more (raise --limit)")?;
+    }
+    Ok(())
+}
+
+fn counted(n: usize, noun: &str) -> String {
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{n} {noun}{plural}")
+}
+
 fn write_totals_line<W: Write>(out: &mut W, totals: &ingest::VaultTotals) -> std::io::Result<()> {
     writeln!(
         out,
@@ -1727,6 +1848,116 @@ mod tests {
         let mut buf = Vec::new();
         run_cli_with_writer(cli, &mut buf)?;
         Ok(String::from_utf8(buf)?)
+    }
+
+    fn vault_with_gaps() -> tempfile::TempDir {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        let conn = crate::db::open_rw_db(&config.db_path()).expect("db");
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, kind, origin, max_pages) VALUES
+                 (1, 'docs', 'web', 'https://ex.com/docs', 100),
+                 (2, 'quiet', 'web', 'https://quiet.io/', 500);
+             INSERT INTO pages (source_id, uri, title, content_md, content_hash) VALUES
+                 (1, 'https://ex.com/docs/a', 'A',
+                  '[1](b) [2](c) [3](/api/x) [4](https://gh.io/y)', 'h'),
+                 (2, 'https://quiet.io/', 'Q', 'No links.', 'h');",
+        )
+        .expect("seed");
+        dir
+    }
+
+    #[test]
+    fn gaps_prints_each_list_the_hint_and_no_gaps() {
+        let vault = vault_with_gaps();
+        let before = std::fs::read(vault.path().join("vault.db")).expect("db bytes");
+        let text = run_args(vault.path(), &["gaps", "--limit", "1"]).expect("gaps");
+        for needle in [
+            "docs: 1 pages stored (max_pages 100)",
+            "missed (2 URLs;",
+            "https://ex.com/docs/b",
+            "and 1 more (raise --limit)",
+            "out of scope (1 URL):",
+            "/api/  1 URL, linked from 1 page",
+            "external (1 URL):",
+            "gh.io",
+            "hint: Run `citadel sync docs`",
+            "quiet: 1 pages stored",
+            "no gaps",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        assert!(!text.contains("https://ex.com/docs/c"), "{text}");
+        let after = std::fs::read(vault.path().join("vault.db")).expect("db bytes");
+        assert_eq!(before, after, "gaps never writes");
+    }
+
+    #[test]
+    fn gaps_json_carries_every_field() {
+        let vault = vault_with_gaps();
+        let text = run_args(vault.path(), &["gaps", "docs", "--json"]).expect("gaps");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({"sources": [{
+                "name": "docs",
+                "pages": 1,
+                "max_pages": 100,
+                "error": null,
+                "missed": [
+                    {"url": "https://ex.com/docs/b", "linked_from": 1},
+                    {"url": "https://ex.com/docs/c", "linked_from": 1},
+                ],
+                "out_of_scope": [{"prefix": "/api/", "urls": 1, "linked_from": 1}],
+                "external": [{"host": "gh.io", "urls": 1, "linked_from": 1}],
+                "totals": {"missed": 2, "out_of_scope": 1, "external": 1},
+                "hint": "Run `citadel sync docs`; its max depth or robots.txt may keep these \
+                         pages out. A new Source or --include patterns would cover the top \
+                         out-of-scope group.",
+            }]})
+        );
+    }
+
+    #[test]
+    fn gaps_json_suppresses_the_update_notice_and_limit_starts_at_one() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        let json = parse(&["citadel", "gaps", "--json"]).expect("parse");
+        assert!(!checks_for_update(&json));
+        let text = parse(&["citadel", "gaps"]).expect("parse");
+        assert!(checks_for_update(&text));
+        assert!(parse(&["citadel", "gaps", "--limit", "0"]).is_err());
+    }
+
+    #[test]
+    fn gaps_escapes_remote_text_and_leaves_a_missing_vault_missing() {
+        let dir = tempdir().expect("tempdir");
+        let text = run_args(dir.path(), &["gaps"]).expect("gaps");
+        assert!(text.contains("No web Sources"), "{text}");
+        assert!(!dir.path().join("vault.db").exists());
+
+        let report = GapReport {
+            sources: vec![crate::ingest::web::gaps::SourceGaps {
+                name: "docs".into(),
+                pages: 0,
+                max_pages: 1,
+                error: Some("bad\u{1b}[31m\u{202e}".into()),
+                missed: Vec::new(),
+                out_of_scope: Vec::new(),
+                external: Vec::new(),
+                totals: Default::default(),
+                hint: None,
+                out_of_scope_groups: 0,
+                external_groups: 0,
+            }],
+        };
+        let mut out = Vec::new();
+        write_gaps(&mut out, &report).expect("write");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert!(!text.contains("no gaps"), "{text}");
     }
 
     #[test]

@@ -1,6 +1,5 @@
 //! Coverage gaps: the URLs a web Source's Pages link to that the vault has no Page for.
 //! Read-only and offline: it reads stored Markdown and never fetches.
-#![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,8 +7,10 @@ use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use serde::Serialize;
 use url::Url;
 
-use super::WebScope;
-use crate::ingest::SourceRecord;
+use super::{web_origin_and_scope, WebScope};
+use crate::config::VaultConfig;
+use crate::error::{Result, VaultError};
+use crate::ingest::{all_sources, find_source_by_name, read_vault, SourceKind, SourceRecord};
 
 /// The host an older version of the converter resolved relative links against.
 const PLACEHOLDER_HOST: &str = "example.net";
@@ -363,11 +364,161 @@ fn hint(source: &SourceRecord, pages: u64, totals: &GapTotals) -> Option<String>
     (!hints.is_empty()).then(|| hints.join(" "))
 }
 
+/// Pages whose content one read returns, so the read timeout bounds a batch, not the vault.
+const CONTENT_BATCH: u32 = 100;
+/// URIs one read returns.
+const URI_BATCH: u32 = 5_000;
+
+/// The coverage gaps of one web Source by name, or of every web Source, each list cut to
+/// `limit`. Never writes, never fetches, and never creates a missing vault.
+pub fn coverage_gaps(config: &VaultConfig, name: Option<&str>, limit: usize) -> Result<GapReport> {
+    let sources = web_sources(config, name)?;
+    if sources.is_empty() {
+        return Ok(GapReport::default());
+    }
+    let stored = stored_keys(config)?;
+    let sources = sources
+        .iter()
+        .map(|source| check_source(config, source, &stored, limit))
+        .collect::<Result<_>>()?;
+    Ok(GapReport { sources })
+}
+
+fn web_sources(config: &VaultConfig, name: Option<&str>) -> Result<Vec<SourceRecord>> {
+    let Some(name) = name else {
+        let mut sources = all_sources(config)?;
+        sources.retain(|source| source.kind == SourceKind::Web);
+        return Ok(sources);
+    };
+    let source = find_source_by_name(config, name)?;
+    if source.kind != SourceKind::Web {
+        return Err(VaultError::Validation(format!(
+            "source '{name}' is a local folder; only web Sources are checked for gaps"
+        )));
+    }
+    Ok(vec![source])
+}
+
+/// The coverage key of every Page of the vault, whatever its Source and status.
+fn stored_keys(config: &VaultConfig) -> Result<HashSet<String>> {
+    let mut keys = HashSet::new();
+    let mut after = 0;
+    loop {
+        let batch: Vec<(i64, String)> = read_vault(
+            config,
+            || Ok(Vec::new()),
+            |conn| {
+                let mut stmt =
+                    conn.prepare("SELECT id, uri FROM pages WHERE id > ?1 ORDER BY id LIMIT ?2")?;
+                let rows = stmt
+                    .query_map((after, URI_BATCH), |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            },
+        )?;
+        let Some((last, _)) = batch.last() else {
+            return Ok(keys);
+        };
+        after = *last;
+        keys.extend(
+            batch
+                .iter()
+                .filter_map(|(_, uri)| Url::parse(uri).ok())
+                .map(|url| coverage_key(&url)),
+        );
+    }
+}
+
+struct PageText {
+    id: i64,
+    uri: String,
+    markdown: String,
+}
+
+/// The next active Pages of a Source after Page id `after`, at most `limit` of them.
+fn active_pages_after(
+    config: &VaultConfig,
+    source_id: i64,
+    after: i64,
+    limit: u32,
+) -> Result<Vec<PageText>> {
+    read_vault(
+        config,
+        || Ok(Vec::new()),
+        |conn| {
+            // `+` keeps SQLite on the rowid order: through the Source index it would sort
+            // the content of every remaining Page for each batch.
+            let mut stmt = conn.prepare(
+                "SELECT id, uri, content_md FROM pages
+                 WHERE id > ?1 AND +source_id = ?2 AND +status = 'active'
+                 ORDER BY id LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map((after, source_id, limit), |row| {
+                    Ok(PageText {
+                        id: row.get(0)?,
+                        uri: row.get(1)?,
+                        markdown: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        },
+    )
+}
+
+fn page_count(config: &VaultConfig, source_id: i64) -> Result<u64> {
+    read_vault(
+        config,
+        || Ok(0),
+        |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pages WHERE source_id = ?1",
+                [source_id],
+                |row| row.get(0),
+            )?;
+            Ok(u64::try_from(count).unwrap_or_default())
+        },
+    )
+}
+
+fn check_source(
+    config: &VaultConfig,
+    source: &SourceRecord,
+    stored: &HashSet<String>,
+    limit: usize,
+) -> Result<SourceGaps> {
+    let pages = page_count(config, source.id)?;
+    let scope = match web_origin_and_scope(source) {
+        Ok((_, scope)) => scope,
+        Err(err) => {
+            return Ok(SourceGaps {
+                error: Some(err.to_string()),
+                ..unchecked(source, pages)
+            })
+        }
+    };
+    let mut tally = Tally::default();
+    let mut after = 0;
+    loop {
+        let batch = active_pages_after(config, source.id, after, CONTENT_BATCH)?;
+        let Some(last) = batch.last() else {
+            break;
+        };
+        after = last.id;
+        // Parsed outside the timed read; the text is dropped with the batch.
+        for page in &batch {
+            let links = page_links(&page.uri, &page.markdown);
+            tally.add_page(&scope, stored, page.id, links);
+        }
+    }
+    Ok(source_gaps(source, pages, tally, limit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::web::web_origin_and_scope;
-    use crate::ingest::{SafetyLevel, SourceKind};
+    use crate::ingest::SafetyLevel;
 
     fn links(uri: &str, md: &str) -> Vec<String> {
         page_links(uri, md).iter().map(Url::to_string).collect()
@@ -626,5 +777,97 @@ mod tests {
 
         let none = report(&web_source(500, &[], &[]), &[], 3, &[], 10);
         assert_eq!(none.hint, None);
+    }
+
+    /// A vault with web Sources `docs` and `other`, and the local Source `notes`.
+    fn seeded_vault() -> (tempfile::TempDir, VaultConfig, rusqlite::Connection) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        let conn = crate::db::open_rw_db(&config.db_path()).expect("db");
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, kind, origin) VALUES
+                 (1, 'docs', 'web', 'https://ex.com/docs'),
+                 (2, 'other', 'web', 'https://other.com/'),
+                 (3, 'notes', 'local', '/tmp/notes');
+             INSERT INTO pages (source_id, uri, title, content_md, content_hash, status) VALUES
+                 (1, 'https://ex.com/docs/a', 'A',
+                  '[g](gone) [o](https://other.com/held) [s](old) [e](broken)', 'h', 'active'),
+                 (1, 'https://ex.com/docs/old', 'S', '[x](from-stale)', 'h', 'stale'),
+                 (1, 'https://ex.com/docs/broken', 'E', '[x](from-error)', 'h', 'error'),
+                 (2, 'https://other.com/held', 'H', 'No links.', 'h', 'active'),
+                 (3, 'n.md', 'N', '[x](https://ex.com/docs/from-notes)', 'h', 'active');",
+        )
+        .expect("seed");
+        (dir, config, conn)
+    }
+
+    #[test]
+    fn a_page_of_any_source_and_status_covers_and_only_active_pages_link() {
+        let (_dir, config, _conn) = seeded_vault();
+        let report = coverage_gaps(&config, None, 10).expect("gaps");
+        let names: Vec<&str> = report.sources.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["docs", "other"]);
+        let docs = &report.sources[0];
+        let missed: Vec<&str> = docs.missed.iter().map(|m| m.url.as_str()).collect();
+        assert_eq!(missed, ["https://ex.com/docs/gone"]);
+        assert_eq!(docs.totals.external, 0);
+        assert_eq!(docs.pages, 3);
+    }
+
+    #[test]
+    fn only_a_known_web_source_can_be_named() {
+        let (_dir, config, _conn) = seeded_vault();
+        let one = coverage_gaps(&config, Some("other"), 10).expect("gaps");
+        assert_eq!(one.sources.len(), 1);
+        let local = coverage_gaps(&config, Some("notes"), 10).expect_err("local");
+        assert!(local.to_string().contains("only web Sources"), "{local}");
+        let unknown = coverage_gaps(&config, Some("nope"), 10).expect_err("unknown");
+        assert!(matches!(unknown, VaultError::NotFound(_)), "{unknown}");
+    }
+
+    #[test]
+    fn a_source_with_broken_patterns_does_not_stop_the_others() {
+        let (_dir, config, conn) = seeded_vault();
+        conn.execute(
+            "UPDATE sources SET include_patterns = '[\"[\"]' WHERE name = 'docs'",
+            [],
+        )
+        .expect("break patterns");
+        let report = coverage_gaps(&config, None, 10).expect("gaps");
+        let error = report.sources[0].error.as_deref().expect("error");
+        assert!(error.contains("pattern"), "{error}");
+        assert_eq!(report.sources[0].pages, 3);
+        assert_eq!(report.sources[1].error, None);
+    }
+
+    #[test]
+    fn pages_are_read_in_bounded_batches_and_all_of_them() {
+        let (_dir, config, conn) = seeded_vault();
+        let extra = CONTENT_BATCH * 2 + 1;
+        for n in 0..extra {
+            conn.execute(
+                "INSERT INTO pages (source_id, uri, content_md, content_hash)
+                 VALUES (1, ?1, ?2, 'h')",
+                [
+                    format!("https://ex.com/docs/p{n}"),
+                    format!("[l](missing-{n})"),
+                ],
+            )
+            .expect("page");
+        }
+        let batch = active_pages_after(&config, 1, 0, CONTENT_BATCH).expect("batch");
+        assert_eq!(batch.len(), CONTENT_BATCH as usize);
+        let report = coverage_gaps(&config, Some("docs"), 1).expect("gaps");
+        // `gone` from the seed and one link per extra Page.
+        assert_eq!(report.sources[0].totals.missed, extra as usize + 1);
+    }
+
+    #[test]
+    fn a_missing_vault_is_not_created() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        let report = coverage_gaps(&config, None, 10).expect("gaps");
+        assert!(report.sources.is_empty());
+        assert!(!config.db_path().exists());
     }
 }
