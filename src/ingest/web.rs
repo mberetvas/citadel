@@ -12,9 +12,10 @@ use url::Url;
 use crate::error::{Result, VaultError};
 use crate::ingest::persist::{OnWritten, SyncPages};
 use crate::ingest::SourceRecord;
-use crate::sources::origin::{is_private_host, HostLookup, OriginRoute};
+use crate::sources::origin::{HostLookup, OriginRoute};
 
 mod collected;
+mod connect;
 
 pub(crate) use collected::extract_html_markdown_and_title;
 use collected::{Collected, CollectedPages, LaterCrawl, PageCounts};
@@ -737,8 +738,7 @@ fn millis(duration: Duration) -> u64 {
 #[derive(Debug, Clone)]
 pub(crate) struct WebAccess {
     pub(crate) route: OriginRoute,
-    // Used from Task 6 of the security-hardening plan, which removes this attribute.
-    #[allow(dead_code)]
+    /// Resolves host names when the clients connect.
     pub(crate) lookup: Arc<dyn HostLookup>,
 }
 
@@ -870,6 +870,11 @@ async fn execute_web_crawl(
     if source.render_js && !cfg!(feature = "chrome") {
         tracing::warn!(source = %source.name, "{}", NO_CHROME_WARNING);
         warnings.push(NO_CHROME_WARNING.to_string());
+    }
+    connect::check_proxy_scheme(access)?;
+    if matches!(access.route, OriginRoute::Proxied { .. }) {
+        tracing::warn!(source = %source.name, "{}", connect::PROXIED_WARNING);
+        warnings.push(connect::PROXIED_WARNING.to_string());
     }
 
     let discovery_start = std::time::Instant::now();
@@ -1169,6 +1174,10 @@ async fn run_website_crawl(
     } else {
         None
     };
+    // spider takes the client when a crawl starts, so each crawl is handed its own.
+    if let Some(client) = connect::crawler_client(website, access)? {
+        website.set_http_client(client);
+    }
 
     // The collector keeps pages here, not in its return value, so a stalled crawl's pages
     // survive the collector being stopped.
@@ -1258,7 +1267,7 @@ async fn confirm_render_failures(pages: &mut [Page], access: &WebAccess) {
     if !suspects {
         return;
     }
-    let client = match build_seed_http_client(access) {
+    let client = match connect::seed_client(access) {
         Ok(client) => client,
         Err(err) => {
             tracing::warn!(error = %err, "failed to build HTTP client to confirm page errors");
@@ -1306,7 +1315,7 @@ fn confirmed_status(
 }
 
 async fn discover_seed_urls(origin: &Url, scope: &WebScope, access: &WebAccess) -> Vec<Url> {
-    let client = match build_seed_http_client(access) {
+    let client = match connect::seed_client(access) {
         Ok(c) => c,
         Err(err) => {
             tracing::warn!(error = %err, "failed to build HTTP client for llms.txt/sitemap seeding");
@@ -1356,27 +1365,6 @@ async fn discover_seed_urls(origin: &Url, scope: &WebScope, access: &WebAccess) 
     }
 
     seeds
-}
-
-fn build_seed_http_client(
-    access: &WebAccess,
-) -> std::result::Result<reqwest::Client, reqwest::Error> {
-    let allow_local = access.allows_private_hosts();
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > 5 {
-            return attempt.error("too many redirects");
-        }
-        if !allow_local && is_private_host(attempt.url()) {
-            return attempt.error("SSRF blocked: redirect to internal address");
-        }
-        attempt.follow()
-    });
-
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(SEED_FETCH_TIMEOUT_SECS))
-        .user_agent(USER_AGENT)
-        .redirect(policy)
-        .build()
 }
 
 async fn fetch_text_if_ok(client: &reqwest::Client, url: &Url) -> Option<String> {
@@ -1909,11 +1897,12 @@ mod tests {
 
     use tokio::net::TcpListener;
 
-    use super::WebAccess;
+    use super::{connect, WebAccess};
     use crate::config::VaultConfig;
     use crate::db::open_rw_db;
-    use crate::ingest::persist::SyncPages;
+    use crate::ingest::persist::{PageIngestOutcome, SyncPages};
     use crate::ingest::SourceKind;
+    use crate::sources::origin::{MapLookup, OriginRoute};
     use crate::sources::{AddSourceParams, Added, SourceLifecycle};
 
     type FixtureRouteMap = Arc<RwLock<HashMap<String, (StatusCode, String, String)>>>;
@@ -2904,6 +2893,195 @@ doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
         assert!(content.contains("shadowbodytoken"), "missing: {content}");
     }
 
+    /// A `tracing` writer that keeps what is logged.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("capture lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn text(&self) -> String {
+            let bytes = self.0.lock().expect("capture lock").clone();
+            String::from_utf8(bytes).expect("utf-8 log")
+        }
+    }
+
+    /// Access on `route`, for an Origin named `docs.test` that now resolves to the loopback
+    /// fixture; the returned lookup tells what was looked up.
+    fn rebound_access(route: OriginRoute) -> (WebAccess, MapLookup) {
+        let lookup = MapLookup::new(&[("docs.test", &["127.0.0.1"])]);
+        let access = WebAccess {
+            route,
+            lookup: Arc::new(lookup.clone()),
+        };
+        (access, lookup)
+    }
+
+    fn proxied(proxy: &str) -> OriginRoute {
+        OriginRoute::Proxied {
+            proxy: url::Url::parse(proxy).expect("proxy URL"),
+        }
+    }
+
+    /// The request targets a fixture server served.
+    fn requested(state: &FixtureState) -> Vec<String> {
+        let requests = state.requests.read().expect("lock requests");
+        requests.iter().map(|(uri, ..)| uri.clone()).collect()
+    }
+
+    fn docs_fixture() -> FixtureState {
+        let state = FixtureState::default();
+        state.set_text("/robots.txt", StatusCode::OK, "User-agent: *\nAllow: /\n");
+        state.set_html("/docs/", StatusCode::OK, &raw_page("Docs", &[]));
+        state
+    }
+
+    /// Run the crawler over `origin` the way a Sync does.
+    async fn crawl(origin: &str, access: &WebAccess) -> Vec<spider::page::Page> {
+        let origin = url::Url::parse(origin).expect("origin");
+        let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
+        let mut site = super::configure_website(&origin, &scope, access, 10, 1, false);
+        super::run_website_crawl(&mut site, false, access, Duration::from_secs(30))
+            .await
+            .expect("crawl")
+            .pages
+    }
+
+    #[tokio::test]
+    async fn direct_route_seed_client_never_connects_to_a_private_resolution() {
+        let state = docs_fixture();
+        let (addr, server) = spawn_fixture_server(state.clone()).await;
+        let (access, lookup) = rebound_access(OriginRoute::Direct { addresses: vec![] });
+
+        let client = connect::seed_client(&access).expect("client");
+        let result = client
+            .get(format!("http://docs.test:{}/llms.txt", addr.port()))
+            .send()
+            .await;
+        server.abort();
+
+        assert!(result.is_err());
+        assert_eq!(requested(&state), [""; 0]);
+        assert_eq!(lookup.calls(), vec!["docs.test"]);
+    }
+
+    #[tokio::test]
+    async fn direct_route_crawler_never_connects_to_a_private_resolution() {
+        let state = docs_fixture();
+        let (addr, server) = spawn_fixture_server(state.clone()).await;
+        let (access, lookup) = rebound_access(OriginRoute::Direct { addresses: vec![] });
+
+        let pages = crawl(&format!("http://docs.test:{}/docs/", addr.port()), &access).await;
+        server.abort();
+
+        assert_eq!(requested(&state), [""; 0]);
+        assert!(
+            lookup.calls().iter().any(|h| h == "docs.test"),
+            "spider must use the client it was handed"
+        );
+        assert!(!pages.iter().any(|page| page.status_code.is_success()));
+    }
+
+    #[tokio::test]
+    async fn proxied_route_sends_requests_to_the_proxy_only() {
+        let state = docs_fixture();
+        let (addr, server) = spawn_fixture_server(state.clone()).await;
+        let (access, lookup) = rebound_access(proxied(&format!("http://{addr}")));
+
+        let client = connect::seed_client(&access).expect("client");
+        client
+            .get("http://pub.test/llms.txt")
+            .send()
+            .await
+            .expect("answer from the proxy");
+        assert_eq!(requested(&state), ["http://pub.test/llms.txt"]);
+
+        let pages = crawl("http://pub.test/docs/", &access).await;
+        server.abort();
+        assert!(pages.iter().any(|page| page.status_code.is_success()));
+        let requested = requested(&state);
+        for target in ["http://pub.test/robots.txt", "http://pub.test/docs/"] {
+            assert!(requested.iter().any(|r| r == target), "{requested:?}");
+        }
+        assert!(lookup.calls().is_empty(), "{:?}", lookup.calls());
+    }
+
+    /// Collect the docs fixture through `proxy`, and what that logs. Every test that reaches the
+    /// proxy warning goes through here: `tracing` caches per log statement whether anyone
+    /// listens, so reaching it once without a subscriber could silence it for the others.
+    async fn collect_through(proxy: &str) -> (crate::error::Result<SyncPages>, String) {
+        let site = add_unsynced_docs_source(&docs_fixture(), AddSourceParams::default()).await;
+        let proxy = proxy.replace("{fixture}", &site.addr.to_string());
+        let (access, _) = rebound_access(proxied(&proxy));
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let result = super::collect(&site.source, false, &access).await;
+        drop(guard);
+        site.server.abort();
+        (result, captured.text())
+    }
+
+    #[tokio::test]
+    async fn proxied_warning_never_shows_the_proxy_url() {
+        let (result, log) = collect_through("http://user:pw@{fixture}").await;
+        let warnings = result.expect("collect").warnings;
+        let count = |text: &str| text.matches(connect::PROXIED_WARNING).count();
+        assert_eq!(count(&warnings.join("\n")), 1, "{warnings:?}");
+        assert_eq!(count(&log), 1, "{log}");
+        assert!(!log.contains("user:pw"), "{log}");
+        assert!(!warnings.iter().any(|w| w.contains("user:pw")));
+    }
+
+    #[tokio::test]
+    async fn unreachable_proxy_sync_never_shows_the_proxy_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed = listener.local_addr().expect("local_addr");
+        drop(listener);
+        let (result, log) = collect_through(&format!("http://user:s3cret@{closed}")).await;
+        let result = match result {
+            Ok(pages) => {
+                let failures = pages.outcomes.iter().filter_map(|outcome| match outcome {
+                    PageIngestOutcome::Failed { error_message, .. } => Some(error_message.clone()),
+                    _ => None,
+                });
+                failures
+                    .chain(pages.warnings.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            Err(err) => format!("{err} {err:?}"),
+        };
+        assert!(log.contains(connect::PROXIED_WARNING), "{log}");
+        assert!(!log.contains("s3cret"), "{log}");
+        assert!(!result.contains("s3cret"), "{result}");
+        assert!(!result.contains(&closed.to_string()), "{result}");
+    }
+
+    #[tokio::test]
+    async fn socks_proxy_fails_the_sync_naming_the_scheme() {
+        let (result, log) = collect_through("socks5://user:s3cret@{fixture}").await;
+        let Err(err) = result else {
+            panic!("a SOCKS proxy must fail the Sync");
+        };
+        let err = err.to_string();
+        assert!(err.contains("'socks5'"), "{err}");
+        assert!(!err.contains("s3cret") && !log.contains("s3cret"));
+    }
+
     /// Every crawl skips spider's own sitemap pass (issue #23) and fetches a failed or cut-off
     /// page once more (issue #38), static or rendered.
     #[test]
@@ -2922,7 +3100,6 @@ doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
     /// may stay on private hosts.
     #[test]
     fn redirect_policy_follows_the_route_not_the_url_text() {
-        use crate::sources::origin::OriginRoute;
         use spider::configuration::RedirectPolicy;
 
         let origin = url::Url::parse("http://intra.test/docs/").expect("origin");
@@ -3515,17 +3692,6 @@ setTimeout(function () {{
 
     /// The `web_sync_summary` line a web Sync's `on_written` hook logs for a write.
     fn summary_line_after_write(site: &UnsyncedSite, ok: bool, took: Duration) -> String {
-        #[derive(Clone, Default)]
-        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("capture lock").extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let captured = Captured::default();
         let writer = captured.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -3534,8 +3700,7 @@ setTimeout(function () {{
             .finish();
         let hook = super::log_after_write(site.source.clone(), super::WebSyncAccounting::default());
         tracing::subscriber::with_default(subscriber, || hook(ok, took));
-        let bytes = captured.0.lock().expect("capture lock").clone();
-        String::from_utf8(bytes).expect("utf-8 log")
+        captured.text()
     }
 
     #[tokio::test]
