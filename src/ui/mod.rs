@@ -3,7 +3,7 @@ pub mod api;
 use std::net::SocketAddr;
 
 use axum::extract::{Path, Request};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -229,27 +229,23 @@ async fn shutdown_signal() {
     }
 }
 
-/// CSRF guard rejecting cross-origin or non-loopback `Origin`/`Host` headers on mutating requests.
+/// CSRF and DNS-rebinding guard: refuses every request, reads included, whose `Origin` or
+/// `Host` header is present and not loopback.
 async fn origin_host_guard(request: Request, next: Next) -> Response {
-    if matches!(
-        *request.method(),
-        Method::POST | Method::DELETE | Method::PUT | Method::PATCH
-    ) {
-        if let Err(msg) = validate_mutating_headers(request.headers()) {
-            return (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response();
-        }
+    if let Err(msg) = validate_request_headers(request.headers()) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response();
     }
     next.run(request).await
 }
 
-fn validate_mutating_headers(headers: &HeaderMap) -> std::result::Result<(), &'static str> {
+fn validate_request_headers(headers: &HeaderMap) -> std::result::Result<(), &'static str> {
     if let Some(origin_val) = headers.get(header::ORIGIN) {
         let origin_str = origin_val
             .to_str()
             .map_err(|_| "invalid Origin header encoding")?;
         let parsed = Url::parse(origin_str).map_err(|_| "invalid Origin header URL")?;
         if !matches!(parsed.scheme(), "http" | "https") || !is_loopback_host(parsed.host()) {
-            return Err("cross-origin mutating requests are forbidden");
+            return Err("cross-origin requests are forbidden");
         }
     }
 
@@ -266,7 +262,7 @@ fn validate_mutating_headers(headers: &HeaderMap) -> std::result::Result<(), &'s
             || parsed.password().is_some()
             || !is_loopback_host(parsed.host())
         {
-            return Err("non-loopback Host header is forbidden on mutating requests");
+            return Err("non-loopback Host header is forbidden");
         }
     }
 
@@ -955,6 +951,120 @@ mod tests {
             .await
             .expect("loopback post response");
         assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    /// Both routers over one vault holding page 1, labelled for assertion messages.
+    fn guarded_routers() -> (tempfile::TempDir, [(&'static str, Router); 2]) {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let config = VaultConfig::new(vault_dir.path());
+        open_rw_db(&config.db_path())
+            .expect("open_rw_db")
+            .execute_batch(
+                "INSERT INTO sources (id, name, kind, origin) VALUES (1, 'docs', 'local', '/tmp/docs');
+                 INSERT INTO pages (id, source_id, uri, title, content_md, content_hash)
+                 VALUES (1, 1, 'a.md', 'A', 'Alpha notes about the vault.', 'h1');",
+            )
+            .expect("seed");
+        let routers = [
+            ("ui", build_router(config.clone())),
+            ("serve", build_serve_router(config)),
+        ];
+        (vault_dir, routers)
+    }
+
+    async fn send_with_headers(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        headers: &[(header::HeaderName, &str)],
+    ) -> axum::response::Response {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            req = req.header(name, *value);
+        }
+        app.clone()
+            .oneshot(req.body(Body::empty()).expect("build request"))
+            .await
+            .expect("response")
+    }
+
+    #[tokio::test]
+    async fn refuses_reads_under_a_foreign_host() {
+        let (_vault, routers) = guarded_routers();
+        let foreign = [(header::HOST, "evil.example:4317")];
+        for (router, app) in &routers {
+            let mut uris = vec![
+                "/",
+                "/app.js",
+                "/api/health",
+                "/api/sources",
+                "/api/pages/1",
+            ];
+            if *router == "serve" {
+                uris.push("/mcp");
+            }
+            for uri in uris {
+                // The route answers without the foreign Host, so the 403 is the guard's.
+                let resp = send_with_headers(app, Method::GET, uri, &[]).await;
+                assert_eq!(resp.status(), StatusCode::OK, "{router} {uri}");
+
+                let resp = send_with_headers(app, Method::GET, uri, &foreign).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{router} {uri}");
+                assert_eq!(
+                    resp.headers()["content-security-policy"],
+                    CONTENT_SECURITY_POLICY
+                );
+                assert_eq!(
+                    read_json_body(resp).await,
+                    json!({"error": "non-loopback Host header is forbidden"})
+                );
+            }
+            for method in [Method::HEAD, Method::OPTIONS] {
+                let resp = send_with_headers(app, method.clone(), "/api/sources", &foreign).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{router} {method}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn allows_reads_under_a_loopback_or_absent_host() {
+        let (_vault, routers) = guarded_routers();
+        for (router, app) in &routers {
+            for host in [
+                Some("127.0.0.1:4317"),
+                Some("127.0.0.1"),
+                Some("localhost:4317"),
+                Some("LOCALHOST:4317"),
+                Some("[::1]:4317"),
+                None,
+            ] {
+                let headers: Vec<_> = host.map(|h| (header::HOST, h)).into_iter().collect();
+                let resp = send_with_headers(app, Method::GET, "/api/sources", &headers).await;
+                assert_eq!(resp.status(), StatusCode::OK, "{router} {host:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_reads_with_a_foreign_origin() {
+        let (_vault, routers) = guarded_routers();
+        for (router, app) in &routers {
+            let resp = send_with_headers(
+                app,
+                Method::GET,
+                "/api/sources",
+                &[
+                    (header::ORIGIN, "https://evil.example"),
+                    (header::HOST, "127.0.0.1:4317"),
+                ],
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{router}");
+            assert_eq!(
+                read_json_body(resp).await,
+                json!({"error": "cross-origin requests are forbidden"})
+            );
+        }
     }
 
     #[tokio::test]
