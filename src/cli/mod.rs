@@ -211,6 +211,12 @@ pub enum Commands {
         format: QueryFormat,
     },
 
+    /// Commit a documentation excerpt, check it against the vault and rebuild it.
+    Pack {
+        #[command(subcommand)]
+        command: PackCommands,
+    },
+
     /// Run the all-in-one server (daemon + Web UI + MCP Streamable HTTP on /mcp).
     Serve {
         /// Socket address to bind (also respects CITADEL_BIND).
@@ -382,6 +388,33 @@ pub enum DaemonCommands {
     Install,
     /// Uninstall the OS background service.
     Uninstall,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PackCommands {
+    /// Write the best-matching Sections as one Markdown file.
+    Build {
+        /// Words every Section must match (a trailing * is a prefix).
+        #[arg(value_name = "TERMS")]
+        terms: String,
+
+        /// Limit to this Source (repeatable).
+        #[arg(long = "source", value_name = "NAME")]
+        sources: Vec<String>,
+
+        /// Most words of documentation in the pack.
+        #[arg(long, default_value_t = crate::pack::DEFAULT_MAX_WORDS,
+              value_parser = clap::value_parser!(u64).range(1..))]
+        max_words: u64,
+
+        /// Write to this file instead of standard output.
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+
+        /// Replace an existing file.
+        #[arg(long, requires = "output")]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -699,6 +732,26 @@ fn dispatch_command<W: Write>(
             write_query_result(out, &result, format)?;
             Ok(())
         }
+        Commands::Pack { command } => match command {
+            PackCommands::Build {
+                terms,
+                sources,
+                max_words,
+                output,
+                force,
+            } => {
+                crate::pack::build(
+                    &config,
+                    &terms,
+                    &sources,
+                    max_words,
+                    output.as_deref(),
+                    force,
+                    out,
+                )?;
+                Ok(())
+            }
+        },
         Commands::Serve { bind, .. } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
