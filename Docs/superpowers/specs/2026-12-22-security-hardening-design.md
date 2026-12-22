@@ -276,6 +276,13 @@ Lessons (one rule per finding).
   page, wherever Chrome's own local-network protection does not stop it. Any website the
   user opens in a normal browser can do the same, so this is the browser's threat model,
   not a hole Citadel adds; the document stamp cannot see it.
+- When a rendered first page of a crawl is swapped for another document and that document is
+  a Next.js app, the crawler requests that app's `/_next/static/<build id>/_ssgManifest.js`
+  path at the Origin before any Citadel check runs (spider does this on the first page of
+  each crawl). A hostile Origin can so learn a private Next.js build id; the path holds no
+  query string, and no content, link or page address leaks. Stopping it means halting every
+  top-level document of another origin, which also hits legitimate redirects, so it is left
+  for a task of its own (author's call).
 - In Citadel's own Chrome, page scripts can still send blind requests to other hosts. A
   slow DNS rebind of a second host inside a frame could in theory pass data back to the
   pinned page; the 10 s per-page cap and Chrome's own host cache make this impractical.
