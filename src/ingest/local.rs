@@ -912,7 +912,22 @@ mod tests {
         }
 
         impl Folders {
+            /// `tracing` caches per log statement whether anyone listens, and the thread that
+            /// reaches the statement first can answer for all of them: a test without a
+            /// subscriber would switch the escaping-link warning off for the test that reads
+            /// it. So the first walk over an escaping link has a subscriber, and every other
+            /// test waits for it.
             fn new() -> Self {
+                static WARNING_REGISTERED: std::sync::Once = std::sync::Once::new();
+                WARNING_REGISTERED.call_once(|| {
+                    let folders = Self::create();
+                    folders.link("../outside/credentials", "leak.md");
+                    folders.log_of_a_walk();
+                });
+                Self::create()
+            }
+
+            fn create() -> Self {
                 let parent = tempdir().expect("parent tempdir");
                 let root = parent.path().join("root");
                 let outside = parent.path().join("outside");
@@ -941,6 +956,34 @@ mod tests {
 
             async fn source(&self) -> LocalVault {
                 LocalVault::new(self.vault.path(), &self.root, "docs").await
+            }
+
+            /// What one walk of the folder logs.
+            fn log_of_a_walk(&self) -> String {
+                #[derive(Clone, Default)]
+                struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+                impl std::io::Write for Captured {
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        self.0.lock().expect("capture lock").extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+
+                let captured = Captured::default();
+                let writer = captured.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish();
+                tracing::subscriber::with_default(subscriber, || {
+                    collect("docs", &self.root, &[], &[], SafetyLevel::Low, false)
+                })
+                .expect("collect");
+                let bytes = captured.0.lock().expect("capture lock").clone();
+                String::from_utf8(bytes).expect("utf-8 log")
             }
         }
 
@@ -1259,34 +1302,12 @@ mod tests {
 
         #[test]
         fn escaping_link_is_logged_without_its_content() {
-            #[derive(Clone, Default)]
-            struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-            impl std::io::Write for Captured {
-                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                    self.0.lock().expect("capture lock").extend_from_slice(buf);
-                    Ok(buf.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-
             let folders = Folders::new();
             folders.write("ok.md");
             folders.link("../outside/credentials", "leak.md");
-            let captured = Captured::default();
-            let writer = captured.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .finish();
-            tracing::subscriber::with_default(subscriber, || {
-                collect("docs", &folders.root, &[], &[], SafetyLevel::Low, false)
-            })
-            .expect("collect");
 
-            let bytes = captured.0.lock().expect("capture lock").clone();
-            let log = String::from_utf8(bytes).expect("utf-8 log");
+            let log = folders.log_of_a_walk();
+
             assert!(
                 log.lines().any(|line| line.contains("WARN")
                     && line.contains("docs")
