@@ -9,8 +9,18 @@ use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
 use crate::ui::build_serve_router;
 
-/// Default bind address for `citadel serve`.
-pub const DEFAULT_SERVE_BIND: &str = "0.0.0.0:4317";
+/// Default bind address for `citadel serve`: loopback, because `serve` has no authentication.
+pub const DEFAULT_SERVE_BIND: &str = "127.0.0.1:4317";
+
+/// The startup warning for a bind other machines can reach, or `None` when there is nothing to
+/// warn about. In a container the published port is the control, so any bind is fine there.
+pub(crate) fn exposure_warning(addr: &SocketAddr, in_container: bool) -> Option<&'static str> {
+    (!addr.ip().is_loopback() && !in_container).then_some(
+        "citadel serve is reachable from the network and has no authentication: anyone who can \
+         connect can read and change the vault. Bind 127.0.0.1 (the default) or put it behind an \
+         authenticating proxy.",
+    )
+}
 
 /// Bind a TCP listener on `bind_addr` and return both the listener and its resolved local address.
 pub async fn bind_listener(bind_addr: &str) -> Result<(TcpListener, SocketAddr)> {
@@ -60,6 +70,10 @@ pub async fn run_serve(
         mcp = %format!("http://{actual_addr}/mcp"),
         "citadel serve listening"
     );
+    if let Some(warning) = exposure_warning(&actual_addr, crate::update::is_running_in_container())
+    {
+        tracing::warn!(bind = %actual_addr, "{warning}");
+    }
     run_serve_with_listener(config, listener, cancel).await
 }
 
@@ -89,6 +103,21 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
+
+    #[test]
+    fn exposure_warning_only_for_a_non_loopback_bind_outside_a_container() {
+        let w = |a: &str, c| exposure_warning(&a.parse().expect("addr"), c);
+        for exposed in ["0.0.0.0:4317", "192.168.1.5:4317", "[::]:4317"] {
+            assert!(w(exposed, false).is_some(), "{exposed}");
+        }
+        for safe in ["127.0.0.1:4317", "[::1]:4317"] {
+            assert!(w(safe, false).is_none(), "{safe}");
+        }
+        assert!(w("0.0.0.0:4317", true).is_none());
+        assert!(w("0.0.0.0:4317", false)
+            .expect("msg")
+            .contains("no authentication"));
+    }
 
     #[tokio::test]
     async fn serves_ui_api_health_and_mcp_on_single_port() {
