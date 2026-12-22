@@ -1,0 +1,49 @@
+# change-radar: which doc changes can break me
+
+Branch `mb/feat-change-radar`, from `main` @ fbd5884.
+
+## Problem
+
+After a week of Syncs the change list holds typo fixes, new nav entries and, somewhere, a removed parameter. Reading every diff to find that one does not happen.
+
+## How it differs
+
+- [changedetection.io](https://changedetection.io/tutorial/ai-summary-and-change-detection-bring-your-own-key) sorts out important changes with an LLM and your own API key.
+- [Firecrawl change tracking](https://docs.firecrawl.dev/features/change-tracking) returns a raw diff, or an LLM extraction against a schema, from a cloud service.
+- [Grounded Docs](https://github.com/arabold/docs-mcp-server/blob/main/docs/guides/basic-usage.md) refreshes changed pages, but its documented commands do not show what changed.
+- Citadel can rank changes offline and repeatably, because it keeps both the last diff and the whole current Page: a name deleted from a line but still used elsewhere on the Page is not a removal.
+
+## Behaviour
+
+`citadel changes [--source <name>]... [--since <duration>] [--breaking] [--limit <n>] [--json]`
+
+1. **Input.** Every Page with a recorded change (`page_revisions`) inside the window, whatever its status. `--since` takes the durations `--interval` takes and must be above 0; without it there is no window. `--source` (repeatable) limits the Sources; an unknown name is an error.
+2. **Signals**, from the added and removed lines of the stored diff and the current Page content. Diff header and hunk lines are not content.
+   - `removed_code`: an identifier that stood in a code span or a fenced code line of the removed lines and no longer appears anywhere in the current content as a whole token (letters, digits, `_`; for a name with `-`, `.`, `:`, `/` or `$` inside, the whole name). A candidate has at least 3 characters and at least one letter, and is identifier-like: it contains `_`, `-`, `.`, `:`, `/`, `$`, `(`, a digit or an inner capital, or it is the whole content of a code span. Leading `--` is kept (`--full-refresh`); a trailing `()` is dropped. A removed line counts as fenced code when the diff shows it inside a fence, judged from the fence lines visible in its hunk; when no fence line is visible the line counts only for its code spans.
+   - `removed_heading`: an ATX heading in the removed lines whose text (Markdown stripped, case and whitespace ignored) is no longer a heading of the current content.
+   - `deprecation`: an added line that says so, by whole words, case ignored: `deprecated`, `deprecation`, `no longer supported`, `no longer available`, `breaking change`, `breaking changes`, `end of life`, `end-of-life`, `has been removed`, `have been removed`, `was removed`, `were removed`, `will be removed`, `sunset`; and whose same phrase was not already in a removed line of the same Page.
+   Each signal lists its evidence, sorted and without duplicates: at most 10 items of at most 120 characters, plus the total count.
+3. **Rank.** `likely_breaking` when a Page has any signal, else `routine`. Order: `likely_breaking` first, then the number of distinct signal kinds (descending), then `changed_at` (newest first), then Source name, then URI. `--breaking` keeps the `likely_breaking` ones. `--limit` (default 50, minimum 1) applies after ranking; the output says how many were left out.
+4. **Cut diffs.** A diff cut at 64 KB can hide signals: such a Page is marked `diff_truncated`, and the text output says "diff cut at 64 KB, may miss signals".
+5. **Output.** Text: per Page the rank, Source, URI, title, change time, `+a/-r` line counts, and one line per signal with its evidence; then a summary with the count per rank over all Pages in the window. Remote text goes through `format_terminal_escaped`. `--json` prints `{"changes":[{source, uri, title, page_status, changed_at, rank, lines_added, lines_removed, diff_truncated, signals:[{kind, total, evidence:[…]}]}], "summary":{likely_breaking, routine, omitted}}`; `omitted` counts what `--limit` left out.
+6. **Exit code** 0, also with findings. A missing vault is not created and reads as no changes.
+7. Pages are read in batches, so neither memory nor the 5 s read timeout grows with the vault; analysis runs outside the timed read.
+
+## Limits
+- Read-only: reads through `ingest::read`, never writes, never fetches, no LLM. No schema change, no new dependency, no new MCP tool, no Web UI change.
+- Citadel keeps one diff per Page, so only the last recorded change of a Page is seen.
+- The signals are a rule of thumb: the word is "likely", in the output and the docs.
+- The deprecation phrases are English. The docs say so.
+
+## Tasks (one Conventional Commit each)
+1. Diff reading and the three signals, with unit tests.
+2. Ranking and the batched vault read.
+3. `citadel changes` command, text and JSON output.
+4. Docs: README command table and a short example, SPEC module layout and CLI section, PRD FR row, CONTEXT term (Breaking signal).
+
+## Acceptance criteria
+- A1. Each rule in Behaviour 1-7 has a test that fails without it.
+- A2. A Sync that drops `--full-refresh` from a Page gives `removed_code` with exactly that name; if another line of the Page still names it, there is no signal.
+- A3. Content lines that start with `--` or `++`, and so look like diff headers (`---`, `+++`), are still read as content.
+- A4. The vault file is unchanged by a run, and none is created when it is absent.
+- A5. Checks gate passes, also with `--no-default-features`.
