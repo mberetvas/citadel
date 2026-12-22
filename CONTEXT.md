@@ -104,3 +104,7 @@ _Avoid_: duplicate URL
 
 **Error page**:
 A Page whose latest fetch or parse failed, including a body that was cut off (truncated). It keeps its last good content.
+
+**Quote verdict**:
+What the vault says about one quote of an answer: `verified` (in an active Page), `outdated` (only in a Stale or Error page), `removed` (only in text a Page's last recorded change deleted) or `missing`.
+_Avoid_: confidence, score

@@ -91,6 +91,7 @@ Data and software engineers rely heavily on external documentation (APIs, framew
 | **FR-4.6** | **Interactive setup wizard (`citadel setup`):** Launch a guided terminal wizard that creates both the **Citadel** agent skill (`SKILL.md`) and the MCP server configuration in one flow, letting the user choose **local** (current project folder) or **global** scope for **Claude Code**, **Antigravity (`agy`)**, and **Codex**. Safely merges into existing MCP config files without overwriting unrelated servers, remains idempotent on re-run, and supports non-interactive flags for automation. | Must |
 | **FR-4.7** | **Self-update (`citadel update`):** Upgrade **Citadel** to the latest release via a single CLI command, verifying release integrity before replacing the binary (and showing clear upgrade instructions when running inside an OCI container). | Must |
 | **FR-4.8** | **Automatic update awareness:** Automatically check in the background (with local caching) whether a newer version of **Citadel** is available and surface a non-intrusive notice in interactive CLI sessions—never blocking startup, failing silently when offline, never polluting `citadel mcp` `stdio` or machine-readable output, and supporting an opt-out. | Must |
+| **FR-4.9** | **Quote verification (`citadel verify`):** Check that the quotes in an answer are in the vault, and tell a quote that was never there from one a page no longer says. | Should |
 
 ### 4.5 Lightweight Management UI
 | ID | Requirement | Priority |

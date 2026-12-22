@@ -297,6 +297,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel list [--json] [--totals]` | List configured sources, page counts, health status, safety level (`SAFETY`), pages with stripped content (`STRIPS`), and the storage size of each source (`SIZE` column, an estimate in B/KB/MB/GB), with a total line under the table: `Sources: 412.0 MB · database file: 530.4 MB`. `--json` adds `size_bytes` per source; `--totals` prints only the total line (`--totals --json`: `sources_bytes`, `database_file_bytes`). |
 | `citadel show <NAME> [--json]` | Inspect source details, safety level (pages pending re-sanitization, pages with strips), size breakdown (page text, sections, search index, last changes), recent sync runs, and stale/error pages. |
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
+| `citadel verify <FILE\|-> [--source NAME]... [--min-words N] [--json]` | Check that the quotes in an answer are in the vault: `verified`, `outdated` (only in a stale or error page), `removed` (deleted by the page's last change) or `missing`. Exits 1 unless every checked quote is `verified`. See [Checking quotes](#checking-quotes). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
 | `citadel ui [--port PORT] [--no-open]` | Launch the embedded local Web UI server on `127.0.0.1` (default port 4317; falls back to a free port if 4317 is taken). |
@@ -309,6 +310,17 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux). |
 
 All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the vault data directory.
+
+### Checking quotes
+
+```bash
+$ citadel verify answer.md
+verified  "the default port is 4317 unless you pass --bind"  notes guide.md (active, changed 2026-12-01T09:30:00Z)
+missing   "the daemon refreshes every Source once an hour"
+2 checked: 1 verified, 0 outdated, 0 removed, 1 missing; 0 skipped
+```
+
+A quote is a block quote, or a `"…"` or `“…”` span in prose, of at least 4 words (`--min-words`); `...` skips text within one page. Matching is literal once Markdown syntax, curly quotes, dashes, spacing and case are set aside, so a true paraphrase in quote marks is `missing`. `removed` sees only each page's last recorded change (at most 64 KB of it), and only a quote that lies within the replaced lines. The answer is at most 1 MiB. Nothing is written or fetched.
 
 ### Update checks
 

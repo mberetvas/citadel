@@ -139,6 +139,9 @@ src/
       html.rs        # (`lol_html`) and Stage B Markdown pass (`pulldown-cmark`)
       markdown.rs
       stamp.rs       # `SafetyStamp`: a Page's applied levels vs its Source (pending, replayable)
+  verify/
+    mod.rs           # `citadel verify`: batched Page reads, quote verdicts and the report
+    text.rs          # Quote extraction and Markdown-to-plain-text normalization
   cli/
     mod.rs           # clap commands and their output
     escape.rs        # Terminal escaping of remote text (controls, ESC, covert Unicode)
@@ -555,6 +558,8 @@ citadel
   list [--json] [--totals]        # sources table with SIZE column and a total line; --totals: total line only
   show <name> [--json]            # source details, size breakdown, sync history, stale/error pages
   sync [<name>] [--all] [--prune] # manual sync; --all reports every source, exits 1 if any failed
+  verify <file|-> [--source <name>...] [--min-words <n>] [--json]
+                                  # check an answer's quotes; exits 1 unless all are verified
   rm <name> [--yes]               # remove source and cascade stored pages
                                   # add/sync refuse Private origins (loopback, RFC1918,
                                   # link-local, localhost, or a name that resolves to one) unless
@@ -587,6 +592,14 @@ citadel
 - `edit` lowering a level prints that stripped text returns only with a Sync; on a Source whose Sync claim is held, an `edit` with `--safety-level`, `--render-js`, `--include`/`--clear-include` or `--sync` fails and changes nothing; an `edit` of only other fields still applies.
 - A `render_js` Source in a build without the `chrome` feature warns that stylesheet-hidden content cannot be detected.
 - `citadel update` reminds the user to refresh installed skills (`citadel skill install --global --force`, or `citadel skill install --force` in a project with its own copy) and names `citadel doctor`, which lists outdated copies.
+
+### Quote verification (`verify`)
+Read-only, through `ingest::read`: no schema change, fetch or MCP tool.
+- **Quotes:** one per outermost block quote (a last line starting with `—`, `–` or `--` is its attribution and is dropped), and one per `"…"` / `“…”` span in prose within one paragraph, list item, table cell or heading. Quote marks in code never open or close one. Quotes under `--min-words` (default 4) are counted as `skipped`. Input is at most 1 MiB.
+- **Matching:** quote and Page are both reduced to plain text (Markdown syntax and URLs dropped, curly quotes straight, en/em dashes `-`, whitespace collapsed, lower case). Punctuation at the ends of a quote, or of a fragment next to an ellipsis, is ignored. A match keeps words whole, including `can't`, `read-only` and `1.5`. `...`, `…`, `[...]` and `[…]` split a quote into fragments found in order in one Page. Matching is literal: a paraphrase is `missing`.
+- **Verdicts:** `verified` (an active Page), `outdated` (only a Stale or Error page), `removed` (only in the consecutive `-` lines of one hunk of a Page's last recorded diff, which is capped at 64 KB; older changes are not seen), `missing`. A located verdict names the first matching Page by Source name, then URI, and how many Pages of that verdict match.
+- **Cost:** every Page in scope is searched, read in batches (200 rows or 8 MiB), each under its own 5 s read timeout; matching runs outside the read.
+- **Exit:** 1 unless every checked quote is `verified`; the report is printed first. A missing vault is not created and every checked quote is `missing`; `--source` with an unknown name is an error.
 
 ### Source Storage Size (`list`, `show`)
 How much storage each Source takes, read through `ingest::read` and `src/ingest/size.rs` (read-only, one aggregate query per part grouped by Source; `v_sources` and the MCP contracts do not change). Design: [source-storage-size-spec](./NewFeatures/source-storage-size-spec.md).
