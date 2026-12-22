@@ -24,6 +24,7 @@ mod claim;
 mod driver;
 pub(crate) mod origin;
 mod posture;
+mod proxy;
 mod replay;
 mod sync;
 mod sync_run;
