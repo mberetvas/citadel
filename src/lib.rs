@@ -7,6 +7,7 @@ pub mod error;
 pub(crate) mod fsutil;
 pub mod ingest;
 pub mod mcp;
+pub mod pack;
 pub mod serve;
 pub mod setup;
 pub mod skill;
