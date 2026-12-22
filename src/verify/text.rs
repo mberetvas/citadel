@@ -21,8 +21,10 @@ enum Piece<'a> {
     Prose(&'a str),
     /// A code span: its text counts, the quote marks in it do not.
     Code(&'a str),
-    /// The body of a code block or an HTML block: text, but not prose.
+    /// The body of a code block: text, but not prose.
     Literal(&'a str),
+    /// The text of an HTML block, its markup already dropped: text, but not prose.
+    Html(&'a str),
     Boundary,
     QuoteStart,
     QuoteEnd,
@@ -48,8 +50,9 @@ fn walk(markdown: &str, mut on: impl FnMut(Piece<'_>)) {
             Event::Text(text) => on(Piece::Prose(&text)),
             Event::Code(text) => on(Piece::Code(&text)),
             Event::SoftBreak | Event::HardBreak => on(Piece::Prose("\n")),
-            Event::InlineHtml(tag) if tag.starts_with("<br") => on(Piece::Prose("\n")),
-            Event::InlineHtml(tag) => on(Piece::Prose(&strip_tags(&tag, ""))),
+            // One whole tag. What stays of it (`Vec<String>`) is not prose a quote mark can
+            // open in, so it counts as code.
+            Event::InlineHtml(tag) => on(Piece::Code(&strip_tags(&tag))),
             Event::Html(line) => html.push_str(&line),
             Event::Rule => on(Piece::Boundary),
             Event::Start(Tag::BlockQuote(_)) => on(Piece::QuoteStart),
@@ -60,7 +63,7 @@ fn walk(markdown: &str, mut on: impl FnMut(Piece<'_>)) {
             }
             Event::End(end) if !is_inline(&end) => {
                 if end == TagEnd::HtmlBlock {
-                    on(Piece::Literal(&strip_tags(&html, " ")));
+                    on(Piece::Html(&strip_tags(&html)));
                     html.clear();
                 }
                 code_block &= end != TagEnd::CodeBlock;
@@ -78,29 +81,115 @@ fn is_inline(end: &TagEnd) -> bool {
     )
 }
 
-/// Drop HTML comments and tags, putting `gap` where a tag was. A `<` that starts no tag stays.
-fn strip_tags(html: &str, gap: &str) -> String {
+/// The HTML elements that separate the words on either side of them.
+#[rustfmt::skip]
+const BLOCK_ELEMENTS: &[&str] = &[
+    "address", "article", "aside", "audio", "blockquote", "body", "canvas", "caption", "center",
+    "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset",
+    "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5",
+    "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link", "main", "menu",
+    "meta", "nav", "noframes", "noscript", "ol", "optgroup", "option", "p", "pre", "script",
+    "search", "section", "style", "summary", "table", "tbody", "td", "template", "tfoot", "th",
+    "thead", "title", "tr", "ul", "video",
+];
+
+/// The HTML elements that sit inside a line of text.
+#[rustfmt::skip]
+const INLINE_ELEMENTS: &[&str] = &[
+    "a", "abbr", "acronym", "area", "b", "base", "bdi", "bdo", "big", "button", "circle", "cite",
+    "code", "data", "datalist", "del", "dfn", "em", "embed", "font", "g", "i", "img", "input",
+    "ins", "kbd", "label", "map", "mark", "math", "meter", "nobr", "object", "output", "param",
+    "path", "picture", "progress", "q", "rect", "rp", "rt", "ruby", "s", "samp", "select",
+    "slot", "small", "source", "span", "strike", "strong", "sub", "sup", "svg", "textarea",
+    "time", "track", "tt", "u", "var", "wbr",
+];
+
+/// Drop HTML comments and tags and decode the entities between them. A `<…>` that names no
+/// HTML element (`<name>`, `Vec<String>`) is text and stays.
+fn strip_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
+        push_decoded(&mut out, &rest[..start]);
         rest = &rest[start..];
-        let opens_tag = rest[1..]
-            .starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
-        let close = if rest.starts_with("<!--") { "-->" } else { ">" };
-        match rest.find(close) {
-            Some(end) if opens_tag => {
+        match markup(rest) {
+            Some((length, gap)) => {
                 out.push_str(gap);
-                rest = &rest[end + close.len()..];
+                rest = &rest[length..];
             }
-            _ => {
+            None => {
                 out.push('<');
                 rest = &rest[1..];
             }
         }
     }
-    out.push_str(rest);
+    push_decoded(&mut out, rest);
     out
+}
+
+/// The comment, declaration or tag that `text` starts with: its length, and what stands in
+/// for it in plain text.
+fn markup(text: &str) -> Option<(usize, &'static str)> {
+    if let Some(comment) = text.strip_prefix("<!--") {
+        return comment.find("-->").map(|end| (end + 7, ""));
+    }
+    if text.starts_with("<!") || text.starts_with("<?") {
+        return text.find('>').map(|end| (end + 1, " "));
+    }
+    let start = if text.starts_with("</") { 2 } else { 1 };
+    let length = text[start..]
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .unwrap_or(text.len() - start);
+    let after = &text[start + length..];
+    if !after.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>') {
+        return None;
+    }
+    let name = text[start..start + length].to_ascii_lowercase();
+    let gap = match name.as_str() {
+        "br" => "\n",
+        name if BLOCK_ELEMENTS.contains(&name) => " ",
+        name if INLINE_ELEMENTS.contains(&name) => "",
+        _ => return None,
+    };
+    // A `>` inside a quoted attribute value does not end the tag.
+    let (mut quote, mut value_next) = (None, false);
+    for (at, c) in after.char_indices() {
+        match quote {
+            Some(open) => quote = (c != open).then_some(open),
+            None if c == '>' => return Some((start + length + at + 1, gap)),
+            None if value_next && matches!(c, '"' | '\'') => {
+                quote = Some(c);
+                value_next = false;
+            }
+            None if !c.is_whitespace() => value_next = c == '=',
+            None => {}
+        }
+    }
+    None
+}
+
+/// Append `text` with its HTML entities decoded, by the Markdown parser's own entity table.
+fn push_decoded(out: &mut String, text: &str) {
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let name = rest[1..]
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '#')
+            .filter(|&end| rest[1 + end..].starts_with(';'));
+        let Some(end) = name else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        for event in Parser::new(&rest[..end + 2]) {
+            if let Event::Text(decoded) = event {
+                out.push_str(&decoded);
+            }
+        }
+        rest = &rest[end + 2..];
+    }
+    out.push_str(rest);
 }
 
 /// The text of the block being read, and which byte ranges of it are code spans.
@@ -123,8 +212,13 @@ pub fn extract_quotes(markdown: &str) -> Vec<String> {
             block.text.push_str(text);
             block.code.push(start..block.text.len());
         }
-        Piece::Literal(text) if depth > 0 => block.text.push_str(text),
-        Piece::Literal(_) => {}
+        Piece::Literal(text) if depth > 0 => {
+            let start = block.text.len();
+            block.text.push_str(text);
+            block.code.push(start..block.text.len());
+        }
+        Piece::Html(text) if depth > 0 => block.text.push_str(text),
+        Piece::Literal(_) | Piece::Html(_) => {}
         Piece::Boundary if depth > 0 => block.text.push('\n'),
         Piece::Boundary => push_inline_quotes(&std::mem::take(&mut block), &mut quotes),
         Piece::QuoteStart => {
@@ -138,7 +232,7 @@ pub fn extract_quotes(markdown: &str) -> Vec<String> {
         Piece::QuoteEnd => {
             depth = depth.saturating_sub(1);
             if depth == 0 {
-                push_quote(without_attribution(&block.text), &mut quotes);
+                push_quote(without_attribution(&block), &mut quotes);
                 block = Block::default();
             }
         }
@@ -154,12 +248,22 @@ fn push_quote(text: &str, quotes: &mut Vec<String>) {
     }
 }
 
-fn without_attribution(quote: &str) -> &str {
-    let quote = quote.trim_end();
-    let last = quote.rfind('\n').map_or(0, |newline| newline + 1);
-    let line = quote[last..].trim_start();
-    if line.starts_with('—') || line.starts_with('–') || line.starts_with("--") {
-        &quote[..last]
+/// The block quote without a last line that names its source: a dash and a space, outside
+/// code, below at least one other line.
+fn without_attribution(block: &Block) -> &str {
+    let quote = block.text.trim_end();
+    let Some(newline) = quote.rfind('\n') else {
+        return quote;
+    };
+    let line = quote[newline..].trim_start();
+    let dash_at = quote.len() - line.len();
+    let attributes = ["—", "–", "--"].iter().any(|dash| {
+        line.strip_prefix(dash)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    });
+    let other_text = !quote[..newline].trim().is_empty();
+    if attributes && other_text && !block.code.iter().any(|range| range.contains(&dash_at)) {
+        &quote[..newline]
     } else {
         quote
     }
@@ -169,30 +273,22 @@ fn push_inline_quotes(block: &Block, quotes: &mut Vec<String>) {
     let text = block.text.as_str();
     let mut spans: Vec<Range<usize>> = Vec::new();
     let mut straight = None;
-    let mut curly = None;
+    let mut curly = Vec::new();
     for (at, mark) in text.match_indices(['"', '“', '”']) {
         if block.code.iter().any(|range| range.contains(&at)) {
             continue;
         }
         let after = at + mark.len();
         match mark {
-            "“" => curly = Some(after),
-            "”" => spans.extend(curly.take().map(|start| start..at)),
-            _ => {
-                // A straight mark says by its neighbours which way it faces; `12"` opens nothing.
-                let prev = text[..at].chars().next_back();
-                let next = text[after..].chars().next();
-                let can_close = prev.is_some_and(|c| !c.is_whitespace())
-                    && next.is_none_or(|c| !c.is_alphanumeric());
-                let can_open = next.is_some_and(|c| !c.is_whitespace())
-                    && prev.is_none_or(|c| !c.is_alphanumeric());
-                if let Some(start) = straight.filter(|_| can_close) {
-                    spans.push(start..at);
-                    straight = None;
-                } else if can_open {
-                    straight = Some(after);
-                }
-            }
+            "“" => curly.push(after),
+            "”" => spans.extend(curly.pop().map(|start| start..at)),
+            // Straight marks pair in order; an odd one out quotes nothing.
+            _ => match straight.take() {
+                Some(start) => spans.push(start..at),
+                // `12"` is a unit, not the start of a quote.
+                None if text[..at].ends_with(|c: char| c.is_ascii_digit()) => {}
+                None => straight = Some(after),
+            },
         }
     }
     // A span inside another one is part of that quote, not a quote of its own.
@@ -206,11 +302,18 @@ fn push_inline_quotes(block: &Block, quotes: &mut Vec<String>) {
     }
 }
 
-/// `markdown` without its syntax: link and image text kept, URLs and tags dropped.
+/// `markdown` without its syntax: link and image text kept, URLs and tags dropped. The
+/// frontmatter is stored text too, and is kept as written.
 pub fn plain_text(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len());
+    if let Some(frontmatter) = split_yaml_frontmatter(markdown) {
+        out.push_str(frontmatter.inner);
+        out.push('\n');
+    }
     walk(markdown, |piece| match piece {
-        Piece::Prose(text) | Piece::Code(text) | Piece::Literal(text) => out.push_str(text),
+        Piece::Prose(text) | Piece::Code(text) | Piece::Literal(text) | Piece::Html(text) => {
+            out.push_str(text);
+        }
         Piece::Boundary | Piece::QuoteStart | Piece::QuoteEnd => out.push('\n'),
     });
     out
@@ -242,6 +345,21 @@ pub fn normalize(text: &str) -> Normalized {
         }
     }
     out
+}
+
+/// Whether `c` belongs to a script written without spaces between words (Han, Hiragana,
+/// Katakana, Thai), where every character stands as a word of its own.
+pub fn is_unspaced(c: char) -> bool {
+    matches!(c,
+        '\u{e00}'..='\u{e7f}'
+        | '\u{3005}'..='\u{3007}'
+        | '\u{3040}'..='\u{30ff}'
+        | '\u{31f0}'..='\u{31ff}'
+        | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{ff66}'..='\u{ff9f}'
+        | '\u{20000}'..='\u{3ffff}')
 }
 
 #[cfg(test)]
@@ -278,7 +396,28 @@ mod tests {
             quotes("> — not last\n> the words"),
             ["— not last the words"]
         );
-        assert!(quotes("> — Jane").is_empty());
+        // A quote's only line is never an attribution.
+        assert_eq!(quotes("> — Jane"), ["— Jane"]);
+        assert_eq!(
+            quotes("> --force overwrites the entire planet"),
+            ["--force overwrites the entire planet"]
+        );
+    }
+
+    #[test]
+    fn a_dash_line_that_is_a_flag_or_code_is_not_an_attribution() {
+        assert_eq!(
+            quotes("> run it with\n> --force now"),
+            ["run it with --force now"]
+        );
+        assert_eq!(
+            quotes("> run it with\n> ```\n> -- release\n> ```"),
+            ["run it with -- release"]
+        );
+        assert_eq!(
+            quotes("> run it with\n> `-- release`"),
+            ["run it with -- release"]
+        );
     }
 
     #[test]
@@ -312,6 +451,52 @@ mod tests {
     }
 
     #[test]
+    fn straight_marks_pair_in_order_whatever_their_neighbours() {
+        assert_eq!(quotes("say \"a b c d \" now"), ["a b c d"]);
+        assert_eq!(quotes("文档说\"默认端口\"可以"), ["默认端口"]);
+        assert_eq!(quotes("x\"one two\"y and \"three\""), ["one two", "three"]);
+    }
+
+    #[test]
+    fn nested_curly_quotes_give_the_outermost_span() {
+        assert_eq!(
+            quotes("“outer words “inner words” more outer” end"),
+            ["outer words “inner words” more outer"]
+        );
+        assert_eq!(quotes("“never closed “inner words” end"), ["inner words"]);
+    }
+
+    #[test]
+    fn html_keeps_inline_text_together_and_decodes_entities() {
+        let plain = |html: &str| normalize(&plain_text(html)).text;
+        assert_eq!(
+            plain("<div>Fast, <b>simple</b>, and Tom &amp; Jerry &#38; co &lt;b&gt;</div>"),
+            "fast, simple, and tom & jerry & co <b>"
+        );
+        assert_eq!(plain("<p>one</p><p>two<BR>three</p>"), "one two three");
+        assert_eq!(
+            plain("one<BR/>two <A title=\"x > y\">three</A>"),
+            "one two three"
+        );
+        assert_eq!(plain("<div title='x > y'>body</div>"), "body");
+    }
+
+    #[test]
+    fn angle_brackets_that_name_no_html_element_stay_text() {
+        let plain = |markdown: &str| normalize(&plain_text(markdown)).text;
+        assert_eq!(
+            plain("Pass <name> and a Vec<String> here."),
+            "pass <name> and a vec<string> here."
+        );
+        assert_eq!(plain("<never>\nrun this"), "<never> run this");
+        assert_eq!(
+            quotes("> you must <never> do this"),
+            ["you must <never> do this"]
+        );
+        assert!(quotes("a <Callout type=\"one two three four\"> b").is_empty());
+    }
+
+    #[test]
     fn code_keeps_its_text_but_never_opens_or_closes_a_quote() {
         assert_eq!(
             quotes("docs say \"run `cargo \"x\"` to build\" here"),
@@ -331,7 +516,7 @@ mod tests {
         let page = "---\ntitle: T\n---\n\nUse **bold** and [a link](https://e.example/x)\nwith `code` ![an image](i.png) <b>tag</b><!-- hidden -->.";
         assert_eq!(
             normalize(&plain_text(page)).text,
-            "use bold and a link with code an image tag."
+            "title: t use bold and a link with code an image tag."
         );
     }
 
