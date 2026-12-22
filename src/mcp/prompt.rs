@@ -16,7 +16,7 @@ const QUERY_DESCRIPTION: &str = concat!("\
 Execute a single read-only SQLite SELECT statement against the knowledge vault (5s timeout, max 200 rows, 100 KB cap).
 
 Schema:
-- v_sources(id, name, kind, origin, tags, status, active_pages, stale_pages, error_pages, total_words, last_synced_at)
+- v_sources(id, name, kind, origin, tags, status, safety_level, active_pages, stale_pages, error_pages, total_words, pages_with_strips, pending_resync_pages, last_synced_at)
 - pages(id, source_id, uri, title, content_md, content_hash, word_count, status, error_message, last_checked_at, last_changed_at)
 - sections(id, page_id, source_id, ordinal, heading, heading_path, level, content_md, word_count)
 - pages_fts(title, content_md) [rowid = pages.id]
@@ -33,7 +33,7 @@ Schema:
 );
 
 const MANAGE_DESCRIPTION: &str = "\
-Manage knowledge vault sources: add, sync, update, or remove documentation URLs (http/https, SSRF-checked) and local Markdown folders. Confirm with the user before calling it. A Source's safety level can be raised, never lowered, here.";
+Manage knowledge vault sources: add, sync, update, or remove documentation URLs (http/https, SSRF-checked) and local Markdown folders. Confirm with the user before calling it. A Source's safety level can be raised, never lowered, here, and a Source above its default safety posture (web: medium without render_js; local: low) cannot be removed here: a human runs `citadel rm`.";
 
 /// Return the MCP `tools/list` result object: `["query", "manage"]`, or only `["query"]`
 /// when MCP is read-only.
@@ -180,6 +180,23 @@ mod tests {
                 "openWorldHint": true
             })
         );
+    }
+
+    #[test]
+    fn query_description_lists_the_safety_columns_of_v_sources() {
+        let v_sources = QUERY_DESCRIPTION
+            .lines()
+            .find(|line| line.starts_with("- v_sources("))
+            .expect("v_sources line");
+        for column in ["safety_level", "pages_with_strips", "pending_resync_pages"] {
+            assert!(v_sources.contains(column), "v_sources misses `{column}`");
+        }
+    }
+
+    #[test]
+    fn manage_description_names_the_remove_refusal() {
+        assert!(MANAGE_DESCRIPTION.contains("cannot be removed here"));
+        assert!(MANAGE_DESCRIPTION.contains("citadel rm"));
     }
 
     #[test]

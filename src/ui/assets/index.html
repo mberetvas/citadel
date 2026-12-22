@@ -336,12 +336,13 @@
           <details class="schema-details">
             <summary class="schema-summary">Schema quick reference (read-only views, tables &amp; FTS5)</summary>
             <div class="schema-grid">
-              <div class="schema-item"><code>v_sources</code><span>id, name, kind, origin, status, active_pages, stale_pages, error_pages, total_words, last_synced_at</span></div>
+              <div class="schema-item"><code>v_sources</code><span>id, name, kind, origin, tags, status, safety_level, active_pages, stale_pages, error_pages, total_words, pages_with_strips, pending_resync_pages, last_synced_at</span></div>
               <div class="schema-item"><code>v_recent_changes</code><span>page_id, source_name, uri, title, changed_at, unified_diff</span></div>
               <div class="schema-item"><code>pages</code><span>id, source_id, uri, title, content_md, word_count, status, http_status, error_message, last_checked_at</span></div>
               <div class="schema-item"><code>sections</code><span>id, page_id, heading, heading_path, level, content_md, word_count</span></div>
               <div class="schema-item"><code>pages_fts</code><span>FTS5 virtual table on <code>title</code>, <code>content_md</code> (rowid = <code>pages.id</code>)</span></div>
               <div class="schema-item"><code>sections_fts</code><span>FTS5 virtual table on <code>heading_path</code>, <code>content_md</code> (rowid = <code>sections.id</code>)</span></div>
+              <div class="schema-item"><code>page_revisions</code><span>page_id, previous_hash, new_hash, unified_diff, changed_at</span></div>
               <div class="schema-item"><code>sync_runs</code><span>id, source_id, status, pages_added, pages_updated, pages_unchanged, pages_stale, pages_failed, started_at</span></div>
             </div>
           </details>
@@ -357,7 +358,6 @@
                     <option value="10">10</option>
                     <option value="50" selected>50</option>
                     <option value="200">200</option>
-                    <option value="500">500</option>
                   </select>
                 </label>
                 <button type="submit" id="btn-run-sql" class="btn btn-primary">

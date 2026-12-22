@@ -2121,6 +2121,34 @@ mod safety_ui_tests {
     }
 
     #[test]
+    fn sql_explorer_offers_no_row_limit_above_the_cap_and_lists_the_safety_columns() {
+        let html = asset("index.html");
+        let select = html
+            .split("id=\"sql-limit\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</select>").next())
+            .expect("row limit select");
+        let limits: Vec<usize> = select
+            .split("value=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next()?.parse().ok())
+            .collect();
+        assert_eq!(
+            limits.iter().max(),
+            Some(&crate::db::readonly::MAX_QUERY_LIMIT)
+        );
+
+        let v_sources = html
+            .lines()
+            .find(|line| line.contains("<code>v_sources</code>"))
+            .expect("v_sources schema item");
+        for column in ["safety_level", "pages_with_strips", "pending_resync_pages"] {
+            assert!(v_sources.contains(column), "v_sources misses {column}");
+        }
+        assert!(html.contains("<code>page_revisions</code>"));
+    }
+
+    #[test]
     fn assets_carry_safety_controls_with_classes_only() {
         let html = asset("index.html");
         let js = asset("app.js");

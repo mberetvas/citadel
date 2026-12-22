@@ -317,7 +317,9 @@ pub async fn run_update<W: Write>(opts: UpdateOpts, out: &mut W) -> Result<()> {
     writeln!(out, "Updated citadel from v{current} to v{latest}.")?;
     writeln!(
         out,
-        "Run `citadel skill install --force` to refresh installed SKILL.md copies."
+        "Refresh installed SKILL.md copies: `citadel skill install --global --force` for a global \
+         install, `citadel skill install --force` inside each project with its own copy. \
+         `citadel doctor` lists outdated copies and the command that fixes each."
     )?;
 
     // Restart running native daemon if active.
@@ -1060,10 +1062,16 @@ mod tests {
         .expect("end-to-end update should succeed");
         server.abort();
         let text = String::from_utf8(out).expect("utf-8 output");
-        assert!(
-            text.contains("citadel skill install --force"),
-            "update must remind to refresh installed skills: {text}"
-        );
+        for command in [
+            "citadel skill install --global --force",
+            "citadel skill install --force",
+            "citadel doctor",
+        ] {
+            assert!(
+                text.contains(command),
+                "update must remind to refresh installed skills with `{command}`: {text}"
+            );
+        }
 
         assert_eq!(
             std::fs::read(&fake_bin).expect("read upgraded bin"),
