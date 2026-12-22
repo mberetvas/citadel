@@ -1,0 +1,50 @@
+# doc-impact: which of my files rely on docs that changed
+
+Branch `mb/feat-doc-impact`, from `main` @ fbd5884.
+
+## Problem
+
+Code comments, READMEs and ADRs link to the docs they were written from. When such a page changes or disappears, nothing points back to the files that relied on it.
+
+## How it differs
+
+- [lychee](https://github.com/lycheeverse/lychee) checks whether a link still answers, not whether the page behind it now says something else.
+- [doc-freshness-checker](https://github.com/cosmocoder/doc-freshness-checker) goes the other way: it checks your docs against your code.
+- [changedetection.io](https://changedetection.io/docs/api_v1/index.html) and [Firecrawl change tracking](https://docs.firecrawl.dev/features/change-tracking) report that a page changed, not which of your files cite it.
+- Citadel already records what changed on every stored Page, so it can join the two offline.
+
+## Behaviour
+
+`citadel impact [PATH] [--since <duration>] [--exclude <glob>]... [--check] [--json]`
+
+1. **Scan.** `PATH` (default `.`) is a file or a directory walked recursively. Skipped: symlinks, directories whose name starts with `.` except `.github`, the directories `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__`, files over 1 MiB, and files with a NUL byte in their first 8 KiB. `--exclude` (repeatable) takes `glob` patterns matched against the path relative to `PATH`, with `/` separators; an invalid pattern is an error. An excluded directory is not walked. A `PATH` given explicitly is scanned even if its own name is on the skip list. A file or directory that cannot be read is counted and named as a warning, not fatal; a `PATH` that does not exist is an error. The scan order is sorted, so output is stable.
+2. **URLs.** Every `http://` or `https://` URL in the text, with its 1-based line number. A URL ends at whitespace, a control character, or one of `<>"'` or a backtick, `\`, `{`, `}`, `|`, `^`. Trailing `.,;:!?*_` and an unmatched closing `)` or `]` are not part of it. Invalid UTF-8 is read lossily.
+3. **Match to a Page.** The fragment is ignored. URLs are compared after `url` parsing (host case, default port) with a trailing `/`, `/index.html`, `/index.htm` or `/index` of the path ignored, and `http` equal to `https`. A URL with a query matches a Page with the same query; when there is none, it matches the Page without a query. A Page in several Sources counts once per Source.
+4. **Verdict per matched Page:**
+   - `gone`: the Page is Stale.
+   - `failing`: the Page is an Error page.
+   - `changed`: an active Page with a recorded change (`page_revisions.changed_at`) inside the window. `--since` takes the durations `--interval` takes (default `30d`) and must be above 0; if the shared parser has no `d` unit, use `720h` as the default and document hours.
+   - otherwise `current`.
+   `gone` and `failing` do not depend on the window. The first ingest of a Page is not a change.
+5. **Output.** Text: affected Pages (`gone`, `failing`, `changed`) sorted by verdict in that order, then URI, then Source name; each with Source, URI, change time, the number of lines added and removed for `changed`, and the `file:line` places that cite it (sorted, duplicates removed). Then a summary: files scanned, distinct URLs, and Pages per verdict, plus URLs with no stored Page. Paths are printed relative to `PATH`'s argument form so a terminal can open them. Remote text and file names go through `format_terminal_escaped`. `--json` prints `{"pages":[{source, uri, verdict, changed_at, lines_added, lines_removed, cited_at:[{file, line}]}], "summary":{files_scanned, urls, gone, failing, changed, current, not_in_vault}, "warnings":[…]}`; `pages` holds the affected ones only. `changed_at`, `lines_added` and `lines_removed` are `null` unless the verdict is `changed`.
+6. **Exit code.** 0, unless `--check` is given and at least one Page is affected: then 1, with the full report still on stdout.
+7. A missing vault is not created: every URL counts as not in the vault.
+
+## Limits
+- Read-only: reads through `ingest::read`, never writes, never fetches, never runs `git`. No schema change, no new dependency, no new MCP tool.
+- The window is one duration for the whole run; it does not know when each file was written. The docs say so.
+- `.gitignore` is not read (it would need a new crate); the skip list and `--exclude` cover the common cases. The docs say so.
+- A diff cut at 64 KB undercounts lines; the text output marks such counts with `+` after the number of the kind `12+`, and JSON adds `"diff_truncated": true` on that Page (always present, `false` otherwise).
+
+## Tasks (one Conventional Commit each)
+1. File scan and URL extraction, with unit tests.
+2. URL-to-Page matching and verdicts.
+3. `citadel impact` command, text and JSON output, `--check`.
+4. Docs: README command table and a short CI example, SPEC module layout and CLI section, PRD FR row, CONTEXT term (Doc impact).
+
+## Acceptance criteria
+- A1. Each rule in Behaviour 1-7 has a test that fails without it.
+- A2. A Markdown link `[x](https://ex.com/a_(b))` and a comment `see https://ex.com/a.` extract the right URLs.
+- A3. A Page first stored today with no later change is `current`.
+- A4. The vault file is unchanged by a run, and none is created when it is absent.
+- A5. Checks gate passes, also with `--no-default-features`.
