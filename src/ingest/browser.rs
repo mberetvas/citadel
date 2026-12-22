@@ -15,8 +15,10 @@ use spider::chromiumoxide::error::CdpError;
 use spider::chromiumoxide::{Browser, BrowserConfig};
 use spider::tokio_stream::StreamExt;
 use tempfile::TempDir;
+use url::Url;
 
 use crate::error::{Result, VaultError};
+use crate::sources::origin::OriginRoute;
 
 /// How long to wait for Chrome to start and expose its DevTools endpoint.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,7 +40,7 @@ const SHUTDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Environment variable spider reads to reach an already-running browser.
 pub(crate) const CHROME_URL_ENV: &str = "CHROME_URL";
 
-/// The Sync warning for a rendered crawl in a browser Citadel cannot pin (see [`HostPin`]).
+/// The Sync warning for a rendered crawl in a browser Citadel cannot pin (see [`route_args`]).
 pub(crate) const CHROME_URL_UNPINNED_WARNING: &str = "render_js uses the browser at CHROME_URL: only the pre-Sync check protects it against private addresses";
 
 /// Environment variable that launches Chrome without its sandbox when set to `1` or `true`.
@@ -55,30 +57,83 @@ pub(crate) fn chrome_url_set() -> bool {
     std::env::var_os(CHROME_URL_ENV).is_some()
 }
 
-/// The one address Chrome connects to for `host`. Chrome resolves names itself, so without a
-/// pin a name could lead it to a private address after the Origin gate checked it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HostPin {
-    /// The domain of a parsed URL, never raw input, and without a comma.
-    pub host: String,
-    pub address: IpAddr,
+/// Chrome's network arguments for a crawl of `origin`: the one place that puts the route the
+/// Origin gate decided on the browser. Chrome has a network stack of its own, which resolves
+/// names and picks a proxy without asking Citadel (on macOS it ignores the proxy variables).
+///
+/// | Route | Arguments |
+/// |---|---|
+/// | `Direct`, a host name | `--no-proxy-server` and the name pinned to the first checked address |
+/// | `Direct`, an IP literal | `--no-proxy-server` |
+/// | `Proxied` | `--proxy-server=<scheme>://<host>[:<port>]` |
+/// | `Private` | none |
+fn route_args(origin: &Url, route: &OriginRoute) -> Result<Vec<String>> {
+    match route {
+        OriginRoute::Private => Ok(Vec::new()),
+        OriginRoute::Proxied { proxy } => Ok(vec![proxy_arg(proxy)?]),
+        OriginRoute::Direct { addresses } => {
+            let mut args = vec!["--no-proxy-server".to_string()];
+            if let Some(host) = origin.domain() {
+                args.extend(pin_arg(host, addresses)?);
+            }
+            Ok(args)
+        }
+    }
 }
 
-impl HostPin {
-    /// Chrome flags for the pin. A proxy would resolve the name itself, so none is used.
-    pub(crate) fn chrome_args(&self) -> [String; 2] {
-        // A URL's domain holds no space, so it cannot add a rule. It can hold a comma, where Chrome
-        // splits rules: `host_pin` in `web.rs` refuses to pin such a host.
-        let host = &self.host;
-        let address = match self.address {
+/// The argument that makes Chrome use `proxy`, for every host but the loopback and link-local
+/// ones it always reaches itself. No error shows any part of the proxy's URL, which can hold
+/// credentials.
+fn proxy_arg(proxy: &Url) -> Result<String> {
+    if !proxy.username().is_empty() || proxy.password().is_some() {
+        return Err(VaultError::Other(format!(
+            "render_js cannot use a proxy with credentials: they would be visible on the \
+             browser's command line. Set HTTP_PROXY or HTTPS_PROXY to a proxy that needs none, \
+             list the origin's host in NO_PROXY, or set {CHROME_URL_ENV} to a browser that \
+             already uses the proxy"
+        )));
+    }
+    // Chrome reads these characters as syntax, and connects directly when the result names no
+    // proxy for the Origin's scheme.
+    let host = proxy
+        .host_str()
+        .filter(|host| !host.contains([',', ';', '=']))
+        .ok_or_else(|| {
+            VaultError::Other(
+                "render_js cannot use this proxy: its host name is not valid in a browser".into(),
+            )
+        })?;
+    let port = proxy.port().map(|port| format!(":{port}"));
+    Ok(format!(
+        "--proxy-server={}://{host}{}",
+        proxy.scheme(),
+        port.unwrap_or_default()
+    ))
+}
+
+/// The resolver rule that leads Chrome to the address the gate checked for `host`, the domain of
+/// a parsed URL. `None` without an address, which the gate allows on `add` only.
+fn pin_arg(host: &str, addresses: &[IpAddr]) -> Result<Option<String>> {
+    // A URL's domain holds no space, so it cannot add a rule. It can hold a comma, where Chrome
+    // splits rules: the pin would silently do nothing.
+    if host.contains(',') {
+        return Err(VaultError::Other(format!(
+            "host name '{host}' cannot be pinned for render_js because it contains a comma"
+        )));
+    }
+    Ok(addresses.first().map(|address| {
+        let address = match address {
             IpAddr::V4(ip) => ip.to_string(),
             IpAddr::V6(ip) => format!("[{ip}]"),
         };
-        [
-            format!("--host-resolver-rules=MAP {host} {address}"),
-            "--no-proxy-server".to_string(),
-        ]
-    }
+        format!("--host-resolver-rules=MAP {host} {address}")
+    }))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// More arguments for every Chrome launched inside the scope.
+    pub(super) static EXTRA_CHROME_ARGS: Vec<String>;
 }
 
 /// A headless Chrome owned by one crawl. Close it with [`RenderBrowser::shutdown`]; dropping it
@@ -94,8 +149,9 @@ impl RenderBrowser {
     /// Launch a headless Chrome with a private profile, or return [`NO_BROWSER_ERROR`] when no
     /// browser executable is installed or it fails to start. A start that fails because Chrome's
     /// sandbox is unavailable (AppArmor, root) returns an error naming those fixes instead.
-    /// With a `pin`, Chrome connects to that address for the pinned host.
-    pub(crate) async fn launch(pin: Option<&HostPin>) -> Result<Self> {
+    /// Chrome reaches `origin` on `route` only (see [`route_args`]); an error when it cannot.
+    pub(crate) async fn launch(origin: &Url, route: &OriginRoute) -> Result<Self> {
+        let route_args = route_args(origin, route)?;
         let profile = tempfile::Builder::new()
             .prefix("citadel-chrome-")
             .tempdir()
@@ -117,8 +173,10 @@ impl RenderBrowser {
             }
             builder = builder.no_sandbox();
         }
-        if let Some(pin) = pin {
-            builder = builder.args(pin.chrome_args());
+        builder = builder.args(route_args);
+        #[cfg(test)]
+        if let Ok(extra) = EXTRA_CHROME_ARGS.try_with(Clone::clone) {
+            builder = builder.args(extra);
         }
         let config = builder
             .user_data_dir(profile.path())
@@ -251,27 +309,135 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    use url::Url;
+
     use super::{
-        browser_error, chrome_sandbox_enabled, find_browser_on_path, HostPin, CHROME_NO_SANDBOX_ENV,
+        browser_error, chrome_sandbox_enabled, find_browser_on_path, route_args,
+        CHROME_NO_SANDBOX_ENV,
     };
+    use crate::sources::origin::OriginRoute;
+
+    /// The arguments for `origin` on `route`, or the error's text.
+    fn args_for(origin: &str, route: &OriginRoute) -> Result<Vec<String>, String> {
+        let origin = Url::parse(origin).expect("origin");
+        route_args(&origin, route).map_err(|err| err.to_string())
+    }
+
+    fn direct(addresses: &[&str]) -> OriginRoute {
+        OriginRoute::Direct {
+            addresses: addresses.iter().map(|a| a.parse().expect("ip")).collect(),
+        }
+    }
+
+    fn proxied(proxy: &str) -> OriginRoute {
+        OriginRoute::Proxied {
+            proxy: Url::parse(proxy).expect("proxy URL"),
+        }
+    }
 
     #[test]
-    fn host_pin_chrome_args() {
-        let pin = |address: &str| HostPin {
-            host: "docs.example.com".to_string(),
-            address: address.parse().expect("address"),
-        };
+    fn each_route_decides_the_browsers_network_arguments() {
+        let named = "https://docs.example.com/";
+        let no_proxy = "--no-proxy-server";
+        let v4 = "--host-resolver-rules=MAP docs.example.com 93.184.216.34";
+        let v6 = "--host-resolver-rules=MAP docs.example.com [2001:db8::1]";
+        let via = "--proxy-server=http://proxy.example:3128";
+        for (origin, route, expected) in [
+            // The first checked address is pinned.
+            (
+                named,
+                direct(&["93.184.216.34", "93.184.216.35"]),
+                vec![no_proxy, v4],
+            ),
+            (named, direct(&["2001:db8::1"]), vec![no_proxy, v6]),
+            (named, direct(&[]), vec![no_proxy]),
+            (
+                "https://93.184.216.34/",
+                direct(&["93.184.216.34"]),
+                vec![no_proxy],
+            ),
+            (
+                "https://[2606:2800::1]/",
+                direct(&["2606:2800::1"]),
+                vec![no_proxy],
+            ),
+            (named, proxied("http://proxy.example:3128"), vec![via]),
+            (
+                "https://93.184.216.34/",
+                proxied("http://proxy.example:3128"),
+                vec![via],
+            ),
+            (named, OriginRoute::Private, vec![]),
+            // No pin is wanted, so the comma does not matter.
+            ("https://a,b.example/", OriginRoute::Private, vec![]),
+            (
+                "https://a,b.example/",
+                proxied("http://proxy.example:3128"),
+                vec![via],
+            ),
+        ] {
+            let expected = expected.into_iter().map(String::from).collect();
+            assert_eq!(
+                args_for(origin, &route),
+                Ok(expected),
+                "{origin} on {route:?}"
+            );
+        }
         assert_eq!(
-            pin("93.184.216.34").chrome_args(),
-            [
-                "--host-resolver-rules=MAP docs.example.com 93.184.216.34",
-                "--no-proxy-server"
-            ]
+            args_for("https://a,b.example/", &direct(&["93.184.216.34"])),
+            Err(
+                "host name 'a,b.example' cannot be pinned for render_js because it contains a comma"
+                    .to_string()
+            )
         );
-        assert_eq!(
-            pin("2001:db8::1").chrome_args()[0],
-            "--host-resolver-rules=MAP docs.example.com [2001:db8::1]"
-        );
+    }
+
+    #[test]
+    fn the_proxy_argument_holds_the_scheme_host_and_port_only() {
+        for (proxy, expected) in [
+            // Without a port Chrome uses the scheme's default, as the HTTP clients do.
+            ("http://proxy.example/", "http://proxy.example"),
+            ("http://proxy.example:80/", "http://proxy.example"),
+            ("https://proxy.example/", "https://proxy.example"),
+            ("https://proxy.example:8443/", "https://proxy.example:8443"),
+            ("http://10.0.0.9:3128/", "http://10.0.0.9:3128"),
+            ("http://[fd00::1]:3128/", "http://[fd00::1]:3128"),
+            ("http://[fd00::1]/", "http://[fd00::1]"),
+        ] {
+            assert_eq!(
+                args_for("https://docs.example.com/", &proxied(proxy)),
+                Ok(vec![format!("--proxy-server={expected}")]),
+                "{proxy}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_proxy_with_credentials_is_refused_without_showing_them() {
+        for proxy in [
+            "http://user:s3cret@proxy.example:3128/",
+            "http://user@proxy.example:3128/",
+            "http://:s3cret@proxy.example:3128/",
+        ] {
+            let err = args_for("https://docs.example.com/", &proxied(proxy)).unwrap_err();
+            assert!(
+                err.contains("proxy with credentials") && err.contains("render_js"),
+                "{err}"
+            );
+            for secret in ["user", "s3cret", "proxy.example", "3128"] {
+                assert!(!err.contains(secret), "`{secret}` leaked: {err}");
+            }
+        }
+    }
+
+    /// Chrome reads `,`, `;` and `=` in the argument as syntax: `http://a=b:3128` makes it
+    /// connect directly.
+    #[test]
+    fn a_proxy_host_chrome_would_misread_is_refused() {
+        for proxy in ["http://a=b:3128/", "http://a;b:3128/", "http://a,b:3128/"] {
+            let err = args_for("https://docs.example.com/", &proxied(proxy)).unwrap_err();
+            assert!(err.contains("proxy"), "{proxy}: {err}");
+        }
     }
 
     fn fake_executable(dir: &std::path::Path, name: &str) -> std::path::PathBuf {

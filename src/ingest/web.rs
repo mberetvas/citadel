@@ -1163,26 +1163,6 @@ async fn ensure_render_browser(website: &Website) -> Result<()> {
     }
 }
 
-/// The pin for the Chrome that renders `origin`: its host name at the first address the gate
-/// checked. `None` when there is no name to pin (an IP literal) or no checked address: on a
-/// Private origin, and behind a proxy, which resolves names itself. An error for a name with a
-/// comma, where Chrome splits its resolver rules: the pin would silently do nothing.
-#[cfg(feature = "chrome")]
-fn host_pin(origin: &Url, access: &WebAccess) -> Result<Option<super::browser::HostPin>> {
-    let (OriginRoute::Direct { addresses }, Some(host)) = (&access.route, origin.domain()) else {
-        return Ok(None);
-    };
-    if host.contains(',') {
-        return Err(VaultError::Other(format!(
-            "host name '{host}' cannot be pinned for render_js because it contains a comma"
-        )));
-    }
-    Ok(addresses.first().map(|address| super::browser::HostPin {
-        host: host.to_string(),
-        address: *address,
-    }))
-}
-
 /// The warning for a rendered Sync through `CHROME_URL`, whose browser Citadel cannot pin. A
 /// Private origin needs none: it has no connect-time protection to miss.
 #[cfg(feature = "chrome")]
@@ -1196,8 +1176,8 @@ fn unpinned_warning(
 }
 
 /// Give a `render_js` crawl its own browser: a remote one from `CHROME_URL` when set (checked
-/// up front), otherwise a private headless Chrome launched for this crawl only, pinned to the
-/// address the gate checked for `origin`.
+/// up front), otherwise a private headless Chrome launched for this crawl only, which reaches
+/// `origin` on the route the gate decided.
 #[cfg(feature = "chrome")]
 async fn prepare_render_browser(
     website: &mut Website,
@@ -1208,8 +1188,7 @@ async fn prepare_render_browser(
         ensure_render_browser(website).await?;
         return Ok(None);
     }
-    let pin = host_pin(origin, access)?;
-    let browser = super::browser::RenderBrowser::launch(pin.as_ref()).await?;
+    let browser = super::browser::RenderBrowser::launch(origin, &access.route).await?;
     website.with_chrome_connection(Some(browser.websocket_url()));
     Ok(Some(browser))
 }
@@ -1372,7 +1351,7 @@ const STALL_DRAIN: Duration = Duration::from_secs(2);
 /// and the pages finished so far are returned with `stalled` set. On a rendered crawl, a
 /// browser-reported 4xx is checked against the server (`access` builds the client), and each
 /// document against the crawl's [`DocumentStamp`], before the pages are returned. `origin` is the
-/// Source's Origin, whose host the browser is pinned to.
+/// Source's Origin, which a launched browser reaches on the route in `access`.
 async fn run_website_crawl(
     website: &mut Website,
     #[cfg_attr(not(feature = "chrome"), allow(unused_variables))] origin: &Url,
@@ -3855,54 +3834,6 @@ setTimeout(function () {{
 
     #[cfg(feature = "chrome")]
     #[test]
-    fn only_a_direct_named_origin_is_pinned() {
-        let direct = |addresses: &[&str]| OriginRoute::Direct {
-            addresses: addresses.iter().map(|a| a.parse().expect("ip")).collect(),
-        };
-        let pin_for = |origin: &str, route: OriginRoute| {
-            let origin = url::Url::parse(origin).expect("origin");
-            let access = WebAccess::new(route, Arc::new(MapLookup::new(&[])));
-            super::host_pin(&origin, &access)
-                .map(|pin| pin.map(|pin| (pin.host, pin.address.to_string())))
-                .map_err(|err| err.to_string())
-        };
-        let named = "https://docs.example.com/";
-
-        assert_eq!(
-            pin_for(named, direct(&["93.184.216.34", "93.184.216.35"])),
-            Ok(Some((
-                "docs.example.com".to_string(),
-                "93.184.216.34".to_string()
-            ))),
-            "the first checked address"
-        );
-        for (origin, route) in [
-            ("https://93.184.216.34/", direct(&["93.184.216.34"])),
-            ("https://[2606:2800::1]/", direct(&["2606:2800::1"])),
-            (named, direct(&[])),
-            (named, OriginRoute::Private),
-            (named, proxied("http://proxy.example:3128")),
-            // No pin is wanted, so the comma does not matter.
-            ("https://a,b.example/", OriginRoute::Private),
-            ("https://a,b.example/", proxied("http://proxy.example:3128")),
-        ] {
-            assert_eq!(
-                pin_for(origin, route.clone()),
-                Ok(None),
-                "{origin} {route:?}"
-            );
-        }
-        assert_eq!(
-            pin_for("https://a,b.example/", direct(&["93.184.216.34"])),
-            Err(
-                "host name 'a,b.example' cannot be pinned for render_js because it contains a comma"
-                    .to_string()
-            )
-        );
-    }
-
-    #[cfg(feature = "chrome")]
-    #[test]
     fn chrome_url_sync_carries_the_unpinned_warning() {
         use super::super::browser::CHROME_URL_UNPINNED_WARNING;
 
@@ -4103,6 +4034,100 @@ new MutationObserver(function () {{
             };
             assert!(doc.content_md.contains("pinnedtoken"), "{}", doc.content_md);
         }
+    }
+
+    /// Run a rendered crawl of `http://docs.test:<port>/docs/` the way a Sync does and return what
+    /// it would store. Chrome alone resolves `docs.test`, to loopback, as the public DNS could.
+    #[cfg(feature = "chrome")]
+    async fn render_docs_test(port: u16, route: OriginRoute) -> Vec<String> {
+        use super::super::browser::EXTRA_CHROME_ARGS;
+        use spider::configuration::CrawlEnhancement;
+
+        let origin = url::Url::parse(&format!("http://docs.test:{port}/docs/")).expect("origin");
+        let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
+        let access = WebAccess::new(route, Arc::new(MapLookup::new(&[])));
+        let mut site = super::configure_website(&origin, &scope, &access, 10, 1, true);
+        // See `render_js_crawls_through_the_pinned_address`.
+        site.with_enhancement(CrawlEnhancement::DnsHedge, false);
+        let limit = Duration::from_secs(60);
+        let rule = "--host-resolver-rules=MAP docs.test 127.0.0.1".to_string();
+        let crawl = super::run_website_crawl(&mut site, &origin, true, &access, limit);
+        let crawl = EXTRA_CHROME_ARGS
+            .scope(vec![rule], crawl)
+            .await
+            .expect("crawl");
+
+        let mut collected = super::CollectedPages::new(scope, 10, SafetyLevel::Medium, true);
+        collected.add_first_crawl(crawl.pages, crawl.lost);
+        let outcomes = match collected.finish(false).0 {
+            Ok(pages) => pages.outcomes,
+            Err(_) => Vec::new(),
+        };
+        outcomes
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                PageIngestOutcome::Ready { doc, .. } => Some(doc.content_md),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A loopback address nothing listens on.
+    #[cfg(feature = "chrome")]
+    async fn closed_address() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        listener.local_addr().expect("local_addr")
+    }
+
+    /// Behind a proxy nobody checked what the name resolves to, so Chrome must not connect
+    /// itself, not even when the proxy does not answer.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_behind_a_proxy_never_connects_directly() {
+        let _chrome = chrome_slots(1).await;
+        let state = FixtureState::default();
+        state.set_html("/docs/", StatusCode::OK, &raw_page("privatetoken", &[]));
+        let (addr, server) = spawn_fixture_server(state.clone()).await;
+
+        let behind_proxy = proxied(&format!("http://{}", closed_address().await));
+        let stored = render_docs_test(addr.port(), behind_proxy).await;
+        assert_eq!(requested(&state), [""; 0], "Chrome went past the proxy");
+        assert_eq!(stored, [""; 0]);
+
+        // The same name does lead Chrome to the fixture when no proxy is in the way.
+        let stored = render_docs_test(addr.port(), OriginRoute::Private).await;
+        server.abort();
+        assert!(
+            stored.iter().any(|page| page.contains("privatetoken")),
+            "{stored:?}"
+        );
+    }
+
+    /// The fixture plays the proxy: only a rendered page holds the token its script builds.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_reaches_a_proxied_origin_through_the_proxy() {
+        let _chrome = chrome_slots(1).await;
+        let state = FixtureState::default();
+        state.set_html(
+            "/docs/",
+            StatusCode::OK,
+            r#"<html><head><title>Docs</title></head><body><main><h1>Docs</h1><p id="t"></p></main>
+<script>document.getElementById("t").textContent = "via" + "proxytoken";</script></body></html>"#,
+        );
+        let (addr, server) = spawn_fixture_server(state.clone()).await;
+        // Nothing listens at the Origin itself.
+        let port = closed_address().await.port();
+        let stored = render_docs_test(port, proxied(&format!("http://{addr}"))).await;
+        server.abort();
+
+        let requested = requested(&state);
+        let target = format!("http://docs.test:{port}/docs/");
+        assert!(requested.contains(&target), "{requested:?}");
+        assert!(
+            stored.iter().any(|page| page.contains("viaproxytoken")),
+            "{stored:?}"
+        );
     }
 
     /// Chrome wraps text in a page of its own and shows XML in a viewer; spider reads the XML
