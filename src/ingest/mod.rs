@@ -24,7 +24,9 @@ pub use read::{
     list_sources_with_totals, show_source, vault_totals, PageListItem, PageOrder, PageQuery,
     PageStatuses, SourceListing,
 };
-pub(crate) use read::{load_all_sources, load_source_by_id, load_source_by_name, read_vault};
+pub(crate) use read::{
+    fts_phrases, load_all_sources, load_source_by_id, load_source_by_name, read_vault,
+};
 pub use safety::{
     diff_contains_disallowed_content, sanitize_document, SafetyError, SafetyLevel, SafetyPolicy,
     SafetyPosture, SafetyReport, SANITIZER_VERSION,

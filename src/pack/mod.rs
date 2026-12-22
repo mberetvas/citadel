@@ -2,3 +2,6 @@
 //! vault and rebuilt. Everything here only reads the vault.
 
 mod format;
+mod select;
+#[cfg(test)]
+mod testing;
