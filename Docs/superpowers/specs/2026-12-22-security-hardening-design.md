@@ -157,6 +157,11 @@ user, not by a page or an agent, so standing down does not reopen the hole.
   with proxies disabled and the full protection applies. A proxy given by IP can therefore
   never bypass the check silently, and an intranet name listed in `NO_PROXY` is still
   refused without `CITADEL_ALLOW_PRIVATE_ORIGINS=1`.
+- The proxy variables are the only proxy source Citadel reads. reqwest also reads the
+  macOS and Windows system proxy by default; because the clients are built with proxies
+  disabled for a direct Origin, a proxy set only in the OS is no longer used. A user who
+  relies on one sets `HTTPS_PROXY` / `HTTP_PROXY` to keep crawling (author's call, added
+  after Task 4 found the system-proxy path; the release notes say so).
 
 ### 4. Symlink containment for local Sources
 
@@ -247,6 +252,10 @@ Lessons (one rule per finding).
   pointing outside the root counts as escaping.
 - The crawler client gets Citadel's redirect policy in place of spider's.
 - Version 0.10.0, one PR, branch kept local until the fix is complete.
+- A proxy configured only in the operating system is not used any more; the proxy
+  variables are the one supported way. Reading the OS setting would need platform code
+  through a new direct dependency, which tests cannot cover, and the failure is a
+  visible crawl error with a one-line remedy.
 
 ## Residual risk (documented, accepted)
 
