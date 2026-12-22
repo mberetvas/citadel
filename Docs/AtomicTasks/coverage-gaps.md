@@ -1,0 +1,49 @@
+# coverage-gaps: what the vault's own pages link to but the vault lacks
+
+Branch `mb/feat-coverage-gaps`, from `main` @ fbd5884.
+
+## Problem
+
+A Source says "500 pages, ok". Nobody can see that the API reference was cut off by `max_pages`, or sits one path above the crawl prefix. The agent then finds nothing and guesses.
+
+## How it differs
+
+- [Grounded Docs](https://github.com/arabold/docs-mcp-server/blob/main/docs/guides/basic-usage.md) warns why links were skipped only when a scrape stored no documents at all; otherwise the reasons are in a verbose log.
+- [Context7](https://github.com/upstash/context7) and [Ref](https://docs.ref.tools/context/mcp/tools) document no way to see what their index lacks.
+- [lychee](https://github.com/lycheeverse/lychee) finds links that are broken on the web, not pages missing from a local index.
+- Citadel holds the text of every Page and the Source's exact scope rules, so it can name the missing pages, say why each is missing, and suggest the setting to change, offline.
+
+## Behaviour
+
+`citadel gaps [<name>] [--limit <n>] [--json]`
+
+1. **Sources.** One web Source by name, or every web Source. A local Source by name is an error that says only web Sources are checked; an unknown name is an error.
+2. **Links.** Inline, reference and autolinks (`<https://…>`) of the Markdown of active Pages, resolved against the Page's URI. Images, `mailto:` and other schemes, and links in code are not links. The fragment is dropped. Links to `example.net` from a Page on another host are ignored (a placeholder an older version of the converter wrote).
+3. **Stored or not.** A link is covered when any Source of the vault has a Page at that URL, whatever its status. URLs are compared after `url` parsing, with a trailing `/`, `/index.html`, `/index.htm` or `/index` of the path ignored, `http` equal to `https`, and a `.md` twin (`X.md`, `X/index.md`) equal to `X`. A URL with a query is also covered by the Page without it.
+4. **Kinds of gap** for an uncovered link:
+   - `missed`: the Source's own scope would store it, but it is not there (page budget, depth, robots.txt, a redirect or a failed fetch: the vault does not say which).
+   - `out_of_scope`: same scheme, host and port as the Origin, but the path prefix, the include patterns or an exclude pattern keeps it out. Static assets are not a gap.
+   - `external`: another host.
+   The scope decision uses the same `WebScope` a Sync uses; the rules are not copied.
+5. **Grouping.** Distinct linking Pages are counted per URL. `missed` lists URLs, by that count (descending), then URL. `out_of_scope` groups by the first path segment below the host (`/api/`), and `external` by host; a group reports its distinct URLs and distinct linking Pages, sorted by linking Pages (descending), then name. `--limit` (default 10, minimum 1) caps each list per Source; what is left out is counted.
+6. **Hints.** For a Source with `missed` pages: when its stored Pages (every status) number at least `max_pages`, `citadel edit <name> --max-pages <n> --sync`, where `<n>` is stored plus missed, rounded up to the next hundred; otherwise `citadel sync <name>`, and a remark that depth or robots.txt may keep the pages out. For the top `out_of_scope` group of a Source without include patterns: a remark that a new Source or `--include` patterns would cover it, with no ready command, because includes replace the path prefix. Nothing is run. Source names are slugs; no other vault text appears in a command.
+7. **Output.** Text per Source: the three lists, the hint, and a line "no gaps" when all are empty. Remote text goes through `format_terminal_escaped`. A Source whose stored patterns no longer parse is reported with that error and does not stop the others. `--json` prints `{"sources":[{name, pages, max_pages, error, missed:[{url, linked_from}], out_of_scope:[{prefix, urls, linked_from}], external:[{host, urls, linked_from}], totals:{missed, out_of_scope, external}, hint}]}`; `linked_from` is the count, `totals` count distinct URLs before `--limit`, `error` and `hint` are `null` or a string.
+8. **Exit code** 0, also with gaps. A missing vault is not created and reads as no Sources.
+9. Pages are read in batches, so the 5 s read timeout does not grow with the vault; parsing runs outside the timed read and Page text is not kept in memory.
+
+## Limits
+- Read-only: reads through `ingest::read`, never writes, never fetches. No schema change, no new dependency, no new MCP tool, no change to what a Sync crawls or stores.
+- It sees only links that survived extraction: navigation menus are stripped before storage, so a page linked only from a menu is not found. The docs say so.
+
+## Tasks (one Conventional Commit each)
+1. Link extraction and URL comparison, with unit tests.
+2. Classification through `WebScope`, grouping and hints.
+3. `citadel gaps` command, text and JSON output.
+4. Docs: README command table and a short example, SPEC module layout and CLI section, PRD FR row, CONTEXT term (Coverage gap).
+
+## Acceptance criteria
+- A1. Each rule in Behaviour 1-9 has a test that fails without it.
+- A2. A Source with `--exclude` and one with `--include` classify the same link the way a Sync of that Source would.
+- A3. A link stored by another Source is not a gap.
+- A4. The vault file is unchanged by a run, and none is created when it is absent.
+- A5. Checks gate passes, also with `--no-default-features`.
