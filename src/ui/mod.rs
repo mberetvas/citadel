@@ -229,10 +229,16 @@ async fn shutdown_signal() {
     }
 }
 
-/// CSRF and DNS-rebinding guard: refuses every request, reads included, whose `Origin` or
-/// `Host` header is present and not loopback.
+/// CSRF and DNS-rebinding guard: refuses every request, reads included, whose `Origin`, any
+/// `Host` header or request-URI authority is present and not loopback. The authority is where
+/// HTTP/2 (`:authority`) and absolute-form HTTP/1.1 requests carry their host.
 async fn origin_host_guard(request: Request, next: Next) -> Response {
-    if let Err(msg) = validate_request_headers(request.headers()) {
+    let verdict = validate_request_headers(request.headers()).and_then(|()| {
+        request.uri().authority().map_or(Ok(()), |authority| {
+            require_loopback_authority(authority.as_str())
+        })
+    });
+    if let Err(msg) = verdict {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response();
     }
     next.run(request).await
@@ -249,23 +255,30 @@ fn validate_request_headers(headers: &HeaderMap) -> std::result::Result<(), &'st
         }
     }
 
-    if let Some(host_val) = headers.get(header::HOST) {
+    for host_val in headers.get_all(header::HOST) {
         let host_str = host_val
             .to_str()
             .map_err(|_| "invalid Host header encoding")?;
-        let parsed =
-            Url::parse(&format!("http://{host_str}")).map_err(|_| "invalid Host header value")?;
-        if parsed.path() != "/"
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || !is_loopback_host(parsed.host())
-        {
-            return Err("non-loopback Host header is forbidden");
-        }
+        require_loopback_authority(host_str)?;
     }
 
+    Ok(())
+}
+
+/// The loopback rule for a `host[:port]` value, from a `Host` header or the request URI.
+/// Userinfo is refused, whatever host follows it.
+fn require_loopback_authority(authority: &str) -> std::result::Result<(), &'static str> {
+    let parsed =
+        Url::parse(&format!("http://{authority}")).map_err(|_| "invalid Host header value")?;
+    if parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !is_loopback_host(parsed.host())
+    {
+        return Err("non-loopback Host header is forbidden");
+    }
     Ok(())
 }
 
@@ -1041,6 +1054,87 @@ mod tests {
                 let headers: Vec<_> = host.map(|h| (header::HOST, h)).into_iter().collect();
                 let resp = send_with_headers(app, Method::GET, "/api/sources", &headers).await;
                 assert_eq!(resp.status(), StatusCode::OK, "{router} {host:?}");
+            }
+        }
+    }
+
+    /// HTTP/2 and absolute-form HTTP/1.1 requests carry their host in the request URI.
+    #[tokio::test]
+    async fn refuses_a_foreign_request_authority() {
+        let (_vault, routers) = guarded_routers();
+        let loopback_host = [(header::HOST, "127.0.0.1:4317")];
+        for (router, app) in &routers {
+            for (method, uri, headers) in [
+                (Method::GET, "http://evil.example/api/sources", &[][..]),
+                (
+                    Method::GET,
+                    "http://evil.example/api/sources",
+                    &loopback_host,
+                ),
+                (Method::GET, "http://evil.example:4317/api/sources", &[]),
+                (
+                    Method::GET,
+                    "http://127.0.0.1@evil.example/api/sources",
+                    &[],
+                ),
+                (
+                    Method::GET,
+                    "http://127.0.0.1:4317@evil.example/api/sources",
+                    &[],
+                ),
+                (Method::GET, "http://[2001:db8::1]:4317/api/sources", &[]),
+                (Method::POST, "http://evil.example/api/query", &[]),
+                (
+                    Method::POST,
+                    "http://evil.example/api/query",
+                    &loopback_host,
+                ),
+            ] {
+                let case = format!("{router} {method} {uri} {headers:?}");
+                let resp = send_with_headers(app, method, uri, headers).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{case}");
+                assert_eq!(
+                    resp.headers()["content-security-policy"],
+                    CONTENT_SECURITY_POLICY,
+                    "{case}"
+                );
+                assert_eq!(
+                    read_json_body(resp).await,
+                    json!({"error": "non-loopback Host header is forbidden"}),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn allows_a_loopback_request_authority() {
+        let (_vault, routers) = guarded_routers();
+        for (router, app) in &routers {
+            for uri in [
+                "http://127.0.0.1:4317/api/sources",
+                "http://localhost:4317/api/sources",
+                "http://[::1]:4317/api/sources",
+                "http://[::1]/api/sources",
+            ] {
+                let resp = send_with_headers(app, Method::GET, uri, &[]).await;
+                assert_eq!(resp.status(), StatusCode::OK, "{router} {uri}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_foreign_host_among_several() {
+        let (_vault, routers) = guarded_routers();
+        for (router, app) in &routers {
+            for hosts in [
+                ["127.0.0.1:4317", "evil.example"],
+                ["evil.example", "127.0.0.1:4317"],
+                ["127.0.0.1:4317", "not a host"],
+            ] {
+                let headers = hosts.map(|host| (header::HOST, host));
+                let resp = send_with_headers(app, Method::GET, "/api/sources", &headers).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{router} {hosts:?}");
             }
         }
     }
