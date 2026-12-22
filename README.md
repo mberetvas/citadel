@@ -120,11 +120,16 @@ Make sure `~/.local/bin` is on your `$PATH` (on macOS it is not by default: add 
 This release hardens the defaults, so some setups need a change:
 
 - **`citadel serve` listens on `127.0.0.1:4317`**, no longer on every interface. To reach it from another machine, use an SSH tunnel or a reverse proxy (see [Security](#security)); `--bind` and `CITADEL_BIND` still work.
-- **Every request needs a loopback Host**, reads included. Opening the Web UI or `/mcp` under another host name answers `403`.
-- **Sources whose host name resolves to a private address** now fail their Sync. Set `CITADEL_ALLOW_PRIVATE_ORIGINS=1` if you want them.
-- **Symlinks that lead out of a local folder** are no longer followed. Pages indexed through one are deleted at the next Sync, also without `--prune`.
-- **A proxy set only in the macOS or Windows system settings is no longer used** for public Origins. Set `HTTPS_PROXY` / `HTTP_PROXY`, [for the daemon too](#proxies). A `socks*://` proxy fails the Sync.
-- **`render_js`:** a page that navigates to another document while it is read is marked as failed and keeps its earlier content.
+- **Every request needs a loopback Host**, reads included. Opening the Web UI or `/mcp` under another host name answers `403`, and so does any request with a non-loopback `Origin` header.
+- **Sources whose host name resolves to a private address** now fail their Sync. Set `CITADEL_ALLOW_PRIVATE_ORIGINS=1` if you want them. An IPv6 address that embeds an IPv4 one (NAT64, 6to4) is judged by that IPv4 address.
+- **Redirects to a private address**, CGNAT and multicast included, are refused by Citadel's HTTP clients and reported on the Sync.
+- **Symlinks that lead out of a local folder** are no longer followed. Pages indexed through one are deleted at the next Sync, also without `--prune`. The link must still be there. If you already removed it, run the Sync with `--prune`. The content stays until a Sync runs, so run `citadel sync --all` after upgrading.
+- **A proxy set only in the macOS or Windows system settings is no longer used** for public Origins. Set `HTTPS_PROXY` / `HTTP_PROXY`, [for the daemon too](#proxies). A `socks*://` proxy fails the Sync. Each Sync through a proxy warns that Citadel cannot check what names resolve to.
+- **`render_js`:**
+  - The Chrome that Citadel launches uses the same proxy as the rest of the Sync. A proxy URL with credentials cannot be used: that Sync fails.
+  - Each Sync of a public Origin through `CHROME_URL` warns that Citadel cannot protect that browser.
+  - A page that navigates to another document while it is read is marked as failed and keeps its earlier content.
+  - An Origin with a comma in its host name fails the Sync when Citadel launches Chrome without a proxy.
 
 ### Upgrading to 0.9.0
 
@@ -312,17 +317,17 @@ All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the 
 - an SSH tunnel: `ssh -L 4317:127.0.0.1:4317 your-host`, then open http://127.0.0.1:4317;
 - a reverse proxy that authenticates users, sends a loopback `Host`, and drops or rewrites the browser's `Origin`.
 
-**Private addresses.** Citadel checks what a web Source's host name resolves to when you add it, before every Sync, and again when it connects, redirects included. For `render_js` Sources, the Chrome that Citadel launches is pinned to the checked address, and a page is stored only when it was read from its own origin. What this does not cover:
+**Private addresses.** Citadel checks what a web Source's host name resolves to when you add it, before every Sync, and again when its HTTP clients connect, redirects included. For `render_js` Sources, the Chrome that Citadel launches is pinned to the checked address, and a page is stored only when it was read from its own origin. Chrome does follow a rendered page's redirect to a private address, but Citadel drops that page and stores nothing of the target. What this does not cover:
 
-- a browser you provide through `CHROME_URL`: only the check before the Sync applies;
-- a Source reached through an HTTP proxy: the proxy resolves names, so only the URL's text is checked;
+- a browser you provide through `CHROME_URL`: only the check before the Sync applies (behind a proxy, only the check of the URL's text);
+- a Source reached through an HTTP proxy: the proxy resolves names, so only the URL's text is checked. The Chrome that Citadel launches uses the same proxy;
 - scripts on a rendered page, as in any browser: they can send blind requests to other hosts, and read a private service that itself allows cross-origin reads.
 
 The first two log a warning on every Sync. The full list is in [Docs/SPEC.md](Docs/SPEC.md), section 4.1.
 
 ### Proxies
 
-To crawl public sites through a proxy, set `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` to an `http://` or `https://` proxy, and list hosts to reach directly in `NO_PROXY`. A proxy set only in the operating system is not used, and `socks*://` proxies are not supported. The background daemon does not inherit your shell's environment, so give its service the variables too: on Linux with `systemctl --user edit citadel`, as shown [below](#troubleshooting-render_js-on-linux); on macOS with `launchctl setenv HTTPS_PROXY <url>`, then `citadel daemon stop && citadel daemon start` (repeat after a reboot).
+To crawl public sites through a proxy, set `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` to an `http://` or `https://` proxy, and list hosts to reach directly in `NO_PROXY`. A proxy set only in the operating system is not used, and `socks*://` proxies are not supported. A proxy URL with credentials works for static crawls but not for `render_js`: Citadel would have to put them on Chrome's command line, where other local processes can read them. For those Sources, use a proxy without credentials, or a browser at `CHROME_URL` that is set up for the proxy. The background daemon does not inherit your shell's environment, so give its service the variables too: on Linux with `systemctl --user edit citadel`, as shown [below](#troubleshooting-render_js-on-linux); on macOS with `launchctl setenv HTTPS_PROXY <url>`, then `citadel daemon stop && citadel daemon start` (repeat after a reboot).
 
 ## Troubleshooting `render_js` on Linux
 
