@@ -1030,4 +1030,48 @@ mod tests {
             Verdict::Verified
         );
     }
+
+    /// Counts the bytes taken from an endless stream.
+    struct Endless(usize);
+
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            buf.fill(b'a');
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn input_is_read_one_byte_past_the_limit_and_no_further() {
+        let mut stream = Endless(0);
+        assert!(matches!(
+            read_document(&mut stream),
+            Err(VaultError::Validation(_))
+        ));
+        assert_eq!(stream.0, MAX_DOCUMENT_BYTES + 1);
+    }
+
+    #[test]
+    fn a_batch_ends_at_the_byte_limit_and_the_next_one_goes_on() {
+        let body = "word ".repeat(BATCH_BYTES / 8);
+        let (_dir, config) = vault(&[
+            ("alpha", "a", "active", &body),
+            ("alpha", "b", "active", &body),
+            ("alpha", "c", "active", "only the third page says this"),
+        ]);
+        let ids = |after| -> Vec<i64> {
+            read_batch(&config, PAGES_SQL, None, after)
+                .expect("batch")
+                .iter()
+                .map(|stored| stored.id)
+                .collect()
+        };
+        assert_eq!(ids(i64::MIN), [1, 2]);
+        assert_eq!(ids(2), [3]);
+        assert_eq!(
+            one(&config, "only the third page says this"),
+            Verdict::Verified
+        );
+    }
 }
