@@ -344,7 +344,8 @@ fn is_private_domain(domain: &str) -> bool {
 }
 
 /// Whether an address a host name resolved to is private, by the ranges of
-/// [`is_private_host`]. An IPv4-mapped IPv6 address counts as the IPv4 address it carries.
+/// [`is_private_host`]. An IPv6 address that embeds an IPv4 one (IPv4-mapped, NAT64, 6to4)
+/// counts as that IPv4 address.
 pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
@@ -373,14 +374,17 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     let is_ipv4_mapped = seg[0..6] == [0, 0, 0, 0, 0, 0xffff];
     let is_ipv4_compat = seg[0..6] == [0, 0, 0, 0, 0, 0];
 
-    let blocked_v4_compat = is_ipv4_compat && {
-        let mapped = Ipv4Addr::new(
-            (seg[6] >> 8) as u8,
-            (seg[6] & 0xff) as u8,
-            (seg[7] >> 8) as u8,
-            (seg[7] & 0xff) as u8,
-        );
-        is_blocked_ipv4(mapped)
+    let is_nat64 = seg[0..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    let is_6to4 = seg[0] == 0x2002;
+
+    // A gateway forwards a NAT64 or 6to4 address to the IPv4 address inside it. The prefixes
+    // themselves stay allowed: DNS64 networks use them for public sites.
+    let embedded_v4 = if is_ipv4_compat || is_nat64 {
+        Some(ipv4_from_segments(seg[6], seg[7]))
+    } else if is_6to4 {
+        Some(ipv4_from_segments(seg[1], seg[2]))
+    } else {
+        None
     };
 
     ip.is_loopback()
@@ -389,7 +393,11 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         || is_unique_local
         || is_link_local
         || is_ipv4_mapped
-        || blocked_v4_compat
+        || embedded_v4.is_some_and(is_blocked_ipv4)
+}
+
+fn ipv4_from_segments(high: u16, low: u16) -> Ipv4Addr {
+    Ipv4Addr::from_bits(u32::from(high) << 16 | u32::from(low))
 }
 
 #[cfg(test)]
@@ -482,6 +490,7 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:10.0.0.1",
+            "64:ff9b::a00:5",
         ] {
             let g = gate(
                 false,
@@ -512,6 +521,26 @@ mod tests {
                 .unwrap(),
             direct(&["::ffff:93.184.216.34"])
         );
+    }
+
+    #[test]
+    fn an_ipv6_address_that_embeds_an_ipv4_one_is_judged_by_it() {
+        for (address, private) in [
+            // NAT64: 10.0.0.5, 127.0.0.1, 93.184.216.34.
+            ("64:ff9b::a00:5", true),
+            ("64:ff9b::7f00:1", true),
+            ("64:ff9b::5db8:d822", false),
+            // 6to4: 10.0.0.5, 192.168.1.1, 93.184.216.34.
+            ("2002:0a00:0005::1", true),
+            ("2002:c0a8:0101::1", true),
+            ("2002:5db8:d822::1", false),
+        ] {
+            let ip: IpAddr = address.parse().expect("ip");
+            assert_eq!(is_private_ip(ip), private, "{address}");
+            // The same rule holds for an address written in a URL.
+            let url = Url::parse(&format!("http://[{address}]/")).expect("url");
+            assert_eq!(is_private_host(&url), private, "{url}");
+        }
     }
 
     #[tokio::test]
