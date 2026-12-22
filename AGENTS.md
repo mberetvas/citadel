@@ -4,7 +4,8 @@
 Read the authoritative doc before acting on its branch; never duplicate its details here:
 - [Docs/PRD.md](./Docs/PRD.md) — product scope, user journeys, functional & non-functional requirements.
 - [Docs/SPEC.md](./Docs/SPEC.md) — Rust crate stack, module layout, SQLite + FTS5 schema, MCP `query`/`manage` contracts, CLI, embedded UI, and container (Docker default, Apple `container` optional)/native deployment.
-- [REVIEW.md](./REVIEW.md) — grounded verification & visual feedback loops (headless Chrome UI screenshots, MCP JSON-RPC probes, container smoke tests) and `HumanAudit` evidence format.
+- [Docs/VERIFICATION.md](./Docs/VERIFICATION.md) — grounded verification & visual feedback loops (headless Chrome UI screenshots, MCP JSON-RPC probes, container smoke tests) and `HumanAudit` evidence format.
+- [REVIEW.md](./REVIEW.md) — review rules for `/code-review` and Code Review: what is Important, what is a Nit at most, what to skip.
 - `Docs/AtomicTasks/` *(created in AtomicTasks)* — ordered atomic task specs and acceptance criteria.
 - [CONTEXT.md](./CONTEXT.md) — domain glossary (Source, Origin, Sync, Sync claim…); use these terms.
 - [Docs/adr/](./Docs/adr/) — architecture decisions; settled unless explicitly reopened.

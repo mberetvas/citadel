@@ -257,7 +257,7 @@ Stage B depends only on Markdown text, so it applies equally to fresh and stored
 *   [Docs/resource-usage.md](../resource-usage.md) — Single-machine idle and 500-page Sync RAM/CPU baselines.
 *   [CONTEXT.md](../../CONTEXT.md) — Domain glossary (Source, Origin, Sync, Sync claim, Markdown twin, Cut-off Sync).
 *   [Docs/adr/0001-database-sync-claim.md](../adr/0001-database-sync-claim.md) — ADR-0001 Sync claim, used by Source edits and offline replay.
-*   [REVIEW.md](../../REVIEW.md) — Verification loops (UI screenshots, MCP probes, container smoke tests) and HumanAudit evidence format.
+*   [Docs/VERIFICATION.md](../VERIFICATION.md) — Verification loops (UI screenshots, MCP probes, container smoke tests) and HumanAudit evidence format.
 *   [measuring-citadel-footprint](../../.agents/skills/measuring-citadel-footprint/SKILL.md) — How to measure Citadel's idle and Sync RAM/CPU against `Docs/resource-usage.md`.
 *   [AGENTS.md](../../AGENTS.md) — Engineering invariants (`SourceLifecycle`, `readonly.rs`, `stdio` purity, FTS5 triggers, lite build).
 *   OWASP LLM01:2025 Prompt Injection, Microsoft Spotlighting (arXiv:2403.14720), DeepMind CaMeL, Trojan Source (CVE-2021-42574), Trail of Bits ANSI/MCP research.
@@ -566,7 +566,7 @@ Implementation is ordered into six buildable, testable phases so breaking signat
     *   0% survival of covert payloads (tag characters, BiDi, ANSI, comments, `javascript:`/`data:` URIs, dangling fences) at `low`, `medium`, `high`; 0% survival of hidden HTML/CSS and external image URLs at `medium` and `high`; 0% survival of interactive hidden panels and non-title frontmatter at `high`.
     *   100% preservation of clean code blocks (no covert chars), GFM tables, math notation (including KaTeX `.katex-html` at `medium`), `<details>`/`<summary>` and multi-language tabs at `low` and `medium`.
     *   Every stdout line of subprocess `citadel mcp` parses as JSON-RPC 2.0, and every `query` `content[0].text` parses as JSON ≤ 100 KiB (`DEFAULT_MAX_PAYLOAD_BYTES`).
-*   **Resource & Visual Verification** (per [REVIEW.md](../../REVIEW.md) and [measuring-citadel-footprint](../../.agents/skills/measuring-citadel-footprint/SKILL.md)):
+*   **Resource & Visual Verification** (per [Docs/VERIFICATION.md](../VERIFICATION.md) and [measuring-citadel-footprint](../../.agents/skills/measuring-citadel-footprint/SKILL.md)):
     *   Measure before/after on the same machine: 500-page static-crawl Sync peak footprint stays within +10% of the pre-feature baseline (`Docs/resource-usage.md` reference: ~114–119 MB footprint), offline replay peak footprint over a 500-page vault stays at or below static-crawl peak footprint, and 1,000-page daemon idle RSS (measured after the ~10-minute settling window in `Docs/resource-usage.md`) stays within `Docs/SPEC.md`'s 25 MB budget.
     *   Headless Chrome screenshots of the Web UI Add/Edit level controls, pending badge, and Knowledge Browser rule-count panel.
 

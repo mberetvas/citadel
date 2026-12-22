@@ -12,7 +12,7 @@ Apple `container` was the original default (PRD, SPEC §8.1) because it needs no
 
 ## Consequences
 
-- Checks and audit evidence come from Docker; agents never run Apple `container` (REVIEW.md §5).
+- Checks and audit evidence come from Docker; agents never run Apple `container` (Docs/VERIFICATION.md §5).
 - `DNS` defaults to `1.1.1.1` only for `RUNTIME=container`; Docker uses the host's resolver.
 - Inside a container, `citadel update` prints rebuild steps for the runtime it detects: `docker` when `/.dockerenv` exists, otherwise Apple `container` (which creates no marker file and is detected through `CITADEL_CONTAINER=1`).
 - With `RUNTIME=container`, the build cache is not pruned automatically; `container builder delete` reclaims it.
