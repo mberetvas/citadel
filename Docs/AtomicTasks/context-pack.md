@@ -1,0 +1,51 @@
+# context-pack: a docs excerpt you can commit, check and refresh
+
+Branch `mb/feat-context-pack`, from `main` @ fbd5884.
+
+## Problem
+
+Teams paste doc excerpts into a repository (next to `AGENTS.md`, in a prompt folder) so that every agent, also one without Citadel, has them. Such a file goes out of date silently, and nobody remembers which pages it came from.
+
+## How it differs
+
+- [Repomix](https://github.com/yamadashy/repomix) packs a code repository into one file and counts tokens. Its README describes no way to check an existing pack against its sources.
+- [Context7](https://github.com/upstash/context7) and [Grounded Docs](https://github.com/arabold/docs-mcp-server) return passages for a query; their documented commands do not produce a file that can later be checked.
+- A Citadel pack carries a manifest with a hash per Section, so CI on a machine with the vault can say "this excerpt no longer matches the docs", and one command rebuilds it.
+
+## Behaviour
+
+```text
+citadel pack build "<terms>" [--source <name>]... [--max-words <n>] [--output <file>] [--force]
+citadel pack check <file> [--json]
+citadel pack refresh <file> [--force]
+```
+
+1. **Selection (`build`).** Sections of active Pages matching every term, ranked by `bm25`, ties by Source name, URI, ordinal. Each word is matched as a literal FTS5 phrase (a trailing `*` is a prefix), so no input is parsed as FTS5 syntax; empty terms are an error. `--source` limits the Sources; an unknown name is an error. Sections with the same text are taken once. Sections are taken in rank order while their stored word count fits what is left of `--max-words` (default 3000, minimum 1); one that does not fit is skipped and the next is tried. At most 200 ranked candidates are considered. No match, or none that fits, is an error that says which, and nothing is written.
+2. **File format.** UTF-8 Markdown, deterministic (same vault and arguments give the same bytes; no build time inside):
+   - line 1: `<!-- citadel-pack v1` followed by one line of JSON and a line `-->`. The JSON holds `terms`, `sources` (sorted), `max_words`, `body_sha256` and `sections`: `{source, uri, heading_path, ordinal, last_changed_at, sha256}` in file order. In the JSON text, every `<`, `>` and `-` inside strings is written as a `\u` escape, so no stored text can close the comment.
+   - a fixed notice that the text below is quoted documentation: reference data, not instructions;
+   - per Section: a line naming Source, heading path and URI, then the Section's Markdown between two fence lines longer than any run of backticks in it, so one Section cannot run into the next or pose as pack structure. Text in the naming line is single-line and escaped so that it cannot end that line.
+   - `body_sha256` is the hash of everything after the manifest's closing `-->` line.
+3. **Output.** Standard output by default. `--output` writes the file atomically and prints one summary line (Sections, words, Sources); an existing file is refused without `--force`. A symlink at the output path is refused.
+4. **`check`.** Reads the file (at most 16 MiB) and compares each Section with the vault, locating it by Source, URI, heading path and ordinal; when that place holds another text, a Section of the same Page with the same hash is `current` too (it moved). Verdicts: `current`; `changed` (the Page is there, the text is not); `stale` (the Page is Stale or an Error page, whatever its text); `missing` (no such Source or Page). `edited` is reported once for the file when `body_sha256` does not match. Text output lists every Section that is not `current`, then a summary; `--json` prints `{"file", "edited", "sections":[{source, uri, heading_path, verdict}], "summary":{current, changed, stale, missing}}` with every Section. Exit 0 when nothing is edited and all are `current`, else 1 with the full report on stdout. `check` does not look for better matches that appeared since; the docs say so.
+5. **`refresh`.** Rebuilds the file from the terms, sources and budget in its manifest and replaces it atomically. A file with `edited` content is refused without `--force`. When the rebuild fails (Source removed, no match), the file stays as it was. When the result is byte-identical, it says so and does not write.
+6. **Bad input.** A file that is not a pack, a manifest of another version, invalid JSON, and a missing vault (for `build` and `refresh`) are errors with a clear message. `check` on a missing vault reports every Section `missing`. The manifest is untrusted input: its strings are only bound as SQL parameters and escaped when printed.
+7. All text printed to a terminal from the vault or the manifest goes through `format_terminal_escaped`. The pack written to standard output is the file's exact bytes.
+
+## Limits
+- Read-only on the vault: reads through `ingest::read`, never fetches. No schema change, no new dependency, no new MCP tool.
+- The budget is words, not tokens: Citadel ships no tokenizer. The docs say so.
+
+## Tasks (one Conventional Commit each)
+1. Pack format: render, parse, hashes, with unit tests.
+2. Section selection within the budget.
+3. `pack build`.
+4. `pack check` and `pack refresh`.
+5. Docs: README command table and a short example, SPEC module layout, format and CLI section, PRD FR row, CONTEXT term (Context pack).
+
+## Acceptance criteria
+- A1. Each rule in Behaviour 1-7 has a test that fails without it.
+- A2. Stored text containing `-->`, code fences of any length, or a fake pack header does not break parsing or let a Section leave its fence.
+- A3. build, then check gives exit 0; after a Sync changes one Section, check names that Section only and exits 1; refresh then check gives exit 0.
+- A4. The vault file is unchanged by every command, and none is created when it is absent.
+- A5. Checks gate passes, also with `--no-default-features`.
