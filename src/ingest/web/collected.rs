@@ -1412,6 +1412,7 @@ mod tests {
                 PageIngestOutcome::Ready { uri, .. } => ("ready", uri.as_str()),
                 PageIngestOutcome::Failed { uri, .. } => ("failed", uri.as_str()),
                 PageIngestOutcome::Retired { uri } => ("retired", uri.as_str()),
+                PageIngestOutcome::Escaped { uri } => panic!("unexpected escaped {uri}"),
             })
             .collect()
     }
@@ -2134,6 +2135,7 @@ mod tests {
                     PageIngestOutcome::Ready { uri, .. }
                     | PageIngestOutcome::Failed { uri, .. } => stored.push(uri),
                     PageIngestOutcome::Retired { uri } => retired.push(uri),
+                    PageIngestOutcome::Escaped { uri } => panic!("unexpected escaped {uri}"),
                 }
             }
             stored.sort();
