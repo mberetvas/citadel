@@ -59,7 +59,7 @@ pub(crate) fn chrome_url_set() -> bool {
 /// pin a name could lead it to a private address after the Origin gate checked it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HostPin {
-    /// The domain of a parsed URL, never raw input.
+    /// The domain of a parsed URL, never raw input, and without a comma.
     pub host: String,
     pub address: IpAddr,
 }
@@ -68,7 +68,7 @@ impl HostPin {
     /// Chrome flags for the pin. A proxy would resolve the name itself, so none is used.
     pub(crate) fn chrome_args(&self) -> [String; 2] {
         // A URL's domain holds no space, so it cannot add a rule. It can hold a comma, where Chrome
-        // splits rules, but Chrome never connects to such a host, pinned or not.
+        // splits rules: `host_pin` in `web.rs` refuses to pin such a host.
         let host = &self.host;
         let address = match self.address {
             IpAddr::V4(ip) => ip.to_string(),
