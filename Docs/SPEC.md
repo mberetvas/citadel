@@ -64,7 +64,9 @@ Resolved via `CITADEL_HOME` env var, `--data-dir` flag, or OS defaults (`directo
   - `daemon.json` — written (best effort; a failure is logged, not fatal) while the daemon holds the lock: `pid`, `version`, `exe`, `exe_mtime_secs`, `started_at`; read by `citadel doctor`, removed with `daemon.pid`
   - `daemon.log` — rotating daemon log
   - `update-check.json` — cached latest-release metadata (`checked_at`, `latest_version`, `release_url`, 24h TTL)
-- **`CITADEL_ALLOW_PRIVATE_ORIGINS`:** `1` or `true` allows web Sources on Private origins (intranet docs, `localhost`); off by default.
+- **`CITADEL_BIND`:** the address `citadel serve` binds, like `--bind`; default `127.0.0.1:4317`.
+- **`CITADEL_ALLOW_PRIVATE_ORIGINS`:** `1` or `true` allows web Sources on Private origins (intranet docs, `localhost`, a name that resolves to a private address); off by default.
+- **`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`** (upper or lower case): how a web Sync reaches a public Origin. A proxy set only in the operating system is not used (section 4.1, Private-origin protection).
 - **`CITADEL_NO_UPDATE_CHECK`:** `1` or `true` disables automatic background update checks.
 - **`CITADEL_CHROME_NO_SANDBOX`:** `1` or `true` launches the `render_js` Chrome without its sandbox natively (explicit opt-out for hosts where the sandbox cannot start, e.g. AppArmor-restricted user namespaces on Ubuntu 23.10+, or root); off by default. Containers always run Chrome with `--no-sandbox`.
 
@@ -111,7 +113,9 @@ src/
     claim.rs         # Sync claims (ADR-0001); `ClaimGuard` is built in the hop that commits the row
                      # a claim of ours with no live guard (failed release) is taken over
     driver.rs        # `SyncDriver` seam: folder walk or web crawl, returning page outcomes only
-    origin.rs        # Origin classification + the Private-origin rule
+    origin.rs        # Origin classification + the Private-origin rule: `OriginGate` checks the URL and
+                     # the addresses its host resolves to, and decides the Sync's `OriginRoute`
+    proxy.rs         # `ProxySettings`: whether an Origin is reached through an HTTP proxy
     posture.rs       # Safety posture floor for untrusted agents (`MutationPolicy::UntrustedAgent`)
     replay.rs        # Offline Stage B replay of stored Markdown under the Sync claim, and the
                      # one-pass background replay `serve`, the daemon and writable `mcp` start
@@ -122,6 +126,8 @@ src/
                      # the column lists, row mappers and the missing-vault rule.
     persist.rs       # Writes a Sync's page outcomes (`SyncPages`): pages, sections, diffs, stale
     web.rs           # Web-crawl driver: spider + spider_transformations integration
+    web/connect.rs   # The HTTP clients of a web Sync, built for its `OriginRoute`: connect-time
+                     # address check and redirect policies
     local.rs         # Folder-walk driver: Local Markdown walker + frontmatter stripping
     normalize.rs     # Noise stripping, SHA-256 hashing, unified diff generation
     sections.rs      # pulldown-cmark heading splitter (H1-H3 breadcrumbs)
@@ -145,7 +151,7 @@ src/
     supervision.rs   # Daemon supervision: whether this vault's service runs the daemon; start,
                      # stop and restart through it, else a detached process; the restart hint
   ui/
-    mod.rs           # Axum router, localhost binding, Origin guard
+    mod.rs           # Axum router, loopback binding, Host and Origin guard on every request
     api.rs           # JSON REST endpoints for the UI
     assets/          # Static HTML/CSS/JS embedded via rust-embed
   skill/
@@ -321,7 +327,7 @@ Every SQL statement executed through MCP passes **four layers of defense**:
    - **Discovery and later crawls:** Citadel reads `sitemap.xml` and `llms.txt` itself (`discover_seed_urls`). After the first crawl, it starts one new crawler per discovered URL that no earlier crawl collected, one after another, each with the remaining page budget. The crawl code hands every page each crawl delivers to `CollectedPages` (`src/ingest/web/collected.rs`). That module sizes each later crawl, decides what every collected page becomes, whether the Sync is cut off and what happens to unvisited pages, and keeps every page count on the summary line. It does no I/O; the crawl code only crawls and measures time.
    - **Page budget:** `max_pages` counts every page spider admits, including pages that redirect out of the Source and are not stored.
    - **Requests with no `fetch` log line:** Citadel's discovery requests, redirect hops and `robots.txt`. spider's own sitemap pass is disabled for every crawl (`with_ignore_sitemap`): Citadel seeds from sitemaps itself, and that pass can spin forever when a site root stalls mid-body (issue #23).
-   - If `source.render_js == 1` and the binary has the `chrome` feature, launch a private headless Chrome for this crawl (temporary profile, `src/ingest/browser.rs`) — or use `CHROME_URL` when set — and hand it to `spider` via `with_chrome_connection`; wait for idle network + idle DOM (10 s cap per page) before reading links, then run a page script that copies open shadow-DOM content into the page and removes large link-only navigation lists. Chrome keeps its sandbox natively unless `CITADEL_CHROME_NO_SANDBOX=1`; inside a container it runs with `--no-sandbox`. No reachable browser fails the Sync with an actionable error; a sandbox that cannot start (`No usable sandbox`, root) fails it with an error that names the fixes instead (AppArmor profile, `CHROME_URL`, the opt-out). A browser-reported HTTP 4xx is recorded only when a direct request to the server agrees (checked after each rendered crawl, before its pages are handed over). Without the `chrome` feature, crawl over static HTTP and return a clear warning.
+   - If `source.render_js == 1` and the binary has the `chrome` feature, launch a private headless Chrome for this crawl (temporary profile, `src/ingest/browser.rs`) — or use `CHROME_URL` when set — and hand it to `spider` via `with_chrome_connection`; wait for idle network + idle DOM (10 s cap per page) before reading links, then run a page script that copies open shadow-DOM content into the page and removes large link-only navigation lists. The launched Chrome is pinned to the checked address of the Origin host, and each rendered page must prove which document it was read from (Private-origin protection, below). Chrome keeps its sandbox natively unless `CITADEL_CHROME_NO_SANDBOX=1`; inside a container it runs with `--no-sandbox`. No reachable browser fails the Sync with an actionable error; a sandbox that cannot start (`No usable sandbox`, root) fails it with an error that names the fixes instead (AppArmor profile, `CHROME_URL`, the opt-out). A browser-reported HTTP 4xx is recorded only when a direct request to the server agrees (checked after each rendered crawl, before its pages are handed over). Without the `chrome` feature, crawl over static HTTP and return a clear warning.
 2. **Extraction:** Transform raw HTML with `spider_transformations::transformation::content` (`ReturnFormat::Markdown`, `readability: true`, stripping `<nav>`, `<footer>`, `<script>`, `<style>`).
    - **One Page per document** (`pair_documents`, after every crawl, so seed order does not matter). Link tags are read with `lol_html`, which accepts minified HTML.
      - **Effective URL:** a page is placed at the URL its redirects ended at (`effective_url`, spider's `get_url_final`), not at the URL that was requested. When the two differ and the destination fetched cleanly, the requested URL gets a `Retired` result, so a row an earlier Sync stored there goes stale; when the destination failed, that row is marked `error` instead (no row is inserted). These extra results are left out of the cut-off count, which counts one result per page. spider does not follow a redirect to a loopback or private address, so for those Sources the redirect is recorded as a failed page.
@@ -333,9 +339,33 @@ Every SQL statement executed through MCP passes **four layers of defense**:
 3. **Stale Detection:** Track the set of URIs seen during a full sync run. Any previously `active` page for that source **not** seen in the completed crawl is marked `status = 'stale'` (never silently deleted). Pages returning 4xx/5xx are marked `status = 'error'` with `http_status` and `error_message` while preserving their last good `content_md`.
    - **Stalled Sync** (`CRAWL_STALL_LIMIT`, any crawl, static or rendered): a crawl in which no page finishes for 5 minutes is stopped and no later crawl starts. The pages it finished are written with unvisited pages left as they were (`Preserve`, even with `--prune`; `missing_page_policy`), and the run is closed as `error` in the same transaction with a message giving the pages saved; `last_synced_at` does not move. When no page finished, nothing is written and the Sync fails.
    - **Truncated page:** spider flags a page whose body stalled (30 s chunk idle timeout), broke off or was shorter than its `Content-Length` (`content_truncated`). Every crawl fetches a failed or truncated page once more (`with_retry(1)`); a page still truncated is an Error page (`HTTP 200: page body was cut off; any earlier copy was kept`), never stored over a good copy.
+   - **Page that navigated away** (`render_js`): a page whose tab went to another document while it was read is an Error page (`HTTP 200: the page navigated to another document while it was being read; any earlier copy was kept`); see Rendered pages below.
    - **Cut-off rule** (`is_cut_off`): a Sync is **cut off** when its first crawl used up `max_pages` (pages delivered plus pages lost by the receiving task), or when the distinct storable pages it collected, or its results (stored, failed, or merged copies, one per page: a redirect's extra result for its requested URL is left out), reach `max_pages`, whether or not those pages were stored. Without `--prune`, a cut-off Sync leaves unvisited pages as they were; a complete Sync marks them stale. With `--prune`, missing pages are deleted either way.
 4. **Sync summary line:** every web Sync whose Origin is a valid URL logs one `web_sync_summary` line at `info` when it ends, whether it succeeds or fails: the web driver (`web::collect`) logs it when the crawl fails, otherwise its `on_written` hook logs it once the Source lifecycle has written the pages, with `ok` and `write_ms` for that write. Text values are quoted. It carries, in order: `source`, `origin`, `ok`, `max_pages`, `cut_off`, `delay_ms` (the delay spider reports after the first crawl), `pages_received` (every page any crawler delivered), `results_stored`, `results_failed`, `lost_by_listener` (pages missed because the receiving task fell behind), the pages that got no result, each under the first reason it meets (`unparsable_url`, `already_collected`, `redirected_out_of_scope`, `url_not_storable`, `duplicate_result`, `markdown_twin`, `canonical_duplicate`, `url_alias`, `binary_file`), `later_crawls_started`, and the step durations `discovery_ms`, `first_crawl_ms`, `later_crawls_ms`, `conversion_ms`, `write_ms` (`-` for a step the Sync never reached). When every crawl finishes, `pages_received` equals the results plus the nine drop counts; a Sync whose crawl failed can have fewer, because its pages are never converted. A step that ran and failed still has its duration.
 5. **Budget warning** (`budget_warning`): a cut-off Sync whose pages redirected outside the Source number at least 5 and more than 10 % of the pages received adds one warning to its Sync summary. It gives the count, up to three requested URLs, says they count against `max_pages`, and suggests raising `max_pages` or excluding that section. The CLI prints it; the UI and MCP receive it in the Sync summary. The thresholds are open ([design](./egm/2026-11-24-sync-measurement-one-request-per-url-design.md) Q2).
+
+**Private-origin protection.** The rule (loopback, RFC1918, link-local, CGNAT, multicast, broadcast, unspecified and unique-local addresses, `localhost`, `*.local`) lives only in `src/sources/origin.rs`; other modules call it. It covers what a host name resolves to, not only the text of the URL:
+- **Gate** (`OriginGate`): on `add` and before every web Sync, the Origin's host is resolved with the system resolver, for at most 5 s. One private address in the answer refuses the whole name (`... resolves to a private address (<ip>) and is a private origin; set CITADEL_ALLOW_PRIVATE_ORIGINS=1 to allow it`). A name that does not resolve is still registered by `add`, and fails a Sync (`could not resolve origin host ...`). A Source registered earlier whose name resolves to a private address fails its next Sync with the same error.
+- **Routes:** the gate answers how the Sync reaches the Origin, and both HTTP clients (Citadel's own for `llms.txt`, sitemaps and confirming a rendered page's error; spider's for pages and `robots.txt`) are built for that route in `src/ingest/web/connect.rs`:
+
+| Route | When | Protection |
+|---|---|---|
+| Direct | No proxy variable applies to the Origin, or `NO_PROXY` lists it | Full: every host name is resolved again when a client connects and refused if any address is private; redirects to a private address or local host name are refused; proxies are off; the launched Chrome is pinned |
+| Proxied | A proxy variable applies to the Origin | Text check of the Origin and of redirects only: the proxy resolves names, so Citadel cannot. One warning per Sync says so |
+| Private | `CITADEL_ALLOW_PRIVATE_ORIGINS=1`, and the Origin's URL is private or, with no proxy, its name resolves to a private address | None at connect time. The clients keep their default proxy handling, the operating system's settings included |
+
+  The setting only allows a private address as a Source's Origin: a public Origin may not redirect to one, whatever the setting.
+- **Refusals are reported:** each host or redirect target a client refused is logged once per Sync at `warn` and added to the Sync's warnings; when nothing could be fetched, the first one is part of the Sync's error. A redirect is named by scheme, host and port only.
+- **Proxies:** only `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` are read (a value that is not a valid proxy URL counts as unset). A proxy configured only in the operating system (macOS or Windows system proxy) is not used for a public Origin: set the variables, for the daemon's service too, to crawl through it. The proxy itself must be `http://` or `https://`; a `socks*://` proxy fails the Sync with an error naming the scheme. A proxy URL can hold credentials, so it is never logged or returned.
+- **Chrome pin** (`HostPin`, `src/ingest/browser.rs`): on a Direct route, the Chrome that Citadel launches gets `--host-resolver-rules=MAP <origin host> <checked address>` and `--no-proxy-server`. A host name with a comma cannot be pinned, so that `render_js` Sync fails before Chrome starts. On a Proxied route there is no pin, and Chrome follows its own proxy settings.
+- **Rendered pages** (`DocumentStamp`, `src/ingest/web.rs`): the page script stamps the document it runs in with a random value made for the crawl and the document's own `location.origin`. A page without that stamp, or whose stamp names another origin than the page's URL, was read from another document: it is marked `error`, keeps its earlier content, its links are not followed, and the Sync warns. This holds on every route and with `CHROME_URL`.
+
+Accepted limits:
+- With `CHROME_URL`, Citadel cannot pin the browser: only the check before the Sync applies, and one warning per Sync says so.
+- An Origin behind a proxy gets the text check only.
+- A script on a rendered page can read a private service that itself allows cross-origin reads (for example `Access-Control-Allow-Origin: *`) and write the result into its own page, where Chrome's local-network protection does not stop it. Any website opened in a normal browser can do the same.
+- When the first rendered page of a crawl is swapped for a Next.js document, spider requests that app's `/_next/static/<build id>/_ssgManifest.js` path at the Origin before Citadel's check runs. The Origin can learn a build id; no content, link or page address.
+- Page scripts in the launched Chrome can send blind requests to other hosts: the pin covers the Origin host only. A slow DNS rebind of a second host in a frame could in theory pass data back to the page; the 10 s cap per page and Chrome's host cache make this impractical.
 
 **Planned: robots.txt** (later design, not yet drafted; decided in [concepts_brief.md](./egm/concepts_brief.md), "Direction from the author"):
 - Obey `Disallow` with a parser that skips empty lines (candidate: `texting_robots`, used by Firecrawl). Apply it to the Origin, the final URL after redirects, followed links, and sitemap and `llms.txt` URLs.
@@ -347,6 +377,8 @@ Every SQL statement executed through MCP passes **four layers of defense**:
 2. Store relative path (e.g., `chapters/ch05-ingestion.md`) as `uri`.
 3. Extract `title` from YAML frontmatter `title:` if present, else first H1 heading, else filename stem.
 4. Files removed from disk are marked `status = 'stale'` on sync (or deleted if `--prune` is explicitly passed).
+5. **Symlinks stay inside the root** (`target_inside_root`, `src/ingest/local.rs`): every symlink, to a file or a directory, is resolved, and followed only when its target lies inside the canonical root. One that leaves the root is skipped with a `warn` line naming the Source and the link, never the target. A broken link is judged by the path it points to: outside the root it counts as leaving it, inside the root it is a failed page.
+6. **Pages stored through a link that leaves the root** (`PageIngestOutcome::Escaped`) are deleted on the next Sync, with or without `--prune`, with their sections, search rows and diff: the page at the link's own URI and every page under it, under every name the folder is reached by (up to 100,000 name steps, then a warning), also when the outside target no longer exists.
 
 ### 4.3 Normalization & Meaningful Diffing (`src/ingest/normalize.rs`)
 To eliminate false-positive diffs (such as volatile `created:` / `updated:` / `crawled_at:` frontmatter timestamps):
@@ -397,7 +429,7 @@ Indexed text is third-party input an agent reads; Citadel removes what a human r
 - **Stdio (Native & container exec):** `citadel mcp` speaks newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (also usable via `docker exec -i citadel citadel mcp`, or `container exec -i …` with Apple's runtime).
 - **Logging rule:** In `stdio` mode, all logs MUST go to `stderr` or file—never `stdout`.
 - **Framing:** each response is written as one JSON value plus `\n` in a single `write_all`, after its request finished, so `stdout` is locked for one whole frame at a time and never across a request. Every `stdout` line is a JSON-RPC 2.0 frame.
-- **Read-only mode:** `citadel mcp --read-only`, `citadel serve --mcp-read-only` or `CITADEL_MCP_READ_ONLY=1`. `tools/list` returns only `query`; a `manage` call answers JSON-RPC error `-32602` (`Tool 'manage' is disabled in read-only MCP mode; available tools: query`) and logs `mcp_policy_rejected` with `reason_code="mcp_read_only"` (the Origin is logged without its query string). Read-only `citadel mcp` never creates or migrates `vault.db`; against a missing vault `query` returns NotFound. `GET /mcp` reports `"read_only": true|false`. `--mcp-read-only` covers `/mcp` only: the Web UI and REST API that `serve` mounts stay writable, so bind `serve` to loopback (the container publishes `127.0.0.1:4317`) or put it behind authentication on an untrusted network.
+- **Read-only mode:** `citadel mcp --read-only`, `citadel serve --mcp-read-only` or `CITADEL_MCP_READ_ONLY=1`. `tools/list` returns only `query`; a `manage` call answers JSON-RPC error `-32602` (`Tool 'manage' is disabled in read-only MCP mode; available tools: query`) and logs `mcp_policy_rejected` with `reason_code="mcp_read_only"` (the Origin is logged without its query string). Read-only `citadel mcp` never creates or migrates `vault.db`; against a missing vault `query` returns NotFound. `GET /mcp` reports `"read_only": true|false`. `--mcp-read-only` covers `/mcp` only: the Web UI and REST API that `serve` mounts stay writable, and `serve` has no authentication: keep its default loopback bind (the container publishes `127.0.0.1:4317`). Section 7 covers the Host rule and remote access.
 - **Policy rejections:** every `manage` call refused by the read-only mode or the safety posture floor logs one `mcp_policy_rejected` line (`transport`, `tool`, `action`, `reason_code`, Origin without query string).
 
 ### Tool Surface (2 Minimal Composable Tools)
@@ -491,8 +523,8 @@ Indexed text is third-party input an agent reads; Citadel removes what a human r
 - **Description & annotations:** the description asks the agent to confirm with the user before calling it and says a level can be raised, never lowered, here. Annotations: `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`, `openWorldHint: true`.
 - **Validation & Safety Guardrails for `manage`:**
   - Calls run as `MutationPolicy::UntrustedAgent`: the safety posture floor (section 4.5) applies, `none` is not in the `safety_level` enum, and an `update`'s `sync_now` is ignored. A raised `safety_level` on `update` re-sanitizes stored pages offline before answering.
-  - `origin` URLs must use `http://` or `https://` and reject Private origins (loopback, RFC1918, link-local such as `169.254.169.254`, CGNAT, multicast, `localhost`/`*.local`) unless `CITADEL_ALLOW_PRIVATE_ORIGINS=1`. The same rule (`src/sources/origin.rs`) applies to every entry point: CLI `add`, UI `POST /api/sources`, MCP `manage add`, and every Sync, including the scheduler.
-  - Local `origin` paths must resolve to an existing directory (`canonicalize`) and only ingest `*.md` / `*.markdown` files.
+  - `origin` URLs must use `http://` or `https://` and reject Private origins (loopback, RFC1918, link-local such as `169.254.169.254`, CGNAT, multicast, `localhost`/`*.local`, or a host name that resolves to such an address) unless `CITADEL_ALLOW_PRIVATE_ORIGINS=1`. The same rule (`src/sources/origin.rs`) applies to every entry point: CLI `add`, UI `POST /api/sources`, MCP `manage add`, and every Sync, including the scheduler. Section 4.1 (Private-origin protection) describes when it is checked and its limits.
+  - Local `origin` paths must resolve to an existing directory (`canonicalize`) and only ingest `*.md` / `*.markdown` files; a symlink that leaves that directory is never followed (section 4.2).
   - `remove` returns the deleted source name and page count; `add`/`sync` returns structured sync summary (`pages_added`, `pages_updated`, `pages_unchanged`, `pages_stale`, `pages_failed`).
   - `sync` without `name` syncs every Source independently and also returns `results`: one entry per Source with `outcome` `synced` (plus `summary`), `already_syncing`, or `error` (plus `error`). A failed Source never stops the others.
   - A Source whose Sync claim is held elsewhere is not synced, removed or changed: `sync`/`remove` return `outcome: "already_syncing"` with `isError: false`, and so does an `update` that changes `safety_level`, `render_js` or `include_patterns` (`{"action": "update", "outcome": "already_syncing", "name", "message"}`, nothing changed).
@@ -520,10 +552,12 @@ citadel
   sync [<name>] [--all] [--prune] # manual sync; --all reports every source, exits 1 if any failed
   rm <name> [--yes]               # remove source and cascade stored pages
                                   # add/sync refuse Private origins (loopback, RFC1918,
-                                  # link-local, localhost) unless CITADEL_ALLOW_PRIVATE_ORIGINS=1
+                                  # link-local, localhost, or a name that resolves to one) unless
+                                  # CITADEL_ALLOW_PRIVATE_ORIGINS=1
   query "<sql>" [--limit <n>] [--format table|json|csv]
-  serve [--bind 0.0.0.0:4317] [--mcp-read-only]
-                                  # all-in-one server: daemon + Web UI + MCP HTTP (/mcp) (Container default)
+  serve [--bind 127.0.0.1:4317] [--mcp-read-only]
+                                  # all-in-one server: daemon + Web UI + MCP HTTP (/mcp) (Container default);
+                                  # binds loopback by default (also CITADEL_BIND); no authentication
   mcp [--read-only]               # start stdio MCP server (native / container exec)
   ui [--port <port>] [--no-open]  # launch embedded local Web UI (native)
   daemon
@@ -631,9 +665,13 @@ Running `citadel setup` in an interactive TTY launches a guided `cliclack` wizar
 
 ### Server & Security
 - Built with `axum`, serving static assets embedded at compile time via `rust-embed` (zero external CDN requests, works 100% offline).
-- Binds strictly to `127.0.0.1:<port>` (defaults to an ephemeral free port or `4317`, auto-opening `http://127.0.0.1:<port>` unless `--no-open`).
-- Mutating endpoints (`POST`, `PUT`, `PATCH`, `DELETE`) verify `Origin`/`Host` is `127.0.0.1`/`localhost` to prevent cross-site local requests.
-- Every response of `citadel ui` and `citadel serve` (UI, API and `/mcp`, the origin guard's refusals included) carries `Content-Security-Policy: default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The renderer neutralizes NUL bytes and rejects protocol-relative (`//`) links before rendering stored Markdown.
+- `citadel ui` binds strictly to `127.0.0.1:<port>` (defaults to an ephemeral free port or `4317`, auto-opening `http://127.0.0.1:<port>` unless `--no-open`).
+- `citadel serve` binds `127.0.0.1:4317` by default (`DEFAULT_SERVE_BIND`); `--bind` or `CITADEL_BIND` changes it. It has no authentication, so a non-loopback bind outside a container logs one warning at startup that the server is reachable from the network. In a container no warning is logged, because the published port is the control (section 8.1).
+- **Host and Origin guard** (`origin_host_guard`, `src/ui/mod.rs`): runs on every method and every route of `citadel ui` and `citadel serve` (UI assets, `/api/*`, `/mcp`), reads included, against cross-site requests and DNS rebinding. A refusal is `403` with a JSON `error` body.
+  - Every `Host` header present must be loopback (`localhost`, `127.0.0.0/8` or `::1`, any port, no userinfo). The same rule applies to the request URI's authority when it has one: HTTP/2 (`:authority`), which the server also accepts in cleartext, and absolute-form HTTP/1.1 request lines. An absent `Host` passes.
+  - An `Origin` header, when present, must be `http(s)` and loopback.
+- **Remote access:** there is no allowed-hosts setting. Use an SSH tunnel (`ssh -L 4317:127.0.0.1:4317 <host>`), or an authenticating reverse proxy that sends a loopback `Host` and drops or rewrites the browser's `Origin`.
+- Every response of `citadel ui` and `citadel serve` (UI, API and `/mcp`, the guard's refusals included) carries `Content-Security-Policy: default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The renderer neutralizes NUL bytes and rejects protocol-relative (`//`) links before rendering stored Markdown.
 
 ### REST API Endpoints
 | Method & Path | Purpose |
@@ -675,7 +713,8 @@ The `Makefile` drives Docker by default (`RUNTIME ?= docker`); Apple's macOS OCI
 - **Multi-stage `Dockerfile` (OCI-standard):**
   - Builder stage: `rust:1-slim` compiling `--release` binary (`linux/arm64` native on Apple Silicon, `linux/amd64` portable).
   - Runtime stage: `debian:bookworm-slim` (or `gcr.io/distroless/cc-debian12`) running as non-root user `citadel`, lite image ~173 MB with `make build-lite` / `--build-arg FEATURES=`; the default `FEATURES=chrome` image installs headless Chromium (~1.2 GB). Sizes measured with Docker on arm64, v0.2.0.
-- **Container entrypoint:** `citadel serve --bind 0.0.0.0:4317` (runs the background scheduler, local folder watcher, embedded Web UI on `/`, REST API on `/api/*`, and MCP Streamable HTTP on `/mcp`).
+- **Container entrypoint:** `citadel serve --bind 0.0.0.0:4317` (runs the background scheduler, local folder watcher, embedded Web UI on `/`, REST API on `/api/*`, and MCP Streamable HTTP on `/mcp`). Inside the container it must bind every interface for the published port to work, and it logs no exposure warning there.
+- **Publish on loopback only:** `serve` has no authentication, so the published port is the only control. Publish it as `-p 127.0.0.1:4317:4317`, as `make run` does; do not use `-p 4317:4317` or host networking (`--network host`), which expose it to the network.
 - **Standard workflow (`make build` / `make run` wrap this; replace `docker` with `container` and start `container system start` first for Apple's runtime):**
   ```bash
   # One-time setup & build
