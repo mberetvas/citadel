@@ -3,13 +3,16 @@
 pub mod text;
 
 use std::io::{Read, Write};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::Serialize;
 
-use self::text::{extract_quotes, normalize, plain_text, Normalized};
+use self::text::{extract_quotes, is_unspaced, normalize, plain_text, Normalized};
 use crate::cli::escape::format_terminal_escaped;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
+use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
 use crate::ingest::{all_sources, read_vault};
 
 /// Pages (or revisions) read in one timed read.
@@ -141,11 +144,7 @@ pub fn verify(
     let mut quotes = Vec::new();
     for text in extract_quotes(markdown) {
         let fragments = fragments(&text);
-        let words = fragments
-            .iter()
-            .flat_map(|f| f.split(' '))
-            .filter(|w| w.chars().any(char::is_alphanumeric))
-            .count();
+        let words: usize = fragments.iter().map(|f| word_count(f)).sum();
         if words < min_words.max(1) {
             report.summary.skipped += 1;
         } else {
@@ -173,15 +172,15 @@ pub fn verify(
             }
         })?;
     }
-    // Deleted text only matters for a quote that no stored content has.
+    // The previous version only matters for a quote that no stored content has.
     if quotes.iter().any(Search::unstored) {
         for_each_stored(config, REVISIONS_SQL, scope.as_deref(), |revision| {
-            let runs: Vec<Normalized> = deleted_runs(&revision.body)
+            let previous: Vec<Normalized> = previous_texts(&revision.current, &revision.body)
                 .iter()
-                .map(|run| normalize(&plain_text(run)))
+                .map(|text| normalize(&plain_text(text)))
                 .collect();
             for quote in quotes.iter_mut().filter(|q| q.unstored()) {
-                if runs.iter().any(|run| contains(run, &quote.fragments)) {
+                if previous.iter().any(|text| contains(text, &quote.fragments)) {
                     Found::add(&mut quote.removed, revision);
                 }
             }
@@ -223,13 +222,13 @@ fn source_scope(config: &VaultConfig, names: &[String]) -> Result<Option<String>
 
 // Both reads page by row id. `CROSS JOIN` keeps the id table outermost and `+` keeps the
 // Source index out, so a batch stops at its last row instead of sorting the whole vault.
-const PAGES_SQL: &str = "SELECT p.id, s.name, p.uri, p.status, p.last_changed_at, p.content_md
+const PAGES_SQL: &str = "SELECT p.id, s.name, p.uri, p.status, p.last_changed_at, p.content_md, ''
      FROM pages p CROSS JOIN sources s ON s.id = p.source_id
      WHERE p.id > ?1 AND (?2 IS NULL OR +p.source_id IN (SELECT value FROM json_each(?2)))
      ORDER BY p.id";
 
 const REVISIONS_SQL: &str =
-    "SELECT r.page_id, s.name, p.uri, p.status, r.changed_at, r.unified_diff
+    "SELECT r.page_id, s.name, p.uri, p.status, r.changed_at, r.unified_diff, p.content_md
      FROM page_revisions r
      CROSS JOIN pages p ON p.id = r.page_id
      CROSS JOIN sources s ON s.id = p.source_id
@@ -243,7 +242,10 @@ struct Stored {
     uri: String,
     status: String,
     changed_at: String,
+    /// The Page's content, or for a revision its diff.
     body: String,
+    /// A revision's Page content; empty for a Page.
+    current: String,
 }
 
 /// Hand every row of `sql` to `on`, one batch per timed read, so that neither memory nor the
@@ -256,37 +258,49 @@ fn for_each_stored(
 ) -> Result<()> {
     let mut after = i64::MIN;
     loop {
-        let batch = read_vault(
-            config,
-            || Ok(Vec::new()),
-            |conn| {
-                let mut stmt = conn.prepare(sql)?;
-                let mut rows = stmt.query(rusqlite::params![after, scope])?;
-                let (mut batch, mut bytes) = (Vec::new(), 0);
-                while batch.len() < BATCH_PAGES && bytes < BATCH_BYTES {
-                    let Some(row) = rows.next()? else {
-                        break;
-                    };
-                    let body: String = row.get(5)?;
-                    bytes += body.len();
-                    batch.push(Stored {
-                        id: row.get(0)?,
-                        source: row.get(1)?,
-                        uri: row.get(2)?,
-                        status: row.get(3)?,
-                        changed_at: row.get(4)?,
-                        body,
-                    });
-                }
-                Ok(batch)
-            },
-        )?;
+        let batch = read_batch(config, sql, scope, after)?;
         let Some(last) = batch.last() else {
             return Ok(());
         };
         after = last.id;
         batch.iter().for_each(&mut on);
     }
+}
+
+/// The rows of `sql` after row id `after`, up to the batch limits.
+fn read_batch(
+    config: &VaultConfig,
+    sql: &str,
+    scope: Option<&str>,
+    after: i64,
+) -> Result<Vec<Stored>> {
+    read_vault(
+        config,
+        || Ok(Vec::new()),
+        |conn| {
+            let mut stmt = conn.prepare(sql)?;
+            let mut rows = stmt.query(rusqlite::params![after, scope])?;
+            let (mut batch, mut bytes) = (Vec::new(), 0);
+            while batch.len() < BATCH_PAGES && bytes < BATCH_BYTES {
+                let Some(row) = rows.next()? else {
+                    break;
+                };
+                let body: String = row.get(5)?;
+                let current: String = row.get(6)?;
+                bytes += body.len() + current.len();
+                batch.push(Stored {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    uri: row.get(2)?,
+                    status: row.get(3)?,
+                    changed_at: row.get(4)?,
+                    body,
+                    current,
+                });
+            }
+            Ok(batch)
+        },
+    )
 }
 
 /// The Page a verdict names, and how many Pages of its tier matched.
@@ -362,35 +376,62 @@ impl Search {
 /// The quote as the pieces to find in order: split at `...`, `…`, `[...]` and `[…]`, with the
 /// punctuation at each end dropped.
 fn fragments(quote: &str) -> Vec<String> {
-    normalize(quote)
-        .text
+    quote
         .replace("[...]", "...")
         .replace("[…]", "...")
         .replace('…', "...")
         .split("...")
-        .map(trim_punctuation)
+        // Trimmed before `normalize`, while an em dash still differs from a hyphen.
+        .map(|fragment| normalize(trim_punctuation(fragment)).text)
         .filter(|fragment| !fragment.is_empty())
-        .map(str::to_string)
         .collect()
 }
 
-/// Signs that change a value (`-1`, `c++`, `$HOME`, `50%`) stay.
+/// Signs that change a value (`-1`, `--force`, `c++`, `c#`, `50%`) stay; every other
+/// Unicode punctuation at an end goes.
 fn trim_punctuation(mut text: &str) -> &str {
     loop {
-        let trimmed = text.trim_matches([
-            ' ', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '[', ']',
-        ]);
-        // A free-standing dash is punctuation; an attached one is part of `-1` or `--force`.
-        let trimmed = trimmed.strip_prefix("- ").unwrap_or(trimmed);
-        let trimmed = trimmed.strip_suffix(" -").unwrap_or(trimmed);
-        if trimmed == "-" {
-            return "";
-        }
+        let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || is_punctuation(c));
+        // A free-standing hyphen is punctuation; an attached one is part of `-1` or `--force`.
+        let trimmed = match trimmed.strip_prefix('-') {
+            Some(rest) if rest.is_empty() || rest.starts_with(' ') => rest,
+            _ => trimmed,
+        };
+        let trimmed =
+            trimmed.trim_end_matches(|c: char| c.is_whitespace() || c == '-' || is_punctuation(c));
         if trimmed == text {
             return text;
         }
         text = trimmed;
     }
+}
+
+/// Unicode punctuation, other than `-` and the signs that change a value.
+fn is_punctuation(c: char) -> bool {
+    static PUNCTUATION: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\p{P}$").ok());
+    !matches!(c, '-' | '%' | '#' | '@' | '&' | '*' | '/' | '\\' | '_')
+        && PUNCTUATION
+            .as_ref()
+            .is_some_and(|punctuation| punctuation.is_match(c.encode_utf8(&mut [0; 4])))
+}
+
+/// Words in a fragment: runs between spaces that hold a letter or digit, and each character
+/// of a script written without spaces.
+fn word_count(fragment: &str) -> usize {
+    fragment
+        .split(' ')
+        .map(|token| {
+            let unspaced = token
+                .chars()
+                .filter(|c| is_unspaced(*c) && c.is_alphanumeric())
+                .count();
+            let spaced = token
+                .split(is_unspaced)
+                .filter(|run| run.chars().any(char::is_alphanumeric))
+                .count();
+            unspaced + spaced
+        })
+        .sum()
 }
 
 /// Whether every fragment occurs in `body`, in order, each on word boundaries.
@@ -421,6 +462,9 @@ fn is_boundary(body: &Normalized, at: usize) -> bool {
     let (Some((prev_at, prev)), Some((_, next))) = (before.next(), after.next()) else {
         return true;
     };
+    if is_unspaced(prev) || is_unspaced(next) {
+        return true;
+    }
     if word(prev) && word(next) {
         return false;
     }
@@ -439,27 +483,104 @@ fn is_boundary(body: &Normalized, at: usize) -> bool {
     !cut_after_mark && !cut_before_mark
 }
 
-/// The consecutive `-` lines of each hunk, each run as one text.
-fn deleted_runs(diff: &str) -> Vec<String> {
-    let mut runs = Vec::new();
-    let mut run = String::new();
-    let mut in_hunk = false;
-    // The sentinel closes a run that reaches the end of the diff.
-    for line in diff.lines().chain(["@@"]) {
-        match line.strip_prefix('-') {
-            Some(deleted) if in_hunk => {
-                run.push_str(deleted);
-                run.push('\n');
-            }
-            _ => {
-                in_hunk |= line.starts_with("@@");
-                if !run.is_empty() {
-                    runs.push(std::mem::take(&mut run));
+/// What a Page's last change took away, as texts to search: the previous version, rebuilt
+/// by applying `diff` in reverse to `current`, and the deleted lines of every hunk that
+/// could not be applied (cut by the size cap, or the Page was rewritten without a new diff).
+fn previous_texts(current: &str, diff: &str) -> Vec<String> {
+    // The cap cuts mid-line, and half a line says something the Page never said.
+    let diff = match diff.strip_suffix(DIFF_TRUNCATION_SUFFIX) {
+        Some(cut) => &cut[..cut.rfind('\n').map_or(0, |newline| newline + 1)],
+        None => diff,
+    };
+    let current: Vec<&str> = current.lines().collect();
+    let mut previous: Vec<&str> = Vec::new();
+    let mut unplaced = Vec::new();
+    // Lines of `current` already carried over into `previous`.
+    let mut taken = 0;
+    let mut placed = false;
+    for hunk in hunks(diff) {
+        let fits = hunk.complete()
+            && hunk.new_start >= taken
+            && current
+                .get(hunk.new_start..hunk.new_start + hunk.new.len())
+                .is_some_and(|lines| lines == hunk.new);
+        if fits {
+            previous.extend_from_slice(&current[taken..hunk.new_start]);
+            previous.extend_from_slice(&hunk.old);
+            taken = hunk.new_start + hunk.new.len();
+            placed = true;
+        } else {
+            unplaced.extend(hunk.deleted);
+        }
+    }
+    if placed {
+        previous.extend_from_slice(&current[taken..]);
+        unplaced.push(previous.join("\n"));
+    }
+    unplaced
+}
+
+#[derive(Default)]
+struct Hunk<'a> {
+    /// The line counts the header promises, old then new.
+    lengths: (usize, usize),
+    /// Where the hunk starts in the new text, counted from 0.
+    new_start: usize,
+    old: Vec<&'a str>,
+    new: Vec<&'a str>,
+    /// The consecutive `-` lines, each run as one text.
+    deleted: Vec<String>,
+}
+
+impl Hunk<'_> {
+    fn complete(&self) -> bool {
+        (self.old.len(), self.new.len()) == self.lengths
+    }
+}
+
+fn hunks(diff: &str) -> Vec<Hunk<'_>> {
+    let mut hunks: Vec<Hunk<'_>> = Vec::new();
+    let mut deleting = false;
+    for line in diff.lines() {
+        if let Some(header) = line.strip_prefix("@@ -") {
+            let mut ranges = header.split([' ', '+']).filter_map(|range| {
+                let (start, length) = range.split_once(',').unwrap_or((range, "1"));
+                Some((start.parse::<usize>().ok()?, length.parse::<usize>().ok()?))
+            });
+            let (Some((_, old)), Some((start, new))) = (ranges.next(), ranges.next()) else {
+                continue;
+            };
+            hunks.push(Hunk {
+                lengths: (old, new),
+                // An empty range is named by the line before it.
+                new_start: if new == 0 {
+                    start
+                } else {
+                    start.saturating_sub(1)
+                },
+                ..Hunk::default()
+            });
+            deleting = false;
+        } else if let Some(hunk) = hunks.last_mut() {
+            let was_deleting = std::mem::replace(&mut deleting, line.starts_with('-'));
+            if let Some(text) = line.strip_prefix('-') {
+                hunk.old.push(text);
+                if !was_deleting {
+                    hunk.deleted.push(String::new());
                 }
+                if let Some(run) = hunk.deleted.last_mut() {
+                    run.push_str(text);
+                    run.push('\n');
+                }
+            } else if let Some(text) = line.strip_prefix('+') {
+                hunk.new.push(text);
+            } else if let Some(text) = line.strip_prefix(' ') {
+                hunk.old.push(text);
+                hunk.new.push(text);
             }
         }
     }
-    runs
+    hunks
 }
 
 #[cfg(test)]
@@ -750,9 +871,163 @@ mod tests {
         assert_eq!(quote.changed_at, Some(changed));
     }
 
+    /// A vault whose one Page `u` holds `current` and records `diff` as its last change.
+    fn revised(current: &str, diff: &str) -> (TempDir, VaultConfig) {
+        let (dir, config) = vault(&[("alpha", "u", "active", current)]);
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute(
+            "INSERT INTO page_revisions (page_id, previous_hash, new_hash, unified_diff)
+             SELECT id, 'a', 'b', ?1 FROM pages",
+            [diff],
+        )
+        .expect("revision");
+        (dir, config)
+    }
+
+    fn changed(old: &str, new: &str) -> (TempDir, VaultConfig) {
+        revised(new, &crate::ingest::unified_diff(old, new))
+    }
+
     #[test]
-    fn deleted_runs_are_the_consecutive_removed_lines_of_a_hunk() {
-        let diff = "--- previous\n+++ current\n@@ -1,4 +1,2 @@\n-one\n-two\n kept\n-three\n+new\n@@ -9 +7 @@\n-four\n";
-        assert_eq!(deleted_runs(diff), ["one\ntwo\n", "three\n", "four\n"]);
+    fn removed_reads_deleted_lines_in_the_context_of_the_previous_version() {
+        let filler = "\n\nkeep\n\nkeep\n\nkeep\n\nkeep\n\n";
+        let cases = [
+            (
+                format!("Read [the full guide][g] before you start.{filler}[g]: https://e.example/g\n"),
+                format!("Nothing to read.{filler}[g]: https://e.example/g\n"),
+                "read the full guide before you start",
+            ),
+            (
+                format!("The port is fixed[^1] for every user.{filler}[^1]: note\n"),
+                format!("Changed.{filler}[^1]: note\n"),
+                "the port is fixed for every user",
+            ),
+            (
+                "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n| 7 | 8 |\n| retries | **three** times only |\n".to_string(),
+                "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n| 7 | 8 |\n| retries | none |\n".to_string(),
+                "retries three times only",
+            ),
+            (
+                "```\na\nb\nc\nd\nlet port = **the_default** + 1;\n```\n".to_string(),
+                "```\na\nb\nc\nd\nlet port = 2;\n```\n".to_string(),
+                "`let port = **the_default** + 1`",
+            ),
+            (
+                "The daemon wakes once a day\nand checks every Source\nfor changes.\n".to_string(),
+                "The daemon wakes once a day\nand checks each Source\nfor changes.\n".to_string(),
+                "wakes once a day and checks every Source for changes",
+            ),
+        ];
+        for (old, new, quote) in cases {
+            let (_dir, config) = changed(&old, &new);
+            assert_eq!(one(&config, quote), Verdict::Removed, "{quote}");
+        }
+    }
+
+    #[test]
+    fn a_diff_that_does_not_fit_the_page_still_shows_its_deleted_lines() {
+        let diff = crate::ingest::unified_diff(
+            "start of it\nthe old line said this\n",
+            "start of it\nsomething new\n",
+        );
+        let (_dir, config) = revised("rewritten since then\n", &diff);
+        assert_eq!(
+            verdicts(
+                &config,
+                &["the old line said this", "start of it the old line"]
+            ),
+            [Verdict::Removed, Verdict::Missing]
+        );
+    }
+
+    #[test]
+    fn the_line_a_capped_diff_cut_is_not_read() {
+        let diff = "--- previous\n+++ current\n@@ -1,3 +1 @@\n-first whole removed line here\n\
+                    -the limit is set to 43\n... [truncated at 64 KB]";
+        let (_dir, config) = revised("new\n", diff);
+        assert_eq!(
+            verdicts(
+                &config,
+                &["first whole removed line here", "the limit is set to 43"]
+            ),
+            [Verdict::Removed, Verdict::Missing]
+        );
+    }
+
+    #[test]
+    fn source_scope_limits_removed_text_too() {
+        let (_dir, config) = changed("these words were once here\n", "gone\n");
+        let answer = "> these words were once here";
+        let scoped = |name: &str| {
+            verify(&config, answer, &[name.to_string()], 4)
+                .expect("verify")
+                .quotes[0]
+                .verdict
+        };
+        assert_eq!(scoped("alpha"), Verdict::Removed);
+        assert_eq!(scoped("beta"), Verdict::Missing);
+    }
+
+    #[test]
+    fn any_unicode_punctuation_at_the_ends_of_a_quote_is_ignored() {
+        let (_dir, config) = vault(&[(
+            "alpha",
+            "u",
+            "active",
+            "Always store it in the vault today. The offset is 1 by default in c++ code.",
+        )]);
+        for quote in [
+            "store it in the vault\u{2014}",
+            "\u{2014}store it in the vault",
+            "store it in the vault\u{3002}",
+            "\u{bb}store it in the vault\u{ab}",
+            "store it in the vault\u{ff0c}",
+            "{store it in the vault}",
+            "store it in the vault --",
+            "(by default in c++)",
+        ] {
+            assert_eq!(one(&config, quote), Verdict::Verified, "{quote}");
+        }
+        for quote in [
+            "the offset is -1",
+            "--by default in c",
+            "by default in c# code",
+        ] {
+            assert_eq!(one(&config, quote), Verdict::Missing, "{quote}");
+        }
+    }
+
+    #[test]
+    fn scripts_without_spaces_count_and_bound_each_character() {
+        let (_dir, config) = vault(&[(
+            "alpha",
+            "u",
+            "active",
+            "默认端口是四三一七。使用React构建。ค่าเริ่มต้น",
+        )]);
+        for quote in [
+            "\"默认端口是四三一七\"",
+            "\"端口是四三\"",
+            "\"使用React构\"",
+            "\"เริ่มต้น\"",
+        ] {
+            let report = check(&config, quote);
+            assert_eq!(report.summary.verified, 1, "{quote}: {report:?}");
+        }
+        assert_eq!(check(&config, "\"默认端\"").summary.skipped, 1);
+    }
+
+    #[test]
+    fn page_frontmatter_is_searched() {
+        let (_dir, config) = vault(&[(
+            "alpha",
+            "u",
+            "active",
+            "---\ndescription: only the frontmatter says this\n---\n\nBody.\n",
+        )]);
+        assert_eq!(
+            one(&config, "only the frontmatter says this"),
+            Verdict::Verified
+        );
     }
 }

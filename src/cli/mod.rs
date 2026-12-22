@@ -3,7 +3,6 @@ pub mod escape;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
@@ -11,6 +10,7 @@ pub use crate::skill::SkillTarget;
 
 use crate::config::VaultConfig;
 use crate::db::{execute_readonly_query, QueryResult};
+use crate::error::VaultError;
 use crate::ingest::safety::{DocInput, DocKind, MAX_RAW_HTML_BYTES};
 use crate::ingest::{
     self, parse_duration_secs, sanitize_document, SafetyLevel, SafetyReport, SourceDetail,
@@ -623,9 +623,11 @@ fn dispatch_command<W: Write>(
             let document = if input == "-" {
                 verify::read_document(std::io::stdin().lock())?
             } else {
-                let file = std::fs::File::open(&input)
-                    .with_context(|| format!("cannot open '{input}'"))?;
-                verify::read_document(file)?
+                // One message with the path, not an error chain that says it twice.
+                std::fs::File::open(&input)
+                    .map_err(VaultError::from)
+                    .and_then(verify::read_document)
+                    .map_err(|err| anyhow::anyhow!("cannot read '{input}': {err}"))?
             };
             let report = verify::verify(&config, &document, &sources, min_words as usize)?;
             if json {
@@ -2811,5 +2813,16 @@ mod verify_cli_tests {
         assert!(!checks_for_update(&cli.command));
         let cli = Cli::try_parse_from(["citadel", "verify", "-"]).expect("parse");
         assert!(checks_for_update(&cli.command));
+    }
+
+    #[test]
+    fn a_directory_as_input_is_one_error_that_names_it() {
+        let vault = tempdir().expect("tempdir");
+        let path = vault.path().display().to_string();
+        let cli =
+            Cli::try_parse_from(["citadel", "--data-dir", &path, "verify", &path]).expect("parse");
+        let err = run_cli_with_writer(cli, &mut Vec::new()).expect_err("a directory");
+        assert!(err.to_string().contains(&path), "{err}");
+        assert_eq!(err.chain().count(), 1, "{err:?}");
     }
 }
