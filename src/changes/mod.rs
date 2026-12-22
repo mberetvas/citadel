@@ -1,5 +1,481 @@
 //! `citadel changes`: rank the recorded Page changes by whether they are likely to break
 //! something. Offline and read-only: it reads the last diff and the current content.
 
-#[cfg_attr(not(test), allow(dead_code))]
 mod signals;
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection};
+use serde::Serialize;
+
+use crate::config::VaultConfig;
+use crate::error::{Result, VaultError};
+use crate::ingest::{find_source_by_name, read_vault};
+use signals::analyze;
+
+pub use signals::{Signal, SignalKind};
+
+/// Pages read per timed vault read.
+const BATCH: usize = 100;
+
+/// Which changes to report.
+#[derive(Debug, Clone)]
+pub struct ChangesQuery {
+    /// Source names; empty means every Source.
+    pub sources: Vec<String>,
+    /// Keep changes recorded in the last this many seconds; every change when `None`.
+    pub since_secs: Option<i64>,
+    /// Keep only the `likely_breaking` changes.
+    pub breaking: bool,
+    /// At most this many changes, applied after ranking.
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rank {
+    LikelyBreaking,
+    Routine,
+}
+
+/// One Page's last recorded change.
+#[derive(Debug, Clone, Serialize)]
+pub struct Change {
+    pub source: String,
+    pub uri: String,
+    pub title: String,
+    pub page_status: String,
+    pub changed_at: String,
+    pub rank: Rank,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+    pub diff_truncated: bool,
+    pub signals: Vec<Signal>,
+}
+
+/// Counts over every Page in the window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Summary {
+    pub likely_breaking: usize,
+    pub routine: usize,
+    /// Changes the limit left out.
+    pub omitted: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Report {
+    pub changes: Vec<Change>,
+    pub summary: Summary,
+}
+
+/// The ranked changes of the vault. Reads only; a missing vault has none.
+pub fn report(config: &VaultConfig, query: &ChangesQuery) -> Result<Report> {
+    if query.since_secs.is_some_and(|secs| secs <= 0) {
+        return Err(VaultError::Validation("--since must be above 0".into()));
+    }
+    for name in &query.sources {
+        find_source_by_name(config, name)?;
+    }
+    let names = (!query.sources.is_empty())
+        .then(|| serde_json::Value::from(query.sources.clone()).to_string());
+    let since = query
+        .since_secs
+        .map(|secs| now_epoch().saturating_sub(secs));
+
+    let mut report = Report::default();
+    let mut after = 0;
+    loop {
+        let batch = read_vault(
+            config,
+            || Ok(Vec::new()),
+            |conn| load_batch(conn, after, since, names.as_deref(), BATCH),
+        )?;
+        let Some(last) = batch.last() else {
+            break;
+        };
+        after = last.page_id;
+        for row in batch {
+            let change = judge(row);
+            match change.rank {
+                Rank::LikelyBreaking => report.summary.likely_breaking += 1,
+                Rank::Routine => report.summary.routine += 1,
+            }
+            if !query.breaking || change.rank == Rank::LikelyBreaking {
+                report.changes.push(change);
+            }
+        }
+        // Cut after every batch, so memory follows the limit and not the vault.
+        report.summary.omitted += rank_and_cut(&mut report.changes, query.limit);
+    }
+    Ok(report)
+}
+
+/// Sort by rank and drop what is past `limit`; returns how many were dropped.
+fn rank_and_cut(changes: &mut Vec<Change>, limit: usize) -> usize {
+    changes.sort_by(|a, b| {
+        (a.rank != Rank::LikelyBreaking)
+            .cmp(&(b.rank != Rank::LikelyBreaking))
+            .then_with(|| b.signals.len().cmp(&a.signals.len()))
+            .then_with(|| b.changed_at.cmp(&a.changed_at))
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.uri.cmp(&b.uri))
+    });
+    let dropped = changes.len().saturating_sub(limit);
+    changes.truncate(limit);
+    dropped
+}
+
+struct Row {
+    page_id: i64,
+    source: String,
+    uri: String,
+    title: String,
+    page_status: String,
+    changed_at: String,
+    diff: String,
+    content: String,
+}
+
+/// The next `size` changed Pages after `after`, by Page id.
+fn load_batch(
+    conn: &Connection,
+    after: i64,
+    since: Option<i64>,
+    names: Option<&str>,
+    size: usize,
+) -> Result<Vec<Row>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.page_id, s.name, p.uri, p.title, p.status, r.changed_at,
+                r.unified_diff, p.content_md
+         FROM page_revisions r
+         JOIN pages p ON p.id = r.page_id
+         JOIN sources s ON s.id = p.source_id
+         WHERE r.page_id > ?1
+           AND (?2 IS NULL OR unixepoch(r.changed_at) >= ?2)
+           AND (?3 IS NULL OR s.name IN (SELECT value FROM json_each(?3)))
+         ORDER BY r.page_id
+         LIMIT ?4",
+    )?;
+    let size = i64::try_from(size).unwrap_or(i64::MAX);
+    let rows = stmt
+        .query_map(params![after, since, names, size], |row| {
+            Ok(Row {
+                page_id: row.get(0)?,
+                source: row.get(1)?,
+                uri: row.get(2)?,
+                title: row.get(3)?,
+                page_status: row.get(4)?,
+                changed_at: row.get(5)?,
+                diff: row.get(6)?,
+                content: row.get(7)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn judge(row: Row) -> Change {
+    let analysis = analyze(&row.diff, &row.content);
+    Change {
+        rank: if analysis.signals.is_empty() {
+            Rank::Routine
+        } else {
+            Rank::LikelyBreaking
+        },
+        source: row.source,
+        uri: row.uri,
+        title: row.title,
+        page_status: row.page_status,
+        changed_at: row.changed_at,
+        lines_added: analysis.lines_added,
+        lines_removed: analysis.lines_removed,
+        diff_truncated: analysis.diff_truncated,
+        signals: analysis.signals,
+    }
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::sources::{AddSourceParams, MutationPolicy, SourceLifecycle};
+
+    struct Vault {
+        dir: TempDir,
+        config: VaultConfig,
+    }
+
+    impl Vault {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let config = VaultConfig::new(dir.path().join("vault"));
+            Self { dir, config }
+        }
+
+        fn folder(&self, source: &str) -> PathBuf {
+            self.dir.path().join(source)
+        }
+
+        fn write(&self, source: &str, pages: &[(&str, &str)]) {
+            fs::create_dir_all(self.folder(source)).unwrap();
+            for (uri, content) in pages {
+                fs::write(self.folder(source).join(uri), content).unwrap();
+            }
+        }
+
+        /// Register a local Source holding `before`, then Sync it holding `after`.
+        async fn source(&self, name: &str, pages: &[(&str, &str, &str)]) {
+            let before: Vec<_> = pages.iter().map(|(u, old, _)| (*u, *old)).collect();
+            let after: Vec<_> = pages.iter().map(|(u, _, new)| (*u, *new)).collect();
+            self.write(name, &before);
+            let lifecycle = SourceLifecycle::new(self.config.clone());
+            let params = AddSourceParams {
+                origin: self.folder(name).display().to_string(),
+                name: Some(name.to_string()),
+                ..AddSourceParams::default()
+            };
+            lifecycle
+                .add(params, true, MutationPolicy::TrustedHuman)
+                .await
+                .unwrap();
+            self.write(name, &after);
+            lifecycle.sync(name, false).await.unwrap();
+        }
+
+        fn sql(&self, sql: &str) {
+            let conn = Connection::open(self.config.db_path()).unwrap();
+            conn.execute_batch(sql).unwrap();
+        }
+
+        fn changed_at(&self, uri: &str, at: &str) {
+            self.sql(&format!(
+                "UPDATE page_revisions SET changed_at = '{at}'
+                 WHERE page_id IN (SELECT id FROM pages WHERE uri = '{uri}')"
+            ));
+        }
+    }
+
+    fn all() -> ChangesQuery {
+        ChangesQuery {
+            sources: Vec::new(),
+            since_secs: None,
+            breaking: false,
+            limit: 50,
+        }
+    }
+
+    fn uris(report: &Report) -> Vec<&str> {
+        report.changes.iter().map(|c| c.uri.as_str()).collect()
+    }
+
+    const PLAIN: (&str, &str) = ("Some text.\n", "Other text.\n");
+    const FLAG: &str = "# T\n\nUse `--full-refresh` here.\n";
+    const NO_FLAG: &str = "# T\n\nUse nothing here.\n";
+
+    #[tokio::test]
+    async fn a_sync_that_drops_a_flag_is_likely_breaking() {
+        let vault = Vault::new();
+        let still = "# T\n\nUse nothing here.\n\nAlso --full-refresh.\n";
+        vault
+            .source(
+                "docs",
+                &[("gone.md", FLAG, NO_FLAG), ("kept.md", FLAG, still)],
+            )
+            .await;
+
+        let report = report(&vault.config, &all()).unwrap();
+
+        assert_eq!(uris(&report), ["gone.md", "kept.md"]);
+        let gone = &report.changes[0];
+        assert_eq!(gone.rank, Rank::LikelyBreaking);
+        assert_eq!(gone.source, "docs");
+        assert_eq!(gone.title, "T");
+        assert_eq!((gone.lines_added, gone.lines_removed), (1, 1));
+        assert_eq!(gone.signals.len(), 1);
+        assert_eq!(gone.signals[0].evidence, ["--full-refresh"]);
+        assert_eq!(report.changes[1].rank, Rank::Routine);
+        assert!(report.changes[1].signals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ranks_by_signal_then_kinds_then_time_then_source_and_uri() {
+        let vault = Vault::new();
+        let both = "# T\n\nThis is deprecated.\n";
+        vault
+            .source(
+                "b",
+                &[
+                    ("routine.md", PLAIN.0, PLAIN.1),
+                    ("old.md", FLAG, NO_FLAG),
+                    ("new.md", FLAG, NO_FLAG),
+                    ("two.md", FLAG, both),
+                    ("tie2.md", FLAG, NO_FLAG),
+                    ("tie1.md", FLAG, NO_FLAG),
+                ],
+            )
+            .await;
+        vault.source("a", &[("tie3.md", FLAG, NO_FLAG)]).await;
+        for (uri, day) in [
+            ("routine.md", 9),
+            ("two.md", 1),
+            ("new.md", 8),
+            ("old.md", 2),
+            ("tie1.md", 5),
+            ("tie2.md", 5),
+            ("tie3.md", 5),
+        ] {
+            vault.changed_at(uri, &format!("2026-01-0{day}T00:00:00Z"));
+        }
+
+        let report = report(&vault.config, &all()).unwrap();
+
+        assert_eq!(
+            uris(&report),
+            [
+                "two.md",
+                "new.md",
+                "tie3.md",
+                "tie1.md",
+                "tie2.md",
+                "old.md",
+                "routine.md"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn since_source_breaking_and_limit_narrow_the_report() {
+        let vault = Vault::new();
+        vault
+            .source(
+                "one",
+                &[("a.md", FLAG, NO_FLAG), ("b.md", PLAIN.0, PLAIN.1)],
+            )
+            .await;
+        vault.source("two", &[("c.md", FLAG, NO_FLAG)]).await;
+        vault.changed_at("c.md", "2020-01-01T00:00:00Z");
+        let run = |query: ChangesQuery| report(&vault.config, &query).unwrap();
+
+        let recent = run(ChangesQuery {
+            since_secs: Some(3600),
+            ..all()
+        });
+        assert_eq!(uris(&recent), ["a.md", "b.md"]);
+
+        let one = run(ChangesQuery {
+            sources: vec!["two".into()],
+            ..all()
+        });
+        assert_eq!(uris(&one), ["c.md"]);
+        let two = run(ChangesQuery {
+            sources: vec!["two".into(), "one".into()],
+            ..all()
+        });
+        assert_eq!(two.changes.len(), 3);
+
+        let breaking = run(ChangesQuery {
+            breaking: true,
+            limit: 1,
+            ..all()
+        });
+        assert_eq!(uris(&breaking), ["a.md"]);
+        assert_eq!(
+            breaking.summary,
+            Summary {
+                likely_breaking: 2,
+                routine: 1,
+                omitted: 1
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_filters_are_errors() {
+        let vault = Vault::new();
+        let unknown = ChangesQuery {
+            sources: vec!["nope".into()],
+            ..all()
+        };
+        assert!(report(&vault.config, &unknown).is_err());
+        vault.source("docs", &[("a.md", FLAG, NO_FLAG)]).await;
+        assert!(report(&vault.config, &unknown).is_err());
+        let zero = ChangesQuery {
+            since_secs: Some(0),
+            ..all()
+        };
+        assert!(report(&vault.config, &zero).is_err());
+    }
+
+    #[test]
+    fn a_missing_vault_has_no_changes_and_is_not_created() {
+        let vault = Vault::new();
+        let report = report(&vault.config, &all()).unwrap();
+        assert!(report.changes.is_empty());
+        assert_eq!(report.summary, Summary::default());
+        assert!(!vault.config.data_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn reads_every_status_in_batches_and_writes_nothing() {
+        let vault = Vault::new();
+        vault
+            .source(
+                "docs",
+                &[
+                    ("a.md", FLAG, NO_FLAG),
+                    ("b.md", FLAG, NO_FLAG),
+                    ("c.md", FLAG, NO_FLAG),
+                ],
+            )
+            .await;
+        vault.sql(
+            "UPDATE pages SET status = 'stale' WHERE uri = 'a.md';
+                   UPDATE pages SET status = 'error' WHERE uri = 'b.md';",
+        );
+        let before = fs::read(vault.config.db_path()).unwrap();
+
+        let report = report(&vault.config, &all()).unwrap();
+
+        assert_eq!(report.changes.len(), 3);
+        let statuses: Vec<&str> = report
+            .changes
+            .iter()
+            .map(|c| c.page_status.as_str())
+            .collect();
+        assert_eq!(statuses, ["stale", "error", "active"]);
+        assert_eq!(fs::read(vault.config.db_path()).unwrap(), before);
+
+        let conn = Connection::open(vault.config.db_path()).unwrap();
+        let first = load_batch(&conn, 0, None, None, 2).unwrap();
+        assert_eq!(first.len(), 2);
+        let rest = load_batch(&conn, first[1].page_id, None, None, 2).unwrap();
+        assert_eq!(rest.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_batch_is_read() {
+        let vault = Vault::new();
+        let names: Vec<String> = (0..BATCH + 1).map(|i| format!("p{i:03}.md")).collect();
+        let pages: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), PLAIN.0, PLAIN.1))
+            .collect();
+        vault.source("docs", &pages).await;
+
+        let report = report(&vault.config, &all()).unwrap();
+
+        assert_eq!(report.summary.routine, BATCH + 1);
+        assert_eq!(report.changes.len(), 50);
+        assert_eq!(report.summary.omitted, BATCH + 1 - 50);
+    }
+}
