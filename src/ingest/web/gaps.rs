@@ -2,8 +2,14 @@
 //! Read-only and offline: it reads stored Markdown and never fetches.
 #![allow(dead_code)]
 
+use std::collections::{HashMap, HashSet};
+
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+use serde::Serialize;
 use url::Url;
+
+use super::WebScope;
+use crate::ingest::SourceRecord;
 
 /// The host an older version of the converter resolved relative links against.
 const PLACEHOLDER_HOST: &str = "example.net";
@@ -52,9 +58,316 @@ fn coverage_key(url: &Url) -> String {
     format!("{host}{port}{path}{query}")
 }
 
+/// Why a linked URL has no Page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GapKind {
+    /// The Source's scope would store it. The vault does not say why it is not there.
+    Missed,
+    /// The Origin's host, but outside what the Source stores.
+    OutOfScope,
+    /// Another host.
+    External,
+}
+
+/// The kind of gap a Sync's scope makes of an uncovered link, and the URL it was judged as.
+/// `None` for a static asset, which is never a Page.
+fn classify(scope: &WebScope, link: &Url) -> Option<(GapKind, Url)> {
+    if scope.is_static_asset(link) {
+        return None;
+    }
+    let mut url = link.clone();
+    // `http` and `https` name one Page, so the link is judged under the Origin's scheme.
+    if url.port() == scope.origin.port() {
+        // Both are special schemes with no explicit port to carry over: this cannot fail.
+        let _ = url.set_scheme(&scope.origin_scheme);
+    }
+    let kind = if !scope.same_authority(&url) {
+        GapKind::External
+    } else if scope.should_store(&url) {
+        GapKind::Missed
+    } else {
+        GapKind::OutOfScope
+    };
+    Some((kind, url))
+}
+
+/// One uncovered URL of a Source.
+struct Gap {
+    kind: GapKind,
+    url: Url,
+    linking_pages: HashSet<i64>,
+}
+
+/// The gaps of one Source, by coverage key.
+#[derive(Default)]
+struct Tally(HashMap<String, Gap>);
+
+impl Tally {
+    /// Count the uncovered links of one Page. `stored` holds the coverage key of every Page
+    /// of the vault.
+    fn add_page(
+        &mut self,
+        scope: &WebScope,
+        stored: &HashSet<String>,
+        page_id: i64,
+        links: Vec<Url>,
+    ) {
+        for link in links {
+            if is_covered(stored, &link) {
+                continue;
+            }
+            let Some((kind, url)) = classify(scope, &link) else {
+                continue;
+            };
+            let gap = self.0.entry(coverage_key(&url)).or_insert_with(|| Gap {
+                kind,
+                url: url.clone(),
+                linking_pages: HashSet::new(),
+            });
+            // Of the spellings of one Page, keep the one a Sync would store, then the
+            // shortest, so the result does not depend on the order Pages are read in.
+            if (kind, url.as_str().len(), url.as_str())
+                < (gap.kind, gap.url.as_str().len(), gap.url.as_str())
+            {
+                gap.kind = kind;
+                gap.url = url;
+            }
+            gap.linking_pages.insert(page_id);
+        }
+    }
+}
+
+/// A Page with a query is also covered by the Page without it.
+fn is_covered(stored: &HashSet<String>, link: &Url) -> bool {
+    if stored.contains(&coverage_key(link)) {
+        return true;
+    }
+    if link.query().is_none() {
+        return false;
+    }
+    let mut bare = link.clone();
+    bare.set_query(None);
+    stored.contains(&coverage_key(&bare))
+}
+
+/// The report of `citadel gaps`.
+#[derive(Debug, Default, Serialize)]
+pub struct GapReport {
+    pub sources: Vec<SourceGaps>,
+}
+
+/// The coverage gaps of one web Source.
+#[derive(Debug, Serialize)]
+pub struct SourceGaps {
+    pub name: String,
+    /// Stored Pages of every status.
+    pub pages: u64,
+    pub max_pages: u32,
+    /// Why the Source could not be checked.
+    pub error: Option<String>,
+    pub missed: Vec<MissedUrl>,
+    pub out_of_scope: Vec<PrefixGap>,
+    pub external: Vec<HostGap>,
+    pub totals: GapTotals,
+    pub hint: Option<String>,
+    /// Groups before the limit.
+    #[serde(skip)]
+    pub out_of_scope_groups: usize,
+    #[serde(skip)]
+    pub external_groups: usize,
+}
+
+/// A URL the Source should hold, with the number of Pages that link to it.
+#[derive(Debug, Serialize)]
+pub struct MissedUrl {
+    pub url: String,
+    pub linked_from: usize,
+}
+
+/// Uncovered URLs under one first path segment of the Origin's host.
+#[derive(Debug, Serialize)]
+pub struct PrefixGap {
+    pub prefix: String,
+    pub urls: usize,
+    pub linked_from: usize,
+}
+
+/// Uncovered URLs on another host.
+#[derive(Debug, Serialize)]
+pub struct HostGap {
+    pub host: String,
+    pub urls: usize,
+    pub linked_from: usize,
+}
+
+/// Distinct uncovered URLs of each kind, before the limit.
+#[derive(Debug, Default, Serialize)]
+pub struct GapTotals {
+    pub missed: usize,
+    pub out_of_scope: usize,
+    pub external: usize,
+}
+
+/// A group's name with its distinct URLs and distinct linking Pages.
+struct Group {
+    name: String,
+    urls: usize,
+    linked_from: usize,
+}
+
+/// `gaps` grouped by `name`, most linked from first.
+fn group(gaps: &[&Gap], name: impl Fn(&Url) -> String) -> Vec<Group> {
+    let mut groups: HashMap<String, (usize, HashSet<i64>)> = HashMap::new();
+    for gap in gaps {
+        let (urls, pages) = groups.entry(name(&gap.url)).or_default();
+        *urls += 1;
+        pages.extend(&gap.linking_pages);
+    }
+    let mut groups: Vec<Group> = groups
+        .into_iter()
+        .map(|(name, (urls, pages))| Group {
+            name,
+            urls,
+            linked_from: pages.len(),
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        b.linked_from
+            .cmp(&a.linked_from)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    groups
+}
+
+/// The first path segment below the host, as `/api/`.
+fn first_segment(url: &Url) -> String {
+    let path = url.path().trim_end_matches('/');
+    let path = ["/index.html", "/index.htm", "/index"]
+        .iter()
+        .find_map(|suffix| path.strip_suffix(suffix))
+        .unwrap_or(path);
+    match path.split('/').find(|segment| !segment.is_empty()) {
+        Some(segment) => format!("/{segment}/"),
+        None => "/".to_string(),
+    }
+}
+
+fn host_label(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
+/// One Source's gaps, each list cut to `limit`.
+fn source_gaps(source: &SourceRecord, pages: u64, tally: Tally, limit: usize) -> SourceGaps {
+    let gaps: Vec<&Gap> = tally.0.values().collect();
+    let of_kind = |kind| -> Vec<&Gap> { gaps.iter().copied().filter(|g| g.kind == kind).collect() };
+    let missed_gaps = of_kind(GapKind::Missed);
+    let outside = of_kind(GapKind::OutOfScope);
+    let external = of_kind(GapKind::External);
+    let totals = GapTotals {
+        missed: missed_gaps.len(),
+        out_of_scope: outside.len(),
+        external: external.len(),
+    };
+
+    let mut missed: Vec<MissedUrl> = missed_gaps
+        .iter()
+        .map(|gap| MissedUrl {
+            url: gap.url.to_string(),
+            linked_from: gap.linking_pages.len(),
+        })
+        .collect();
+    missed.sort_by(|a, b| {
+        b.linked_from
+            .cmp(&a.linked_from)
+            .then_with(|| a.url.cmp(&b.url))
+    });
+    missed.truncate(limit);
+    let prefixes = group(&outside, first_segment);
+    let hosts = group(&external, host_label);
+
+    SourceGaps {
+        hint: hint(source, pages, &totals),
+        out_of_scope_groups: prefixes.len(),
+        external_groups: hosts.len(),
+        missed,
+        out_of_scope: prefixes
+            .into_iter()
+            .take(limit)
+            .map(|g| PrefixGap {
+                prefix: g.name,
+                urls: g.urls,
+                linked_from: g.linked_from,
+            })
+            .collect(),
+        external: hosts
+            .into_iter()
+            .take(limit)
+            .map(|g| HostGap {
+                host: g.name,
+                urls: g.urls,
+                linked_from: g.linked_from,
+            })
+            .collect(),
+        totals,
+        ..unchecked(source, pages)
+    }
+}
+
+/// A Source with nothing to report yet.
+fn unchecked(source: &SourceRecord, pages: u64) -> SourceGaps {
+    SourceGaps {
+        name: source.name.clone(),
+        pages,
+        max_pages: source.max_pages,
+        error: None,
+        missed: Vec::new(),
+        out_of_scope: Vec::new(),
+        external: Vec::new(),
+        totals: GapTotals::default(),
+        hint: None,
+        out_of_scope_groups: 0,
+        external_groups: 0,
+    }
+}
+
+/// What the person could change. The only vault text in it is the Source's name, a slug.
+fn hint(source: &SourceRecord, pages: u64, totals: &GapTotals) -> Option<String> {
+    let mut hints = Vec::new();
+    let name = &source.name;
+    if totals.missed > 0 {
+        if pages >= u64::from(source.max_pages) {
+            let budget = (pages + totals.missed as u64).div_ceil(100) * 100;
+            hints.push(format!(
+                "The page budget is used up: `citadel edit {name} --max-pages {budget} --sync`."
+            ));
+        } else {
+            hints.push(format!(
+                "Run `citadel sync {name}`; its max depth or robots.txt may keep these pages out."
+            ));
+        }
+    }
+    if totals.out_of_scope > 0 && source.include_patterns.is_empty() {
+        let excluded = if source.exclude_patterns.is_empty() {
+            ""
+        } else {
+            " (an --exclude pattern still applies)"
+        };
+        hints.push(format!(
+            "A new Source or --include patterns would cover the top out-of-scope group{excluded}."
+        ));
+    }
+    (!hints.is_empty()).then(|| hints.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingest::web::web_origin_and_scope;
+    use crate::ingest::{SafetyLevel, SourceKind};
 
     fn links(uri: &str, md: &str) -> Vec<String> {
         page_links(uri, md).iter().map(Url::to_string).collect()
@@ -118,5 +431,200 @@ mod tests {
             assert_ne!(key(other), base, "{other}");
         }
         assert_eq!(key("https://ex.com/"), key("http://ex.com/index.html"));
+    }
+
+    fn web_source(max_pages: u32, include: &[&str], exclude: &[&str]) -> SourceRecord {
+        SourceRecord {
+            id: 1,
+            name: "docs".to_string(),
+            kind: SourceKind::Web,
+            origin: "https://ex.com/docs".to_string(),
+            tags: Vec::new(),
+            include_patterns: include.iter().map(ToString::to_string).collect(),
+            exclude_patterns: exclude.iter().map(ToString::to_string).collect(),
+            max_pages,
+            max_depth: 5,
+            render_js: false,
+            refresh_interval_secs: 0,
+            status: "ok".to_string(),
+            last_synced_at: None,
+            last_error: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            safety_level: SafetyLevel::Medium,
+        }
+    }
+
+    fn scope_of(source: &SourceRecord) -> WebScope {
+        web_origin_and_scope(source).expect("scope").1
+    }
+
+    fn kind_of(source: &SourceRecord, url: &str) -> Option<GapKind> {
+        classify(&scope_of(source), &Url::parse(url).expect("url")).map(|(kind, _)| kind)
+    }
+
+    #[test]
+    fn links_are_classified_by_the_scope_a_sync_uses() {
+        let plain = web_source(500, &[], &[]);
+        assert_eq!(
+            kind_of(&plain, "https://ex.com/docs/a"),
+            Some(GapKind::Missed)
+        );
+        assert_eq!(
+            kind_of(&plain, "http://ex.com/docs/a"),
+            Some(GapKind::Missed)
+        );
+        assert_eq!(
+            kind_of(&plain, "https://ex.com/api/a"),
+            Some(GapKind::OutOfScope)
+        );
+        assert_eq!(
+            kind_of(&plain, "https://ex.com/docsx"),
+            Some(GapKind::OutOfScope)
+        );
+        assert_eq!(
+            kind_of(&plain, "https://other.com/docs/a"),
+            Some(GapKind::External)
+        );
+        assert_eq!(
+            kind_of(&plain, "https://ex.com:8443/docs/a"),
+            Some(GapKind::External)
+        );
+        for asset in [
+            "https://ex.com/docs/a.png",
+            "https://ex.com/a.PDF",
+            "https://other.com/a.zip",
+        ] {
+            assert_eq!(kind_of(&plain, asset), None, "{asset}");
+        }
+
+        let excluding = web_source(500, &[], &["private"]);
+        assert_eq!(
+            kind_of(&excluding, "https://ex.com/docs/private/a"),
+            Some(GapKind::OutOfScope)
+        );
+        let including = web_source(500, &["/api"], &[]);
+        assert_eq!(
+            kind_of(&including, "https://ex.com/api/a"),
+            Some(GapKind::Missed)
+        );
+        assert_eq!(
+            kind_of(&including, "https://ex.com/docs/a"),
+            Some(GapKind::OutOfScope)
+        );
+    }
+
+    /// The report of Pages given as (id, markdown), all at `https://ex.com/docs/p`.
+    fn report(
+        source: &SourceRecord,
+        stored: &[&str],
+        stored_pages: u64,
+        pages: &[(i64, &str)],
+        limit: usize,
+    ) -> SourceGaps {
+        let scope = scope_of(source);
+        let stored = stored.iter().map(|url| key(url)).collect();
+        let mut tally = Tally::default();
+        for (id, md) in pages {
+            let links = page_links("https://ex.com/docs/p", md);
+            tally.add_page(&scope, &stored, *id, links);
+        }
+        source_gaps(source, stored_pages, tally, limit)
+    }
+
+    #[test]
+    fn a_stored_page_covers_every_spelling_and_query_of_its_url() {
+        let gaps = report(
+            &web_source(500, &[], &[]),
+            &["https://ex.com/docs/a", "https://ex.com/docs/q?v=2"],
+            2,
+            &[(1, "[1](http://ex.com/docs/a.md) [2](a/?tab=x) [3](q)")],
+            10,
+        );
+        // A Page with a query does not cover the URL without it.
+        assert_eq!(gaps.totals.missed, 1);
+        assert_eq!(gaps.missed[0].url, "https://ex.com/docs/q");
+    }
+
+    #[test]
+    fn missed_urls_count_distinct_pages_and_sort_by_that_count() {
+        let gaps = report(
+            &web_source(500, &[], &[]),
+            &[],
+            2,
+            &[(1, "[b](b) [b](b/) [c](c) [a](z)"), (2, "[c](c#x) [a](a)")],
+            3,
+        );
+        let missed: Vec<(&str, usize)> = gaps
+            .missed
+            .iter()
+            .map(|m| (m.url.as_str(), m.linked_from))
+            .collect();
+        assert_eq!(
+            missed,
+            [
+                ("https://ex.com/docs/c", 2),
+                ("https://ex.com/docs/a", 1),
+                ("https://ex.com/docs/b", 1),
+            ]
+        );
+        assert_eq!(gaps.totals.missed, 4, "totals count before the limit");
+    }
+
+    #[test]
+    fn other_gaps_group_by_first_segment_and_by_host() {
+        let gaps = report(
+            &web_source(500, &[], &[]),
+            &[],
+            2,
+            &[
+                (
+                    1,
+                    "[1](/api/a) [2](/api/b) [3](/blog/x) [4](https://b.io/1) [5](https://a.io/1)",
+                ),
+                (2, "[1](/api) [3](/blog/x) [6](/) [4](https://b.io/2)"),
+                (3, "[3](/blog/y)"),
+            ],
+            2,
+        );
+        let prefixes: Vec<(&str, usize, usize)> = gaps
+            .out_of_scope
+            .iter()
+            .map(|g| (g.prefix.as_str(), g.urls, g.linked_from))
+            .collect();
+        assert_eq!(prefixes, [("/blog/", 2, 3), ("/api/", 3, 2)]);
+        let hosts: Vec<(&str, usize, usize)> = gaps
+            .external
+            .iter()
+            .map(|g| (g.host.as_str(), g.urls, g.linked_from))
+            .collect();
+        assert_eq!(hosts, [("b.io", 2, 2), ("a.io", 1, 1)]);
+        assert_eq!(gaps.totals.out_of_scope, 6);
+        assert_eq!(gaps.totals.external, 3);
+        assert_eq!(gaps.out_of_scope_groups, 3);
+    }
+
+    #[test]
+    fn hints_name_the_setting_to_change() {
+        let md: &[(i64, &str)] = &[(1, "[a](a) [b](b) [x](/api/x)")];
+        let full = report(&web_source(200, &[], &[]), &[], 200, md, 10);
+        let hint = full.hint.expect("hint");
+        assert!(
+            hint.contains("`citadel edit docs --max-pages 300 --sync`"),
+            "{hint}"
+        );
+        assert!(hint.contains("--include patterns"), "{hint}");
+
+        // Stored plus missed lands exactly on a hundred.
+        let exact = report(&web_source(198, &[], &[]), &[], 198, md, 10);
+        assert!(exact.hint.expect("hint").contains("--max-pages 200"));
+
+        let room = report(&web_source(500, &["/docs"], &[]), &[], 3, md, 10);
+        let hint = room.hint.expect("hint");
+        assert!(hint.contains("`citadel sync docs`"), "{hint}");
+        assert!(hint.contains("depth or robots.txt"), "{hint}");
+        assert!(!hint.contains("--include"), "{hint}");
+
+        let none = report(&web_source(500, &[], &[]), &[], 3, &[], 10);
+        assert_eq!(none.hint, None);
     }
 }

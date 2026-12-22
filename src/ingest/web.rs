@@ -419,6 +419,12 @@ impl WebScope {
         scheme_ok && host_ok && port_ok
     }
 
+    /// Whether `url` names a file that is never a Page, on any host.
+    fn is_static_asset(&self, url: &Url) -> bool {
+        // The asset rule is the first of the deny set.
+        self.deny_set.matches(url.as_str()).matched(0)
+    }
+
     fn should_crawl(&self, url: &Url) -> bool {
         self.same_authority(url)
             && self.crawl_allow_set.is_match(url.as_str())
