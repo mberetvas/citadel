@@ -62,7 +62,7 @@ Resolved via `CITADEL_HOME` env var, `--data-dir` flag, or OS defaults (`directo
   - `vault.db` (+ `vault.db-wal`, `vault.db-shm`) — primary SQLite database
   - `daemon.pid` — active daemon PID lockfile
   - `daemon.json` — written (best effort; a failure is logged, not fatal) while the daemon holds the lock: `pid`, `version`, `exe`, `exe_mtime_secs`, `started_at`; read by `citadel doctor`, removed with `daemon.pid`
-  - `daemon.log` — rotating daemon log
+  - `daemon.log` — daemon log (appended to, never rotated)
   - `update-check.json` — cached latest-release metadata (`checked_at`, `latest_version`, `release_url`, 24h TTL)
 - **`CITADEL_BIND`:** the address `citadel serve` binds, like `--bind`; default `127.0.0.1:4317`.
 - **`CITADEL_ALLOW_PRIVATE_ORIGINS`:** `1` or `true` allows web Sources on Private origins (intranet docs, `localhost`, a name that resolves to a private address); off by default.
@@ -98,6 +98,8 @@ Resolved via `CITADEL_HOME` env var, `--data-dir` flag, or OS defaults (`directo
 src/
   main.rs            # CLI entrypoint & command dispatch
   config.rs          # Paths, env overrides, defaults
+  serve.rs           # `citadel serve`: scheduler, watcher, Web UI, REST API and `/mcp` in one process
+  doctor/            # `citadel doctor`: version, running and setup checks, and the report
   db/
     mod.rs           # Connection pool/open helpers, WAL pragmas, migrations
     schema.sql       # Versioned SQLite DDL
@@ -118,7 +120,7 @@ src/
     proxy.rs         # `ProxySettings`: whether an Origin is reached through an HTTP proxy
     posture.rs       # Safety posture floor for untrusted agents (`MutationPolicy::UntrustedAgent`)
     replay.rs        # Offline Stage B replay of stored Markdown under the Sync claim, and the
-                     # one-pass background replay `serve`, the daemon and writable `mcp` start
+                     # one-pass background replay `serve`, `ui`, the daemon and writable `mcp` start
   ingest/
     mod.rs           # Source/Page record types, duration parsing
     read.rs          # Read views over Sources and Pages: Page lists (one or all Sources,
@@ -342,7 +344,7 @@ Every SQL statement executed through MCP passes **four layers of defense**:
    - **Page that navigated away** (`render_js`): a page whose tab went to another document while it was read is an Error page (`HTTP 200: the page navigated to another document while it was being read; any earlier copy was kept`); see Rendered pages below.
    - **Cut-off rule** (`is_cut_off`): a Sync is **cut off** when its first crawl used up `max_pages` (pages delivered plus pages lost by the receiving task), or when the distinct storable pages it collected, or its results (stored, failed, or merged copies, one per page: a redirect's extra result for its requested URL is left out), reach `max_pages`, whether or not those pages were stored. Without `--prune`, a cut-off Sync leaves unvisited pages as they were; a complete Sync marks them stale. With `--prune`, missing pages are deleted either way.
 4. **Sync summary line:** every web Sync whose Origin is a valid URL logs one `web_sync_summary` line at `info` when it ends, whether it succeeds or fails: the web driver (`web::collect`) logs it when the crawl fails, otherwise its `on_written` hook logs it once the Source lifecycle has written the pages, with `ok` and `write_ms` for that write. Text values are quoted. It carries, in order: `source`, `origin`, `ok`, `max_pages`, `cut_off`, `delay_ms` (the delay spider reports after the first crawl), `pages_received` (every page any crawler delivered), `results_stored`, `results_failed`, `lost_by_listener` (pages missed because the receiving task fell behind), the pages that got no result, each under the first reason it meets (`unparsable_url`, `already_collected`, `redirected_out_of_scope`, `url_not_storable`, `duplicate_result`, `markdown_twin`, `canonical_duplicate`, `url_alias`, `binary_file`), `later_crawls_started`, and the step durations `discovery_ms`, `first_crawl_ms`, `later_crawls_ms`, `conversion_ms`, `write_ms` (`-` for a step the Sync never reached). When every crawl finishes, `pages_received` equals the results plus the nine drop counts; a Sync whose crawl failed can have fewer, because its pages are never converted. A step that ran and failed still has its duration.
-5. **Budget warning** (`budget_warning`): a cut-off Sync whose pages redirected outside the Source number at least 5 and more than 10 % of the pages received adds one warning to its Sync summary. It gives the count, up to three requested URLs, says they count against `max_pages`, and suggests raising `max_pages` or excluding that section. The CLI prints it; the UI and MCP receive it in the Sync summary. The thresholds are open ([design](./egm/2026-11-24-sync-measurement-one-request-per-url-design.md) Q2).
+5. **Budget warning** (`budget_warning`): a cut-off Sync whose pages redirected outside the Source number at least 5 and more than 10 % of the pages received adds one warning to its Sync summary. It gives the count, up to three requested URLs, says they count against `max_pages`, and suggests raising `max_pages` or excluding that section. The CLI prints it; the UI and MCP receive it in the Sync summary. The thresholds are open.
 
 **Private-origin protection.** The rule (loopback, RFC1918, link-local, CGNAT, multicast, broadcast, unspecified and unique-local addresses, `localhost`, `*.local`) lives only in `src/sources/origin.rs`; other modules call it. It covers what a host name resolves to, not only the text of the URL:
 - **Gate** (`OriginGate`): on `add` and before every web Sync, the Origin's host is resolved with the system resolver, for at most 5 s. One private address in the answer refuses the whole name (`... resolves to a private address (<ip>) and is a private origin; set CITADEL_ALLOW_PRIVATE_ORIGINS=1 to allow it`). A name that does not resolve is still registered by `add`, and fails a Sync (`could not resolve origin host ...`). A Source registered earlier whose name resolves to a private address fails its next Sync with the same error. An IPv6 address that embeds an IPv4 one (IPv4-mapped, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) is judged by that IPv4 address; the prefixes themselves are allowed, because DNS64 networks use them for public sites.
@@ -370,7 +372,7 @@ Accepted limits:
 - When the first rendered page of a crawl is swapped for a Next.js document, spider requests that app's `/_next/static/<build id>/_ssgManifest.js` path at the Origin before Citadel's check runs. The Origin can learn a build id; no content, link or page address.
 - Page scripts in the launched Chrome can send blind requests to other hosts: the pin covers the Origin host only. A slow DNS rebind of a second host in a frame could in theory pass data back to the page; the 10 s cap per page and Chrome's host cache make this impractical.
 
-**Planned: robots.txt** (later design, not yet drafted; decided in [concepts_brief.md](./egm/concepts_brief.md), "Direction from the author"):
+**Planned: robots.txt** (later design, not yet drafted):
 - Obey `Disallow` with a parser that skips empty lines (candidate: `texting_robots`, used by Firecrawl). Apply it to the Origin, the final URL after redirects, followed links, and sitemap and `llms.txt` URLs.
 - Do not apply `Crawl-delay`; log it when a site sets one, as Firecrawl and crawl4ai do.
 - Rollout risk: pages under a newly obeyed `Disallow` rule become stale.
@@ -420,7 +422,7 @@ Indexed text is third-party input an agent reads; Citadel removes what a human r
 - **Diff hygiene:** a tightening Sync updates an existing `page_revisions` row in place and inserts none; a diff whose `+`, `-` or context lines hold content the level disallows is scrubbed even when the hash did not change.
 - **Safety stamp** (`src/ingest/safety/stamp.rs`, `SafetyStamp`): `applied_md_level`, `applied_html_level` and `sanitizer_version` as one value, and the one place that compares it with a Source's level and kind. A Sync writes `for_sync(level, kind)`; an Offline replay writes `after_replay(level)` (Markdown level raised, HTML level kept). It answers `pending` (differs from the target: what `v_sources` counts), `matches` (not pending), `replayable` (Stage B alone would sanitize more: a lower Markdown level or an older sanitizer) and `tightened` (replayable, or a lower HTML level: stored diffs are scrubbed). The sanitizer version only counts when the policy rewrites Markdown, so never at `none`.
 - **Pending pages** (`v_sources.pending_resync_pages`): Pages with content whose Safety stamp is `pending` (see `v_sources`). A test loads every stamp × level × kind into a vault and checks the view against `SafetyStamp::pending`, so the SQL and its `SANITIZER_VERSION` literal cannot drift.
-- **Offline replay** (`src/sources/replay.rs`): Stage B runs again over stored Markdown, without fetching, holding the Source's Sync claim, in keyset batches of 200 Pages; it selects `replayable` Pages only, tightens and stamps each Page as it goes, so a stopped replay resumes and never selects a Page twice. It runs after a level is raised without a Sync (`citadel edit`, `PATCH`, MCP `update`), at the end of every Sync before the claim is released (also when the Sync failed), and once in the background when `serve`, the daemon or writable `citadel mcp` starts (cancelled with them, joined for at most 2 s). Lowering a level never replays: stripped text only comes back with a Sync. A web Page tightened offline keeps its `applied_html_level` and stays pending until re-crawled.
+- **Offline replay** (`src/sources/replay.rs`): Stage B runs again over stored Markdown, without fetching, holding the Source's Sync claim, in keyset batches of 200 Pages; it selects `replayable` Pages only, tightens and stamps each Page as it goes, so a stopped replay resumes and never selects a Page twice. It runs after a level is raised without a Sync (`citadel edit`, `PATCH`, MCP `update`), at the end of every Sync before the claim is released (also when the Sync failed), and once in the background when `serve`, `ui`, the daemon or writable `citadel mcp` starts (cancelled with them, joined for at most 2 s). Lowering a level never replays: stripped text only comes back with a Sync. A web Page tightened offline keeps its `applied_html_level` and stays pending until re-crawled.
 - **`citadel inspect`:** dry-runs the same `sanitize_document` seam on a file or stdin (`--as html|md`, default level `high`) without opening the vault, and prints each rule's count with up to 50 escaped snippets of at most 200 B.
 
 ---
@@ -582,9 +584,9 @@ citadel
 ### Safety on the command line
 - `list` has a `SAFETY` column (the level, `*` while pages are pending) and `list --json` carries `safety_level`, `pending_resync_pages` and `pages_with_strips`; `show` prints `Safety: <level> (<n> pending re-sanitization, <n> pages with strips)`. Sync summaries add the pages with strips and `new_safety_signals`; `edit` reports how many pages it re-sanitized offline.
 - Every remote string printed to a terminal (titles, URIs, error messages, warnings, `query --format table` cells) goes through `src/cli/escape.rs`: controls, `ESC` and covert Unicode become visible escapes, and table widths are measured on the escaped text.
-- `edit` lowering a level prints that stripped text returns only with a Sync; an `edit` on a Source whose Sync claim is held fails with `AlreadySyncing` and changes nothing.
+- `edit` lowering a level prints that stripped text returns only with a Sync; on a Source whose Sync claim is held, an `edit` with `--safety-level`, `--render-js`, `--include`/`--clear-include` or `--sync` fails and changes nothing; an `edit` of only other fields still applies.
 - A `render_js` Source in a build without the `chrome` feature warns that stylesheet-hidden content cannot be detected.
-- `citadel update` reminds the user to refresh installed skills (`citadel skill install --force`).
+- `citadel update` reminds the user to refresh installed skills (`citadel skill install --global --force`, or `citadel skill install --force` in a project with its own copy) and names `citadel doctor`, which lists outdated copies.
 
 ### Source Storage Size (`list`, `show`)
 How much storage each Source takes, read through `ingest::read` and `src/ingest/size.rs` (read-only, one aggregate query per part grouped by Source; `v_sources` and the MCP contracts do not change). Design: [source-storage-size-spec](./NewFeatures/source-storage-size-spec.md).
@@ -599,7 +601,7 @@ How much storage each Source takes, read through `ingest::read` and `src/ingest/
 - **Display:** one formatter, base 1024, `B`/`KB`/`MB`/`GB` with one decimal above bytes. `citadel list` adds a `SIZE` column and prints the total line `Sources: 412.0 MB · database file: 530.4 MB` under the table. `citadel list --json` stays a plain array and adds `size_bytes` to each Source; `citadel list --totals` prints only the total line, and `--totals --json` prints `{ "sources_bytes", "database_file_bytes" }`. `citadel show <name>` prints the size and its four parts; `show <name> --json` carries `size` as `{ "page_text", "sections", "search_index", "last_changes" }` in bytes.
 
 ### Health Report (`citadel doctor`)
-One read-only report in four sections. It never writes a file, creates the data directory, opens `vault.db` or starts a process, and it skips the automatic update notice. Design: [doctor-command](./superpowers/specs/2026-11-25-doctor-command-design.md).
+One read-only report in four sections. It never writes a file, creates the data directory, opens `vault.db` or starts a process, and it skips the automatic update notice.
 - **Version:** CLI against the latest release (live check with a 3 s timeout, else `update-check.json`; `CITADEL_NO_UPDATE_CHECK=1` uses the cache only); the daemon's version and binary from `daemon.json` against the CLI (hint: `citadel daemon stop && citadel daemon start`, never `launchctl kickstart`, which starts nothing after a binary swap); the `serve` version (MCP `initialize`) against the CLI.
 - **Running:** daemon state, OS service (installed, loaded — launchd: job loaded, systemd: unit active; a not-loaded service, as `citadel daemon stop` leaves it, is `·` with hint `citadel daemon start` (`citadel daemon stop && citadel daemon start` while a daemon already holds the lock), or `citadel daemon install` when its file names another data dir — data dir and binary match the CLI), count of `daemon`/`serve` processes, and whether `serve` answers on `127.0.0.1:4317`. Inside a container it skips the daemon, service and process rows.
 - **Setup:** for Claude Code, Antigravity and Codex, in local (current directory) and global (home) scope: the skill (present, dangling, outdated) and the `citadel` MCP entry (stdio command resolves, HTTP URL answers). It runs `--version` only on a stdio command that is the bare name `citadel` found in an absolute `PATH` directory, or an absolute path named `citadel`; any other resolved command is `·` "version not checked", a relative path is `·` "relative command, not checked", and neither is run. Local scope is skipped when the current directory is the home directory.
@@ -612,8 +614,10 @@ The embedded static router `SKILL.md` (`src/skill/SKILL.md`) documents the SQLit
 1. **Default (no flags):** Installs into `./.agents/skills/citadel/SKILL.md` in the current working directory.
 2. **`--path <dir>`:** Installs into `<dir>/citadel/SKILL.md` (creating parent directories if needed).
 3. **`--global`:**
-   - Default `--target all` (or `agents`): writes the canonical copy to `~/.agents/skills/citadel/SKILL.md` and creates a symlink at `~/.claude/skills/citadel -> ~/.agents/skills/citadel` (if `~/.claude` exists or `--target claude` is requested).
-   - Additional `--target` values (`copilot` -> `~/.copilot/skills/citadel`, `opencode` -> `~/.config/opencode/skills/citadel`) symlink to the same canonical `~/.agents/skills/citadel` directory.
+   - Every target writes the canonical copy to `~/.agents/skills/citadel/SKILL.md`; the others symlink to that directory.
+   - `--target agents`: the canonical copy only.
+   - `--target claude` (`~/.claude/skills/citadel`), `copilot` (`~/.copilot/skills/citadel`), `opencode` (`~/.config/opencode/skills/citadel`): that one symlink, whether or not the agent's directory exists.
+   - `--target all` (default): the Claude symlink always; the Copilot and OpenCode ones only when `~/.copilot` / `~/.config/opencode` exists.
 4. **Safety:** Refuses to overwrite an existing `SKILL.md` unless `--force` is passed.
 
 ### Interactive Setup Wizard (`citadel setup`)
@@ -652,7 +656,7 @@ Running `citadel setup` in an interactive TTY launches a guided `cliclack` wizar
 - Linux binaries are built on Ubuntu 22.04 and need glibc 2.35+. No Windows artifact is published.
 
 #### `citadel update` Execution
-1. **Container detection:** If running inside an OCI container (`/.dockerenv`, `/run/.containerenv`, or `CITADEL_CONTAINER=1`; Apple `container` creates neither marker file, so `make run` and the documented `container run` command set `CITADEL_CONTAINER=1`), do **not** mutate the container binary. Instead print the current and latest version (a short live check, falling back to `update-check.json`) and, unless already up to date, the exact steps to check out the release source (`git fetch --tags && git checkout vX.Y.Z`), rebuild the image and recreate the container with Apple `container` (or `make build && make run`).
+1. **Container detection:** If running inside an OCI container (`/.dockerenv`, `/run/.containerenv`, or `CITADEL_CONTAINER=1`; Apple `container` creates neither marker file, so `make run` and the documented `container run` command set `CITADEL_CONTAINER=1`), do **not** mutate the container binary. Instead print the current and latest version (a short live check, falling back to `update-check.json`) and, unless already up to date, the exact steps to check out the release source (`git fetch --tags && git checkout vX.Y.Z`), rebuild the image and recreate the container with the detected runtime's CLI (`docker` when `/.dockerenv` exists, `podman` when `/run/.containerenv` does, else Apple `container`), or `make build && make run`.
 2. **Version check:** Query the GitHub Releases latest endpoint and compare with `env!("CARGO_PKG_VERSION")` using `semver`. With `--check`, print status and exit without modifying the binary.
 3. **Atomic native upgrade:** Download the platform tarball and `checksums.sha256` into a temp file in the executable's directory, verify the SHA-256 digest before extracting, atomically replace the running binary (preserving permissions and rolling back on failure), and if a native daemon is running (`daemon.pid`), restart it cleanly through daemon supervision (`src/daemon/supervision.rs`): stop it as `citadel daemon stop` does, then start the new binary as `citadel daemon start` does. For a supervised daemon that means stopping its service, then reloading it (`launchctl bootout` + `enable` + `bootstrap`, since launchd can refuse to spawn a job whose binary was replaced and `kickstart` then starts nothing; `systemctl --user start` on Linux), never spawning a daemon beside it (launchd or systemd would keep failing on the lock). Leave a daemon something else already relaunched alone (an unsupervised restart first waits 1 s for a service manager it does not recognise as this vault's, such as one whose plist names no vault, to relaunch the daemon), and report one still finishing a Sync after 5 s (it exits on its own; its service, if any, is left running) instead of restarting it; an unsupervised daemon that exits just after those 5 s still gets the 1 s wait before a new one is spawned: unlike `citadel daemon stop`, an update does not wait out a long Sync.
 
@@ -691,6 +695,7 @@ Running `citadel setup` in an interactive TTY launches a guided `cliclack` wizar
 | `GET /api/pages/:id` | Full page Markdown + sections + metadata, with `applied_md_level`, `applied_html_level`, `stripped_count` and `safety_rule_counts` |
 | `GET /api/pages/:id/diff` | Latest unified diff from `page_revisions` |
 | `POST /api/query` | Run read-only SQL query via `db::readonly` |
+| `GET /api/health` | Liveness: `{ status, version }` |
 | `GET /api/version` | Current version and cached update availability (`update-check.json`) |
 
 Page lists come from `ingest::read` (`src/ingest/read.rs`), which the CLI (`list`, `show`) and the daemon scheduler and watcher use too:
@@ -715,7 +720,7 @@ Page lists come from `ingest::read` (`src/ingest/read.rs`), which the CLI (`list
 The `Makefile` drives Docker by default (`RUNTIME ?= docker`); Apple's macOS OCI runtime (**`container`**, `https://github.com/apple/container`) remains supported with `RUNTIME=container`, which also runs `container system start` and vendors crates for its builder. Apple `container` is beta and its build VM cache filled a host disk, hence the default (ADR-0003).
 - **Multi-stage `Dockerfile` (OCI-standard):**
   - Builder stage: `rust:1-slim` compiling `--release` binary (`linux/arm64` native on Apple Silicon, `linux/amd64` portable).
-  - Runtime stage: `debian:bookworm-slim` (or `gcr.io/distroless/cc-debian12`) running as non-root user `citadel`, lite image ~173 MB with `make build-lite` / `--build-arg FEATURES=`; the default `FEATURES=chrome` image installs headless Chromium (~1.2 GB). Sizes measured with Docker on arm64, v0.2.0.
+  - Runtime stage: `debian:trixie-slim` running as non-root user `citadel`, lite image ~173 MB with `make build-lite` / `--build-arg FEATURES=`; the default `FEATURES=chrome` image installs headless Chromium (~1.2 GB). Sizes measured with Docker on arm64, v0.2.0.
 - **Container entrypoint:** `citadel serve --bind 0.0.0.0:4317` (runs the background scheduler, local folder watcher, embedded Web UI on `/`, REST API on `/api/*`, and MCP Streamable HTTP on `/mcp`). Inside the container it must bind every interface for the published port to work, and it logs no exposure warning there.
 - **Publish on loopback only:** `serve` has no authentication, so the published port is the only control. Publish it as `-p 127.0.0.1:4317:4317`, as `make run` does; do not use `-p 4317:4317` or host networking (`--network host`), which expose it to the network.
 - **Standard workflow (`make build` / `make run` wrap this; replace `docker` with `container` and start `container system start` first for Apple's runtime):**

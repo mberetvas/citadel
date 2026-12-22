@@ -183,6 +183,24 @@ mod tests {
         std::os::windows::fs::symlink_dir(target, link).expect("create test symlink");
     }
 
+    #[test]
+    fn router_skill_states_the_remove_refusal_and_which_updates_wait_for_a_sync() {
+        let line = |prefix: &str| {
+            ROUTER_SKILL_MD
+                .lines()
+                .find(|line| line.starts_with(prefix))
+                .expect("skill line")
+        };
+        let remove = line("- **`remove`**");
+        assert!(remove.contains("remove_above_default_posture"), "{remove}");
+        assert!(remove.contains("citadel rm"), "{remove}");
+        let intro = line("Confirm with the user before each call.");
+        assert!(
+            intro.contains("an `update` of only other fields still applies"),
+            "{intro}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn global_install_keeps_the_skill_when_claude_skills_dir_links_to_the_shared_dir() {

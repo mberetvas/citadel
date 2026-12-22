@@ -462,6 +462,22 @@ def seed_demo_vault(db_path: Path, schema_path: Path) -> None:
             pages,
         )
 
+        # Current schema and sanitizer stamps, so opening the vault neither migrates nor
+        # re-sanitizes it: web Sources at medium, local ones at low, no page pending.
+        conn.execute("UPDATE sources SET safety_level = 'medium' WHERE kind = 'web'")
+        conn.execute(
+            """
+            UPDATE pages SET
+                applied_md_level = (SELECT safety_level FROM sources WHERE id = source_id),
+                applied_html_level = (
+                    SELECT CASE kind WHEN 'web' THEN safety_level END
+                    FROM sources WHERE id = source_id
+                ),
+                sanitizer_version = 1
+            """
+        )
+        conn.execute("PRAGMA user_version = 1")
+
         section_rows = []
         for ordinal, heading, heading_path, level, body, wc in fts5_sections:
             section_rows.append((1, 1, ordinal, heading, heading_path, level, body, wc))

@@ -136,7 +136,7 @@ This release hardens the defaults, so some setups need a change:
 - The first 0.9.0 run migrates `vault.db` to schema v1. Existing web Sources move to the `medium` safety level, local ones to `low`.
 - Stored pages are re-sanitized offline at startup. Hidden HTML goes at each web Source's next Sync, because that needs the fetched HTML, so agents may then see less text on pages that hid content with CSS.
 - The Web UI now sends a strict Content Security Policy.
-- Refresh installed agent skills with `citadel skill install --force` (`citadel update` reminds you); otherwise agents keep the old skill text.
+- Refresh installed agent skills, otherwise agents keep the old skill text: `citadel skill install --global --force` for a global install, `citadel skill install --force` inside each project with its own copy. `citadel doctor` lists outdated copies and the command that fixes each.
 - Rolling back to 0.8.x still works, but pages it Syncs are stored unsanitized and new web Sources it adds start at `low`, not `medium`. 0.9.0 re-sanitizes them when it runs again.
 
 ### Windows
@@ -205,7 +205,7 @@ In the container, run the same commands through `make exec`, for example `make e
 `citadel` exposes two MCP tools:
 
 - **`query`**: Execute a single read-only SQLite/FTS5 `SELECT` statement against the vault (`v_sources`, `pages`, `sections`, `pages_fts`, `sections_fts`, `v_recent_changes`) with `SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, authorizer allowlist, 5-second timeout, and row/byte caps.
-- **`manage`**: Register, update, sync, or remove sources (`add`, `update`, `sync`, `remove`) with directory canonicalization on local paths. Every entry point (CLI, UI, MCP, daemon) refuses Private origins (loopback, private network, link-local, CGNAT, `localhost`, and any host name that resolves to such an address); set `CITADEL_ALLOW_PRIVATE_ORIGINS=1` to index intranet or `localhost` docs. A local folder never yields content from outside itself: symlinks that lead out of it are skipped. An agent cannot use `manage` to lower a Source's `safety_level` or turn off `render_js` on a `medium`/`high` Source; those changes are refused with `policy rejected (<reason code>)`.
+- **`manage`**: Register, update, sync, or remove sources (`add`, `update`, `sync`, `remove`) with directory canonicalization on local paths. Every entry point (CLI, UI, MCP, daemon) refuses Private origins (loopback, private network, link-local, CGNAT, `localhost`, and any host name that resolves to such an address); set `CITADEL_ALLOW_PRIVATE_ORIGINS=1` to index intranet or `localhost` docs. A local folder never yields content from outside itself: symlinks that lead out of it are skipped. An agent cannot use `manage` to lower a Source's `safety_level` or turn off `render_js` on a `medium`/`high` Source, or to remove a Source above its default posture (web: `medium` without `render_js`; local: `low`); those calls are refused with `policy rejected (<reason code>)`.
 
 To give agents search only, hide and refuse `manage` with `citadel mcp --read-only`, `citadel serve --mcp-read-only`, or `CITADEL_MCP_READ_ONLY=1`.
 
@@ -309,6 +309,10 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux). |
 
 All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the vault data directory.
+
+### Update checks
+
+Interactive CLI commands and the Web UI check GitHub Releases for a newer version at most once every 24 hours, in the background, and show a notice when there is one. Set `CITADEL_NO_UPDATE_CHECK=1` to turn this off; `citadel update` still works.
 
 ## Security
 
