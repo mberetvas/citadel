@@ -5,15 +5,17 @@
 //! redirect anywhere. reqwest connects to an IP-literal host without asking a resolver, so
 //! [`PublicOnlyResolver`] covers host names and the redirect policies cover literals.
 
+use std::fmt;
 use std::io::{Error as IoError, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use spider::website::Website;
 use url::Url;
 
 use super::{WebAccess, SEED_FETCH_TIMEOUT_SECS, USER_AGENT};
+use crate::config::ALLOW_PRIVATE_ORIGINS_ENV;
 use crate::error::{Result, VaultError};
 use crate::sources::origin::{is_private_host, is_private_ip, HostLookup, OriginRoute};
 
@@ -26,6 +28,80 @@ pub(crate) const PROXIED_WARNING: &str =
 /// Redirects Citadel's own client follows for one request.
 const MAX_SEED_REDIRECTS: usize = 5;
 const REDIRECT_REFUSED: &str = "redirect to a private address refused";
+
+/// What a client refused to connect to because it is a private address. The HTTP clients keep
+/// only a generic error text, so the Sync reports this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// A host name with a private address among its answers.
+    Name { host: String, address: IpAddr },
+    /// The scheme, host and port a redirect pointed at. Never its path or query, which can carry
+    /// a token.
+    Redirect { target: String },
+}
+
+impl Refusal {
+    fn redirect(url: &Url) -> Self {
+        let port = url.port().map(|port| format!(":{port}"));
+        Self::Redirect {
+            target: format!(
+                "{}://{}{}",
+                url.scheme(),
+                url.host_str().unwrap_or_default(),
+                port.unwrap_or_default()
+            ),
+        }
+    }
+
+    /// Whether both refuse the same host or redirect target; a name's answers can change.
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Name { host: a, .. }, Self::Name { host: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Name { host, address } => {
+                write!(f, "host '{host}' resolved to a private address ({address})")?;
+            }
+            Self::Redirect { target } => {
+                write!(f, "a redirect pointed at a private address ('{target}')")?;
+            }
+        }
+        // "as a Source origin": the setting never lets a public Origin lead to a private one.
+        write!(
+            f,
+            ", which is a private origin; set {ALLOW_PRIVATE_ORIGINS_ENV}=1 to allow it as a \
+             Source origin"
+        )
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The refusals of one Sync, each host or redirect target once. Clones share the record, so
+/// both clients of every crawl write to the one [`WebAccess`] holds.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Refusals(Arc<Mutex<Vec<Refusal>>>);
+
+impl Refusals {
+    pub(super) fn record(&self, refusal: Refusal) {
+        let mut refusals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !refusals.iter().any(|known| known.same_target(&refusal)) {
+            refusals.push(refusal);
+        }
+    }
+
+    /// Every refusal so far, oldest first.
+    pub(super) fn list(&self) -> Vec<Refusal> {
+        let refusals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        refusals.clone()
+    }
+}
 
 /// Addresses of `host` when all are public; `PermissionDenied` naming the host and the address
 /// otherwise.
@@ -44,7 +120,10 @@ pub(crate) async fn resolve_public(
         None => Ok(addresses),
         Some(ip) => Err(IoError::new(
             ErrorKind::PermissionDenied,
-            format!("host '{host}' resolves to a private address ({ip})"),
+            Refusal::Name {
+                host: host.to_string(),
+                address: *ip,
+            },
         )),
     }
 }
@@ -53,18 +132,28 @@ pub(crate) async fn resolve_public(
 #[derive(Debug, Clone)]
 pub(crate) struct PublicOnlyResolver {
     lookup: Arc<dyn HostLookup>,
+    refusals: Refusals,
 }
 
 impl PublicOnlyResolver {
     fn new(access: &WebAccess) -> Self {
         Self {
             lookup: Arc::clone(&access.lookup),
+            refusals: access.refusals.clone(),
         }
     }
 
     /// The addresses to connect to. Port 0 stands for the port of the request.
     async fn socket_addresses(self, host: String) -> std::io::Result<Vec<SocketAddr>> {
-        let addresses = resolve_public(self.lookup.as_ref(), &host).await?;
+        let addresses = resolve_public(self.lookup.as_ref(), &host)
+            .await
+            .inspect_err(|err| {
+                // Only Citadel's own refusal: a lookup can fail with `PermissionDenied` itself.
+                let cause = err.get_ref().and_then(|cause| cause.downcast_ref());
+                if let Some(refusal) = cause.cloned() {
+                    self.refusals.record(refusal);
+                }
+            })?;
         Ok(addresses
             .into_iter()
             .map(|ip| SocketAddr::new(ip, 0))
@@ -121,11 +210,13 @@ pub(crate) fn seed_client(
     access: &WebAccess,
 ) -> std::result::Result<reqwest::Client, reqwest::Error> {
     let allow_private = access.allows_private_hosts();
+    let refusals = access.refusals.clone();
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > MAX_SEED_REDIRECTS {
             return attempt.error("too many redirects");
         }
         if !allow_private && refuses_redirect_to(attempt.url()) {
+            refusals.record(Refusal::redirect(attempt.url()));
             return attempt.error(REDIRECT_REFUSED);
         }
         attempt.follow()
@@ -173,9 +264,11 @@ pub(crate) fn crawler_client(
             .dns_resolver(Arc::new(PublicOnlyResolver::new(access))),
     };
 
+    let refusals = access.refusals.clone();
     let spider_policy = website.setup_redirect_policy();
     let policy = spider::client::redirect::Policy::custom(move |attempt| {
         if refuses_redirect_to(attempt.url()) {
+            refusals.record(Refusal::redirect(attempt.url()));
             return attempt.error(REDIRECT_REFUSED);
         }
         spider_policy.redirect(attempt)
@@ -197,19 +290,21 @@ mod tests {
     use super::super::{configure_website, WebAccess, WebScope};
     use super::{
         check_proxy_scheme, crawler_client, refuses_redirect_to, resolve_public, seed_client,
-        MAX_SEED_REDIRECTS, REDIRECT_REFUSED,
+        Refusal, Refusals, MAX_SEED_REDIRECTS, REDIRECT_REFUSED,
     };
-    use crate::sources::origin::{MapLookup, OriginRoute};
+    use crate::sources::origin::{HostLookup, LookupFuture, MapLookup, OriginRoute};
 
     fn access(route: OriginRoute) -> WebAccess {
-        WebAccess {
-            route,
-            lookup: Arc::new(MapLookup::new(&[])),
-        }
+        WebAccess::new(route, Arc::new(MapLookup::new(&[])))
     }
 
     fn direct() -> WebAccess {
-        access(OriginRoute::Direct { addresses: vec![] })
+        direct_with(MapLookup::new(&[]))
+    }
+
+    fn direct_with(lookup: impl HostLookup + 'static) -> WebAccess {
+        let route = OriginRoute::Direct { addresses: vec![] };
+        WebAccess::new(route, Arc::new(lookup))
     }
 
     fn proxied(proxy: &str) -> WebAccess {
@@ -381,6 +476,107 @@ mod tests {
                 assert_eq!(targets(&heads), [target, target], "{hop} {access:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_name_refused_many_times_leaves_one_record() {
+        let (addr, heads) = spawn_redirector(&[]).await;
+        let access = direct_with(MapLookup::new(&[("docs.test", &["127.0.0.1"])]));
+        let seed = seed_client(&access).unwrap();
+        let refused = [Refusal::Name {
+            host: "docs.test".to_string(),
+            address: "127.0.0.1".parse().unwrap(),
+        }];
+
+        let url = format!("http://docs.test:{}/llms.txt", addr.port());
+        assert!(seed.get(&url).send().await.is_err());
+        assert_eq!(access.refusals.list(), refused);
+
+        let sitemap = format!("http://docs.test:{}/sitemap.xml", addr.port());
+        assert!(seed.get(sitemap).send().await.is_err());
+        assert!(crawler(&access).get(&url).send().await.is_err());
+        assert_eq!(access.refusals.list(), refused);
+        assert_eq!(targets(&heads), [""; 0]);
+        assert_eq!(
+            refused[0].to_string(),
+            "host 'docs.test' resolved to a private address (127.0.0.1), which is a private \
+             origin; set CITADEL_ALLOW_PRIVATE_ORIGINS=1 to allow it as a Source origin"
+        );
+    }
+
+    #[test]
+    fn a_name_is_recorded_once_even_when_its_answer_changes() {
+        let refusals = Refusals::default();
+        for (host, address) in [
+            ("a.test", "10.0.0.1"),
+            ("a.test", "10.0.0.2"),
+            ("b.test", "10.0.0.1"),
+        ] {
+            refusals.record(Refusal::Name {
+                host: host.to_string(),
+                address: address.parse().unwrap(),
+            });
+        }
+        let list: Vec<String> = refusals.list().iter().map(Refusal::to_string).collect();
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert!(list[0].contains("'a.test'") && list[0].contains("10.0.0.1"));
+        assert!(list[1].contains("'b.test'"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_redirect_is_recorded_without_its_path_query_or_userinfo() {
+        let hop = "http://user:pw@100.64.0.1:8080/callback?token=s3cret#part";
+        let (addr, _) = spawn_redirector(&[("/a", hop)]).await;
+        let url = format!("http://{addr}/a");
+        let refused = [Refusal::Redirect {
+            target: "http://100.64.0.1:8080".to_string(),
+        }];
+
+        let by_seed = direct();
+        assert!(seed_client(&by_seed)
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .is_err());
+        assert_eq!(by_seed.refusals.list(), refused);
+
+        let by_crawler = direct();
+        assert!(crawler(&by_crawler).get(&url).send().await.is_err());
+        assert_eq!(by_crawler.refusals.list(), refused);
+        assert_eq!(
+            refused[0].to_string(),
+            "a redirect pointed at a private address ('http://100.64.0.1:8080'), which is a \
+             private origin; set CITADEL_ALLOW_PRIVATE_ORIGINS=1 to allow it as a Source origin"
+        );
+    }
+
+    /// A lookup the operating system refuses, with the error kind Citadel's own refusal has.
+    #[derive(Debug)]
+    struct DeniedLookup;
+
+    impl HostLookup for DeniedLookup {
+        fn lookup<'a>(&'a self, _host: &'a str) -> LookupFuture<'a> {
+            let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+            Box::pin(std::future::ready(Err(denied)))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_or_an_allowed_private_hop_leaves_no_record() {
+        for access in [direct(), direct_with(DeniedLookup)] {
+            let url = "http://nowhere.test/";
+            let seed = seed_client(&access).unwrap();
+            assert!(seed.get(url).send().await.is_err());
+            assert!(crawler(&access).get(url).send().await.is_err());
+            assert_eq!(access.refusals.list(), []);
+        }
+
+        let (addr, _) = spawn_redirector(&[("/a", "/b")]).await;
+        let private = WebAccess::private();
+        let client = seed_client(&private).unwrap();
+        assert!(client.get(format!("http://{addr}/a")).send().await.is_ok());
+        assert_eq!(private.refusals.list(), []);
     }
 
     #[tokio::test]

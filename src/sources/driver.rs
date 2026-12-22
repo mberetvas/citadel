@@ -51,10 +51,8 @@ impl SyncDriver for OriginDriver {
                     .await
                 }
                 SourceKind::Web => {
-                    let access = WebAccess {
-                        route: gate.check(&source.origin, GateMoment::Sync).await?,
-                        lookup: Arc::clone(&gate.lookup),
-                    };
+                    let route = gate.check(&source.origin, GateMoment::Sync).await?;
+                    let access = WebAccess::new(route, Arc::clone(&gate.lookup));
                     web::collect(&source, prune, &access).await
                 }
             }

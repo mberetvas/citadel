@@ -740,16 +740,27 @@ pub(crate) struct WebAccess {
     pub(crate) route: OriginRoute,
     /// Resolves host names when the clients connect.
     pub(crate) lookup: Arc<dyn HostLookup>,
+    /// What the clients refused to connect to, for [`collect`] to report.
+    refusals: connect::Refusals,
 }
 
 impl WebAccess {
+    /// Access for one Sync, with an empty record of refusals.
+    pub(crate) fn new(route: OriginRoute, lookup: Arc<dyn HostLookup>) -> Self {
+        Self {
+            route,
+            lookup,
+            refusals: connect::Refusals::default(),
+        }
+    }
+
     /// Access to a loopback fixture server.
     #[cfg(test)]
     pub(crate) fn private() -> Self {
-        Self {
-            route: OriginRoute::Private,
-            lookup: Arc::new(crate::sources::origin::SystemLookup),
-        }
+        Self::new(
+            OriginRoute::Private,
+            Arc::new(crate::sources::origin::SystemLookup),
+        )
     }
 
     /// Whether the Origin is a Private origin the vault allows, so redirects may stay on
@@ -771,7 +782,7 @@ pub(crate) async fn collect(
 ) -> Result<SyncPages> {
     let (origin, scope) = web_origin_and_scope(source)?;
     let (result, acc) = collect_with_accounting(source, prune, &origin, &scope, access).await;
-    let mut pages = match result {
+    let mut pages = match report_refusals(&source.name, &access.refusals, result) {
         Ok(pages) => pages,
         Err(err) => {
             log_web_sync_summary(source, false, &acc);
@@ -780,6 +791,36 @@ pub(crate) async fn collect(
     };
     pages.on_written = Some(log_after_write(source.clone(), acc));
     Ok(pages)
+}
+
+/// Report what the Sync's clients refused to connect to: one log line each, and one warning each
+/// when the crawl succeeded. A failed crawl has no warnings, so its error gets the first refusal
+/// and how many more the log has.
+fn report_refusals(
+    source_name: &str,
+    refusals: &connect::Refusals,
+    result: Result<SyncPages>,
+) -> Result<SyncPages> {
+    let refusals = refusals.list();
+    for refusal in &refusals {
+        tracing::warn!(source = %source_name, "{refusal}");
+    }
+    match (result, refusals.as_slice()) {
+        (Ok(mut pages), _) => {
+            pages
+                .warnings
+                .extend(refusals.iter().map(ToString::to_string));
+            Ok(pages)
+        }
+        (Err(VaultError::Other(cause)), [first, more @ ..]) => {
+            let more = match more.len() {
+                0 => String::new(),
+                count => format!(" ({count} more refused, see the log)"),
+            };
+            Err(VaultError::Other(format!("{cause}; {first}{more}")))
+        }
+        (result, _) => result,
+    }
 }
 
 /// The `on_written` hook of a web Sync: log its `web_sync_summary` line, with `ok` and
@@ -1992,6 +2033,9 @@ mod tests {
             agent,
         ));
         match entry {
+            Some((status, _, target)) if status.is_redirection() => {
+                (status, [(header::LOCATION, target)]).into_response()
+            }
             Some((status, content_type, body)) => (
                 status,
                 [
@@ -2918,11 +2962,7 @@ doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
     /// fixture; the returned lookup tells what was looked up.
     fn rebound_access(route: OriginRoute) -> (WebAccess, MapLookup) {
         let lookup = MapLookup::new(&[("docs.test", &["127.0.0.1"])]);
-        let access = WebAccess {
-            route,
-            lookup: Arc::new(lookup.clone()),
-        };
-        (access, lookup)
+        (WebAccess::new(route, Arc::new(lookup.clone())), lookup)
     }
 
     fn proxied(proxy: &str) -> OriginRoute {
@@ -2988,6 +3028,109 @@ doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
             "spider must use the client it was handed"
         );
         assert!(!pages.iter().any(|page| page.status_code.is_success()));
+    }
+
+    /// Collect the docs fixture as the Origin `http://docs.test:<port>/docs/` on a direct route,
+    /// with `lookup` as the resolver; also returns what the fixture was asked for.
+    async fn collect_by_name(lookup: MapLookup) -> (crate::error::Result<SyncPages>, Vec<String>) {
+        let state = docs_fixture();
+        let site = add_unsynced_docs_source(&state, AddSourceParams::default()).await;
+        let mut source = site.source.clone();
+        source.origin = format!("http://docs.test:{}/docs/", site.addr.port());
+        let route = OriginRoute::Direct { addresses: vec![] };
+        let access = WebAccess::new(route, Arc::new(lookup));
+        let result = super::collect(&source, false, &access).await;
+        site.server.abort();
+        (result, requested(&state))
+    }
+
+    #[tokio::test]
+    async fn a_sync_refused_when_it_connects_says_so_in_its_error() {
+        let (result, requested) =
+            collect_by_name(MapLookup::new(&[("docs.test", &["127.0.0.1"])])).await;
+        assert_eq!(requested, [""; 0]);
+        let Err(err) = result else {
+            panic!("a Sync that reached nothing fails");
+        };
+        let err = err.to_string();
+        let refusal = "host 'docs.test' resolved to a private address (127.0.0.1), which is a \
+                       private origin; set CITADEL_ALLOW_PRIVATE_ORIGINS=1 to allow it";
+        assert_eq!(err.matches(refusal).count(), 1, "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_sync_whose_origin_does_not_resolve_reports_no_private_address() {
+        let (result, requested) = collect_by_name(MapLookup::new(&[])).await;
+        assert_eq!(requested, [""; 0]);
+        let Err(err) = result else {
+            panic!("a Sync that reached nothing fails");
+        };
+        assert!(!err.to_string().contains("private"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_sync_names_its_first_refusal_and_counts_the_others() {
+        let refusals = connect::Refusals::default();
+        let failed = || Err(crate::error::VaultError::Other("HTTP 525".to_string()));
+        let report = |result| match super::report_refusals("docs", &refusals, result) {
+            Ok(_) => panic!("a failed Sync stays failed"),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(report(failed()), "HTTP 525");
+        for host in ["a.test", "b.test", "c.test"] {
+            refusals.record(connect::Refusal::Name {
+                host: host.to_string(),
+                address: "10.0.0.1".parse().expect("ip"),
+            });
+        }
+        assert_eq!(
+            report(failed()),
+            "HTTP 525; host 'a.test' resolved to a private address (10.0.0.1), which is a private \
+             origin; set CITADEL_ALLOW_PRIVATE_ORIGINS=1 to allow it as a Source origin (2 more \
+             refused, see the log)"
+        );
+    }
+
+    /// Both clients meet the same refused redirect, and the Sync still stores a page.
+    #[tokio::test]
+    async fn a_refused_redirect_becomes_one_warning_without_its_path_or_query() {
+        let state = docs_fixture();
+        state.set_html(
+            "/docs/",
+            StatusCode::OK,
+            &raw_page("Docs", &["/docs/moved"]),
+        );
+        for path in ["/llms.txt", "/docs/moved"] {
+            let target = "http://100.64.0.1:8080/callback?token=s3cret";
+            state.set_text(path, StatusCode::FOUND, target);
+        }
+        let site = add_unsynced_docs_source(&state, AddSourceParams::default()).await;
+        let access = WebAccess::new(
+            OriginRoute::Direct { addresses: vec![] },
+            Arc::new(MapLookup::new(&[])),
+        );
+        let result = super::collect(&site.source, false, &access).await;
+        site.server.abort();
+
+        let requested = requested(&state);
+        for path in ["/llms.txt", "/docs/moved"] {
+            assert!(requested.iter().any(|r| r == path), "{requested:?}");
+        }
+        let pages = result.expect("collect");
+        let warning = "a redirect pointed at a private address ('http://100.64.0.1:8080'), which \
+                       is a private origin; set CITADEL_ALLOW_PRIVATE_ORIGINS=1 to allow it as a \
+                       Source origin";
+        assert_eq!(pages.warnings, [warning]);
+        let failures: Vec<&str> = pages
+            .outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                PageIngestOutcome::Failed { error_message, .. } => Some(error_message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(!failures[0].contains("s3cret"), "{failures:?}");
     }
 
     #[tokio::test]
