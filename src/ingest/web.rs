@@ -1301,6 +1301,20 @@ impl DocumentStamp {
         }
         Some([&html[..range.start], &html[range.end..]].concat())
     }
+
+    /// The document of a page Chrome rendered, without its stamp, or `None` when the document
+    /// does not belong to the page's own origin.
+    fn own_document(&self, page: &Page) -> Option<Vec<u8>> {
+        self.check(page.get_html_bytes_u8(), &effective_url(page)?)
+    }
+
+    /// Whether the crawler may follow the links of `page`. Asked while the crawl runs, where
+    /// [`check_rendered_documents`] comes too late: a link of another document would already be
+    /// requested from the Origin and stored as a page. Only a page read from Chrome has a
+    /// transfer size; one fetched over plain HTTP carries no stamp.
+    fn allows_links_of(&self, page: &Page) -> bool {
+        page.bytes_transferred.is_none() || self.own_document(page).is_some()
+    }
 }
 
 /// The value of [`STAMP_ATTR`] on the first element of `html`, and the bytes to cut to remove the
@@ -1342,8 +1356,7 @@ fn check_rendered_documents(pages: &mut [Page], stamp: &DocumentStamp) {
         return;
     }
     for page in pages.iter_mut().filter(|page| fetched_ok(page)) {
-        let checked =
-            effective_url(page).and_then(|url| stamp.check(page.get_html_bytes_u8(), &url));
+        let checked = stamp.own_document(page);
         if checked.is_none() {
             page.error_status = Some(NAVIGATED_AWAY.to_string());
         }
@@ -1380,10 +1393,15 @@ async fn run_website_crawl(
     };
 
     let rendered = renders_pages(render_js);
-    let stamp = DocumentStamp::new();
+    let stamp = Arc::new(DocumentStamp::new());
     if rendered {
         let script = ("/".to_string(), stamp.script());
         website.with_execution_scripts(Some([script].into_iter().collect()));
+        // spider still delivers a page whose links it may not follow.
+        let link_stamp = Arc::clone(&stamp);
+        website.with_on_should_crawl_callback_closure(Some(move |page: &Page| {
+            link_stamp.allows_links_of(page)
+        }));
     }
 
     // The collector keeps pages here, not in its return value, so a stalled crawl's pages
@@ -3907,18 +3925,34 @@ setTimeout(function () {{
     }
 
     /// The page waits for the markers Citadel's script writes, then leaves for another server:
-    /// after spider settled the page's final URL, before it reads the document.
+    /// after spider settled the page's final URL, before it reads the document. Neither that
+    /// document nor the pages it links to may be crawled, whether the page is the first of the
+    /// crawl or found through a link (spider handles the two in different code).
     #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn render_js_never_stores_a_document_the_page_navigated_to() {
-        const ROUNDS: usize = 8;
+    async fn render_js_never_stores_or_follows_a_document_the_page_navigated_to() {
         let _chrome = chrome_slots(1).await;
+        navigate_away_from("/docs/", 8).await;
+        navigate_away_from("/docs/linked", 2).await;
+    }
+
+    /// Sync a site whose page at `path` navigates to a private server, for at least `min_rounds`
+    /// rounds and until one round read that server's document and refused it.
+    #[cfg(feature = "chrome")]
+    async fn navigate_away_from(path: &str, min_rounds: usize) {
+        // The navigation wins its race in most rounds on an idle machine. Even if a loaded one
+        // brings that down to one round in four, 40 losses in a row happen once in 100,000 runs.
+        const MAX_ROUNDS: usize = 40;
         let private = FixtureState::default();
-        private.set_html("/", StatusCode::OK, &raw_page("privatetoken", &[]));
+        let links = ["/docs/leakedpath?t=secret", "leakedrel"];
+        private.set_html("/", StatusCode::OK, &raw_page("privatetoken", &links));
         let (private_addr, private_server) = spawn_fixture_server(private.clone()).await;
         let state = FixtureState::default();
+        state.set_html("/docs/", StatusCode::OK, &raw_page("indextoken", &[path]));
+        // Served, so that a followed link would end as a stored page.
+        state.set_html("/docs/leakedpath", StatusCode::OK, &raw_page("Leak", &[]));
         state.set_html(
-            "/docs/",
+            path,
             StatusCode::OK,
             &format!(
                 r#"<html><head><title>Host</title></head><body><main><h1>Host</h1>
@@ -3934,57 +3968,86 @@ new MutationObserver(function () {{
         );
         let params = AddSourceParams {
             render_js: true,
-            max_pages: Some(1),
+            max_pages: Some(10),
             ..Default::default()
         };
         let site = add_unsynced_docs_source(&state, params).await;
+        let page_uri = format!("http://{}{path}", site.addr);
 
-        let (mut leaked, mut refused, mut unread) = (0, 0, 0);
-        for round in 0..ROUNDS {
+        let (mut rounds, mut stored, mut refused, mut unread) = (0, 0, 0, 0);
+        let mut leaked_uris = Vec::new();
+        while rounds < min_rounds || (refused == 0 && rounds < MAX_ROUNDS) {
+            rounds += 1;
             let pages = super::collect(&site.source, false, &WebAccess::private())
                 .await
                 .expect("collect");
-            match pages.outcomes.as_slice() {
-                [PageIngestOutcome::Ready { doc, .. }]
-                    if doc.content_md.contains("privatetoken") =>
-                {
-                    leaked += 1;
+            let mut seen = false;
+            for outcome in &pages.outcomes {
+                let (PageIngestOutcome::Ready { uri, .. }
+                | PageIngestOutcome::Failed { uri, .. }
+                | PageIngestOutcome::Retired { uri }
+                | PageIngestOutcome::Escaped { uri }) = outcome;
+                if *uri != page_uri {
+                    if uri.contains("leaked") {
+                        leaked_uris.push(uri.clone());
+                    }
+                    continue;
                 }
-                // Read before the navigation took hold.
-                [PageIngestOutcome::Ready { doc, .. }] => {
-                    assert!(doc.content_md.contains("origintoken"), "round {round}");
-                    assert_eq!(pages.warnings, [""; 0], "round {round}");
+                seen = true;
+                match outcome {
+                    PageIngestOutcome::Ready { doc, .. }
+                        if doc.content_md.contains("privatetoken") =>
+                    {
+                        stored += 1;
+                    }
+                    // Read before the navigation took hold.
+                    PageIngestOutcome::Ready { doc, .. } => {
+                        assert!(doc.content_md.contains("origintoken"), "round {rounds}");
+                        assert_eq!(pages.warnings, [""; 0], "round {rounds}");
+                    }
+                    // The read hit the navigation itself and got no document at all.
+                    PageIngestOutcome::Failed { error_message, .. }
+                        if error_message == "HTTP 504 Gateway Timeout" =>
+                    {
+                        unread += 1;
+                    }
+                    PageIngestOutcome::Failed { error_message, .. } => {
+                        refused += 1;
+                        assert_eq!(
+                            error_message,
+                            "HTTP 200: the page navigated to another document while it was being \
+                             read; any earlier copy was kept"
+                        );
+                        let [warning] = pages.warnings.as_slice() else {
+                            panic!("round {rounds}: one warning, got {:?}", pages.warnings);
+                        };
+                        assert!(warning.contains(&page_uri), "{warning}");
+                        assert!(!warning.contains(&private_addr.to_string()), "{warning}");
+                    }
+                    _ => panic!("round {rounds}: {uri} was neither stored nor failed"),
                 }
-                // The read hit the navigation itself and got no document at all.
-                [PageIngestOutcome::Failed { error_message, .. }]
-                    if error_message == "HTTP 504 Gateway Timeout" =>
-                {
-                    unread += 1;
-                }
-                [PageIngestOutcome::Failed { error_message, .. }] => {
-                    refused += 1;
-                    assert_eq!(
-                        error_message,
-                        "HTTP 200: the page navigated to another document while it was being \
-                         read; any earlier copy was kept"
-                    );
-                    let [warning] = pages.warnings.as_slice() else {
-                        panic!("round {round}: one warning, got {:?}", pages.warnings);
-                    };
-                    assert!(warning.contains(&site.source.origin), "{warning}");
-                    assert!(!warning.contains(&private_addr.to_string()), "{warning}");
-                }
-                other => panic!("round {round}: one result, got {}", other.len()),
             }
+            assert!(seen, "round {rounds}: no result for {page_uri}");
         }
         site.server.abort();
         private_server.abort();
 
-        assert_eq!(
-            leaked, 0,
-            "leaked in {leaked} of {ROUNDS} rounds ({refused} refused, {unread} unread)"
+        let tally =
+            format!("{path}: {rounds} rounds, {stored} stored, {refused} refused, {unread} unread");
+        let mut leaked_requests = requested(&state);
+        leaked_requests.retain(|uri| uri.contains("leaked"));
+        assert_eq!(stored, 0, "the other document was stored ({tally})");
+        assert!(
+            leaked_requests.is_empty() && leaked_uris.is_empty(),
+            "links of the other document were followed ({tally}): {} requests {leaked_requests:?}, \
+             {} URIs {leaked_uris:?}",
+            leaked_requests.len(),
+            leaked_uris.len()
         );
-        assert!(refused > 0, "no other document was read in {ROUNDS} rounds");
+        assert!(
+            refused > 0,
+            "no round read the other document, so nothing was tested ({tally})"
+        );
         assert!(!requested(&private).is_empty());
     }
 
