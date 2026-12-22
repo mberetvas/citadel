@@ -8,11 +8,13 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use super::blocking;
-use super::origin::check_private_origin;
+use super::origin::{GateMoment, OriginGate};
 use crate::error::Result;
 use crate::ingest::persist::SyncPages;
+use crate::ingest::web::WebAccess;
 use crate::ingest::{local, web, SourceKind, SourceRecord};
 
 /// A driver's collection of one Source's pages, in flight.
@@ -24,15 +26,15 @@ pub(crate) trait SyncDriver: Debug + Send + Sync {
 }
 
 /// The folder walk for local Sources and the web crawl for web Sources. A web Origin is
-/// checked against the Private-origin rule before every crawl.
+/// checked by the [`OriginGate`] before every crawl.
 #[derive(Debug)]
 pub(crate) struct OriginDriver {
-    pub(crate) allow_private_origins: bool,
+    pub(crate) gate: Arc<OriginGate>,
 }
 
 impl SyncDriver for OriginDriver {
     fn collect(&self, source: SourceRecord, prune: bool) -> Collecting {
-        let allow_private_origins = self.allow_private_origins;
+        let gate = Arc::clone(&self.gate);
         Box::pin(async move {
             match source.kind {
                 SourceKind::Local => {
@@ -49,8 +51,9 @@ impl SyncDriver for OriginDriver {
                     .await
                 }
                 SourceKind::Web => {
-                    check_private_origin(&source.origin, allow_private_origins)?;
-                    web::collect(&source, prune).await
+                    let route = gate.check(&source.origin, GateMoment::Sync).await?;
+                    let access = WebAccess::new(route, Arc::clone(&gate.lookup));
+                    web::collect(&source, prune, &access).await
                 }
             }
         })

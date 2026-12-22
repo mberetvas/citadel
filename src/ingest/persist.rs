@@ -76,6 +76,10 @@ pub(crate) enum PageIngestOutcome {
     /// retired (stale, or deleted with `--prune`) whatever the missing-page policy, since the
     /// Sync did see it; no row is inserted for it.
     Retired { uri: String },
+    /// A symlink that leaves the local Source's root. The page stored at this URI and every
+    /// page under `uri/` hold content from outside the Source, so they are deleted whatever
+    /// the missing-page policy; no row is inserted.
+    Escaped { uri: String },
 }
 
 /// Called once a Sync's pages were written (`true`) or failed to write (`false`), with how
@@ -202,6 +206,9 @@ pub(crate) fn write_pages(
     for outcome in outcomes {
         match outcome {
             PageIngestOutcome::Retired { uri } => retired.push(uri),
+            PageIngestOutcome::Escaped { uri } => {
+                summary.pruned += delete_escaped_pages(tx, source_id, &uri)?;
+            }
             PageIngestOutcome::Failed {
                 uri,
                 http_status,
@@ -754,6 +761,17 @@ fn retire_visited_pages(
     Ok(())
 }
 
+/// Delete the page stored at `uri` and every page under `uri/`, returning how many there were.
+fn delete_escaped_pages(tx: &Transaction<'_>, source_id: i64, uri: &str) -> Result<usize> {
+    let deleted = tx.execute(
+        "DELETE FROM pages
+         WHERE source_id = ?1
+           AND (uri = ?2 OR substr(uri, 1, length(?2) + 1) = ?2 || '/')",
+        params![source_id, uri],
+    )?;
+    Ok(deleted)
+}
+
 /// Delete a page that is no longer at its Origin (`prune`), or mark an active or error page
 /// stale.
 fn retire_page(
@@ -1202,6 +1220,66 @@ mod tests {
             .section_ids_and_text("p")
             .iter()
             .all(|(_, text)| !text.contains("obey")));
+    }
+
+    #[test]
+    fn an_escaped_uri_deletes_its_page_and_everything_under_it() {
+        let low = SafetyLevel::Low;
+        let mut local = vault(SourceKind::Local);
+        let uris = [
+            "ext",
+            "ext/a.md",
+            "ext/sub/b.md",
+            "ext-other/c.md",
+            "ext.md",
+        ];
+        for body in ["First.\n", "Second.\n"] {
+            let outcomes = uris.iter().map(|uri| ready(uri, body, "Page", low));
+            local.write(low, outcomes.collect());
+        }
+        // Another Source's page under the same URI is not this Sync's to delete.
+        local
+            .conn
+            .execute_batch(
+                "INSERT INTO sources (id, name, kind, origin) VALUES (2, 'o', 'local', '/o');
+                 INSERT INTO pages (source_id, uri, title, content_md, content_hash)
+                 VALUES (2, 'ext/a.md', 'Other', 'Other.', 'h');",
+            )
+            .expect("second source");
+
+        // `write` runs under `MissingPagePolicy::Preserve`: only the escape deletes here.
+        let summary = local.write(
+            low,
+            vec![PageIngestOutcome::Escaped {
+                uri: "ext".to_string(),
+            }],
+        );
+
+        assert_eq!((summary.pruned, summary.pages_stale), (3, 0));
+        let count = |sql: &str| -> i64 {
+            local
+                .conn
+                .query_row(sql, [], |r| r.get(0))
+                .expect("count rows")
+        };
+        let kept: String = local
+            .conn
+            .query_row(
+                "SELECT group_concat(uri, ' ') FROM
+                     (SELECT uri FROM pages WHERE source_id = 1 ORDER BY uri)",
+                [],
+                |r| r.get(0),
+            )
+            .expect("kept uris");
+        assert_eq!(kept, "ext-other/c.md ext.md");
+        assert_eq!(count("SELECT COUNT(*) FROM pages WHERE source_id = 2"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM sections"), 2);
+        assert_eq!(count("SELECT COUNT(*) FROM page_revisions"), 2);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM sections_fts WHERE sections_fts MATCH 'Second'"),
+            2
+        );
+        assert_eq!(local.fts_title_hits("Page"), 2);
     }
 
     /// A page stamped `high` by an older sanitizer, whose kept content holds an image `high`

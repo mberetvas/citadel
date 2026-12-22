@@ -15,7 +15,7 @@ The URL or canonical folder path that identifies a Source; unique across the vau
 _Avoid_: root, base URL, seed
 
 **Private origin**:
-An Origin that points at loopback, private-network, link-local or local hostnames; refused unless the vault allows private origins.
+An Origin that points at a loopback, private-network, link-local or other non-public address, or at a local hostname, either in its URL or through what its host name resolves to; refused unless the vault allows private origins.
 _Avoid_: internal URL, SSRF target
 
 **Source lifecycle**:

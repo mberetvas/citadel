@@ -15,7 +15,7 @@ Local knowledge vault and MCP server for web documentation sites and local Markd
 
 - **Unified ingestion:** Crawl `http(s)://` docs sites (`spider`, `sitemap.xml`, `llms.txt`, optional headless Chromium) and watch local Markdown folders with incremental SHA-256 diffing and `stale`/`error` tracking.
 - **SQLite + FTS5 search:** Single-file WAL database with heading-level sections (`H1`–`H3`), breadcrumbs, FTS5 tables (`pages_fts`, `sections_fts`), and query views (`v_sources`, `v_recent_changes`).
-- **Hardened 2-tool MCP server:** Exposes `query` (strictly read-only SQLite authorizer, 5s timeout, row/byte caps) and `manage` (Private-origin-guarded URL and canonicalized path validation) over Streamable HTTP (`/mcp`) or `stdio`. `query` results carry an untrusted-data notice, and `manage` can never lower a Source's safety level.
+- **Hardened 2-tool MCP server:** Exposes `query` (strictly read-only SQLite authorizer, 5s timeout, row/byte caps) and `manage` (Private-origin check on the URL and on what its name resolves to, canonicalized path validation) over Streamable HTTP (`/mcp`) or `stdio`. `query` results carry an untrusted-data notice, and `manage` can never lower a Source's safety level.
 - **LLM-safe content:** Every Sync sanitizes content before storing it, stripping hidden HTML, invisible Unicode, ANSI escapes, `javascript:` links and image-exfiltration URLs according to the Source's safety level: `none` < `low` (local default) < `medium` (web default) < `high`; `citadel inspect` shows what a level strips. Details: [Docs/NewFeatures/llm-safe-markdown.md](Docs/NewFeatures/llm-safe-markdown.md).
 - **Self-contained runtime:** Single Rust binary with bundled SQLite and `rust-embed` offline Web UI (Sources, Knowledge Browser, Changes & Health, SQL Explorer).
 
@@ -86,7 +86,7 @@ cargo install --git https://github.com/mberetvas/citadel --locked
 cargo install --git https://github.com/mberetvas/citadel --locked --no-default-features
 ```
 
-The default build includes the `chrome` feature, so Sources added with `--render-js` can crawl sites whose navigation is built by JavaScript. Those crawls need Google Chrome or Chromium installed (or `CHROME_URL` pointing at a running instance); Citadel launches a private headless browser only while such a crawl runs, so other Sources and the idle daemon never start one. On Linux, see [Troubleshooting `render_js` on Linux](#troubleshooting-render_js-on-linux) if those Syncs fail with `No usable sandbox!`.
+The default build includes the `chrome` feature, so Sources added with `--render-js` can crawl sites whose navigation is built by JavaScript. Those crawls need Google Chrome or Chromium installed (or `CHROME_URL` pointing at a running instance, with [less protection](#security)); Citadel launches a private headless browser only while such a crawl runs, so other Sources and the idle daemon never start one. On Linux, see [Troubleshooting `render_js` on Linux](#troubleshooting-render_js-on-linux) if those Syncs fail with `No usable sandbox!`.
 
 This builds the `main` branch; add `--tag <tag>` or `--branch <name>` to pin another ref, and re-run with `--force` to upgrade. Ensure `~/.cargo/bin` is on your `$PATH`, then verify and optionally register the background service:
 
@@ -114,6 +114,22 @@ tar xzf citadel-$V-$T.tar.gz && install -m 755 citadel ~/.local/bin/
 ```
 
 Make sure `~/.local/bin` is on your `$PATH` (on macOS it is not by default: add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`). After that, `citadel update` keeps it current. On macOS, a binary downloaded through a **browser** is quarantined by Gatekeeper (the release is not notarized); clear it once with `xattr -d com.apple.quarantine citadel`. Downloads via `curl`, `cargo install`, and `citadel update` are not affected.
+
+### Upgrading to 0.10.0
+
+This release hardens the defaults, so some setups need a change:
+
+- **`citadel serve` listens on `127.0.0.1:4317`**, no longer on every interface. To reach it from another machine, use an SSH tunnel or a reverse proxy (see [Security](#security)); `--bind` and `CITADEL_BIND` still work.
+- **Every request needs a loopback Host**, reads included. Opening the Web UI or `/mcp` under another host name answers `403`, and so does any request with a non-loopback `Origin` header.
+- **Sources whose host name resolves to a private address** now fail their Sync. Set `CITADEL_ALLOW_PRIVATE_ORIGINS=1` if you want them. An IPv6 address that embeds an IPv4 one (NAT64, 6to4) is judged by that IPv4 address.
+- **Redirects to a private address**, CGNAT and multicast included, are refused by Citadel's HTTP clients and reported on the Sync.
+- **Symlinks that lead out of a local folder** are no longer followed. Pages indexed through one are deleted at the next Sync, also without `--prune`. The link must still be there. If you already removed it, run the Sync with `--prune`. The content stays until a Sync runs, so run `citadel sync --all` after upgrading.
+- **A proxy set only in the macOS or Windows system settings is no longer used** for public Origins. Set `HTTPS_PROXY` / `HTTP_PROXY`, [for the daemon too](#proxies). A `socks*://` proxy fails the Sync. Each Sync through a proxy warns that Citadel cannot check what names resolve to.
+- **`render_js`:**
+  - The Chrome that Citadel launches uses the same proxy as the rest of the Sync. A proxy URL with credentials cannot be used: that Sync fails.
+  - Each Sync of a public Origin through `CHROME_URL` warns that Citadel cannot protect that browser.
+  - A page that navigates to another document while it is read is marked as failed and keeps its earlier content.
+  - An Origin with a comma in its host name fails the Sync when Citadel launches Chrome without a proxy.
 
 ### Upgrading to 0.9.0
 
@@ -146,6 +162,8 @@ BOOKS_DIR=/path/to/your/markdown make run
 ```
 
 Open the embedded Web UI at **http://127.0.0.1:4317**.
+
+`make run` publishes the port on `127.0.0.1` only. If you write your own `docker run`, do the same (`-p 127.0.0.1:4317:4317`) and do not use host networking: the server has no authentication, and inside a container it cannot warn you that it is exposed.
 
 Useful `Makefile` targets:
 
@@ -187,7 +205,7 @@ In the container, run the same commands through `make exec`, for example `make e
 `citadel` exposes two MCP tools:
 
 - **`query`**: Execute a single read-only SQLite/FTS5 `SELECT` statement against the vault (`v_sources`, `pages`, `sections`, `pages_fts`, `sections_fts`, `v_recent_changes`) with `SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, authorizer allowlist, 5-second timeout, and row/byte caps.
-- **`manage`**: Register, update, sync, or remove sources (`add`, `update`, `sync`, `remove`) with directory canonicalization on local paths. Every entry point (CLI, UI, MCP, daemon) refuses Private origins (loopback, private network, link-local, CGNAT, `localhost`); set `CITADEL_ALLOW_PRIVATE_ORIGINS=1` to index intranet or `localhost` docs. An agent cannot use `manage` to lower a Source's `safety_level` or turn off `render_js` on a `medium`/`high` Source; those changes are refused with `policy rejected (<reason code>)`.
+- **`manage`**: Register, update, sync, or remove sources (`add`, `update`, `sync`, `remove`) with directory canonicalization on local paths. Every entry point (CLI, UI, MCP, daemon) refuses Private origins (loopback, private network, link-local, CGNAT, `localhost`, and any host name that resolves to such an address); set `CITADEL_ALLOW_PRIVATE_ORIGINS=1` to index intranet or `localhost` docs. A local folder never yields content from outside itself: symlinks that lead out of it are skipped. An agent cannot use `manage` to lower a Source's `safety_level` or turn off `render_js` on a `medium`/`high` Source; those changes are refused with `policy rejected (<reason code>)`.
 
 To give agents search only, hide and refuse `manage` with `citadel mcp --read-only`, `citadel serve --mcp-read-only`, or `CITADEL_MCP_READ_ONLY=1`.
 
@@ -282,7 +300,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
 | `citadel ui [--port PORT] [--no-open]` | Launch the embedded local Web UI server on `127.0.0.1` (default port 4317; falls back to a free port if 4317 is taken). |
-| `citadel serve [--bind ADDR] [--mcp-read-only]` | Run the all-in-one server (daemon + Web UI + MCP Streamable HTTP on `/mcp`); default bind `0.0.0.0:4317` (also respects `CITADEL_BIND`). |
+| `citadel serve [--bind ADDR] [--mcp-read-only]` | Run the all-in-one server (daemon + Web UI + MCP Streamable HTTP on `/mcp`); default bind `127.0.0.1:4317` (also respects `CITADEL_BIND`). No authentication: see [Security](#security) before you bind anything else. |
 | `citadel mcp [--read-only]` | Run the MCP server over `stdio` (newline-delimited JSON-RPC 2.0); `--read-only` hides and refuses `manage`. |
 | `citadel daemon <start [--foreground]\|stop\|status\|install\|uninstall>` | Manage the background scheduler/watcher and OS service registration. |
 | `citadel doctor [--json]` | Read-only health report: versions, what is running, and where the skill and MCP entry are set up. Exits 1 if a check fails. |
@@ -292,12 +310,31 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 
 All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the vault data directory.
 
+## Security
+
+**The server.** `citadel ui` and `citadel serve` have no authentication. They listen on `127.0.0.1` and refuse every request, reads included, whose `Host` (or `Origin`, when the browser sends one) is not loopback. If you bind `serve` to another address outside a container, it logs a warning that it is reachable from the network. For remote use, keep the default bind and take one of these:
+
+- an SSH tunnel: `ssh -L 4317:127.0.0.1:4317 your-host`, then open http://127.0.0.1:4317;
+- a reverse proxy that authenticates users, sends a loopback `Host`, and drops or rewrites the browser's `Origin`.
+
+**Private addresses.** Citadel checks what a web Source's host name resolves to when you add it, before every Sync, and again when its HTTP clients connect, redirects included. For `render_js` Sources, the Chrome that Citadel launches is pinned to the checked address, and a page is stored only when it was read from its own origin. Chrome does follow a rendered page's redirect to a private address, but Citadel drops that page and stores nothing of the target. What this does not cover:
+
+- a browser you provide through `CHROME_URL`: only the check before the Sync applies (behind a proxy, only the check of the URL's text);
+- a Source reached through an HTTP proxy: the proxy resolves names, so only the URL's text is checked. The Chrome that Citadel launches uses the same proxy;
+- scripts on a rendered page, as in any browser: they can send blind requests to other hosts, and read a private service that itself allows cross-origin reads.
+
+The first two log a warning on every Sync. The full list is in [Docs/SPEC.md](Docs/SPEC.md), section 4.1.
+
+### Proxies
+
+To crawl public sites through a proxy, set `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` to an `http://` or `https://` proxy, and list hosts to reach directly in `NO_PROXY`. A proxy set only in the operating system is not used, and `socks*://` proxies are not supported. A proxy URL with credentials works for static crawls but not for `render_js`: Citadel would have to put them on Chrome's command line, where other local processes can read them. For those Sources, use a proxy without credentials, or a browser at `CHROME_URL` that is set up for the proxy. The background daemon does not inherit your shell's environment, so give its service the variables too: on Linux with `systemctl --user edit citadel`, as shown [below](#troubleshooting-render_js-on-linux); on macOS with `launchctl setenv HTTPS_PROXY <url>`, then `citadel daemon stop && citadel daemon start` (repeat after a reboot).
+
 ## Troubleshooting `render_js` on Linux
 
 Natively, Citadel keeps Chrome's sandbox on. On Ubuntu 23.10+ (and other distros that restrict unprivileged user namespaces through AppArmor), a Chrome or Chromium without its own AppArmor profile cannot start that sandbox, so every `render_js` Sync fails with `No usable sandbox!`. Fixes, safest first:
 
 1. Use a browser that ships an AppArmor profile (Google Chrome's `.deb`, the Chromium snap), or give yours one. See [Chromium's AppArmor guide](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md), which also covers the system-wide `sysctl` alternative.
-2. Point `CHROME_URL` at a browser that runs elsewhere (e.g. `http://127.0.0.1:9222`).
+2. Point `CHROME_URL` at a browser that runs elsewhere (e.g. `http://127.0.0.1:9222`). Citadel cannot pin that browser to the checked address (see [Security](#security)).
 3. Set `CITADEL_CHROME_NO_SANDBOX=1` to launch Chrome without its sandbox. This weakens isolation from the pages Citadel crawls; use it only for sites you trust.
 
 Chrome also refuses to run as root with its sandbox on, whatever AppArmor allows: run Citadel as a regular user, point `CHROME_URL` at a browser that runs elsewhere, or set `CITADEL_CHROME_NO_SANDBOX=1`. The container image is not affected: there, the container is the isolation boundary.

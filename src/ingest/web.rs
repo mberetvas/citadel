@@ -1,4 +1,8 @@
+use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
+use std::hash::BuildHasher;
+use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 use regex::RegexSet;
@@ -11,12 +15,13 @@ use url::Url;
 use crate::error::{Result, VaultError};
 use crate::ingest::persist::{OnWritten, SyncPages};
 use crate::ingest::SourceRecord;
-use crate::sources::origin::is_private_host;
+use crate::sources::origin::{HostLookup, OriginRoute};
 
 mod collected;
+mod connect;
 
 pub(crate) use collected::extract_html_markdown_and_title;
-use collected::{Collected, CollectedPages, LaterCrawl, PageCounts};
+use collected::{fetched_ok, Collected, CollectedPages, LaterCrawl, PageCounts, NAVIGATED_AWAY};
 
 const DEFAULT_CONCURRENCY: usize = 4;
 const DEFAULT_CRAWL_DELAY_MS: u64 = 100;
@@ -25,6 +30,7 @@ const USER_AGENT: &str = concat!("citadel/", env!("CARGO_PKG_VERSION"));
 /// read. Five steps, in this order:
 /// 1. Strip every page-supplied `data-citadel-*` attribute, in the light DOM and in every open
 ///    shadow root, so the markers Stage A trusts on a rendered page come only from this script.
+///    Then write the [`DocumentStamp`] on the root element.
 /// 2. Run the visibility walk inside each open shadow root, before step 3 drops the shadow
 ///    `<style>` tags that hide content there.
 /// 3. Web components draw into shadow DOM, which a page's HTML does not include (DevNet's API
@@ -51,6 +57,7 @@ const USER_AGENT: &str = concat!("citadel/", env!("CARGO_PKG_VERSION"));
 const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
   var HIDDEN = 'data-citadel-hidden', REASON = 'data-citadel-hidden-reason';
   var UNWALKED = 'data-citadel-unwalked', MENU = 'data-citadel-menu';
+  var STAMP = 'data-citadel-document', STAMP_VALUE = '%CITADEL_RANDOM% ' + location.origin;
   var MAX_LEAVES = 10000, MAX_MS = 250;
 
   // 1. Page-supplied markers are never trusted.
@@ -63,6 +70,12 @@ const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
       if (el.shadowRoot) { strip(el.shadowRoot); }
     });
   })(document);
+  // At an .xml URL the crawler reads the source Chrome's XML viewer keeps, not the root element.
+  var viewedXml = /\.xml$/.test(location.href) &&
+    document.querySelector('#webkit-xml-viewer-source-xml');
+  [document.documentElement, viewedXml && viewedXml.firstElementChild].forEach(function (root) {
+    if (root) { root.setAttribute(STAMP, STAMP_VALUE); }
+  });
 
   var budget = { leaves: 0, start: performance.now(), out: false };
   var writes = [];
@@ -307,6 +320,10 @@ const PREPARE_RENDERED_PAGE_JS: &str = r#"(function () {
   walkSegment(document.body, false, false);
   flush();
 })();"#;
+/// Where [`PREPARE_RENDERED_PAGE_JS`] takes the random value of a crawl's [`DocumentStamp`].
+const STAMP_RANDOM_PLACEHOLDER: &str = "%CITADEL_RANDOM%";
+/// The attribute of the root element that holds the [`DocumentStamp`].
+const STAMP_ATTR: &str = "data-citadel-document";
 /// A crawl is stopped when no page finishes for this long, static or rendered (spider's own
 /// per-request timeout is 120 s and a robots `Crawl-delay` is capped at 60 s, so a healthy crawl
 /// always produces pages well within it). The pages it finished are kept.
@@ -732,15 +749,55 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// How a Sync may reach its Origin, as the Origin gate decided it.
+#[derive(Debug, Clone)]
+pub(crate) struct WebAccess {
+    pub(crate) route: OriginRoute,
+    /// Resolves host names when the clients connect.
+    pub(crate) lookup: Arc<dyn HostLookup>,
+    /// What the clients refused to connect to, for [`collect`] to report.
+    refusals: connect::Refusals,
+}
+
+impl WebAccess {
+    /// Access for one Sync, with an empty record of refusals.
+    pub(crate) fn new(route: OriginRoute, lookup: Arc<dyn HostLookup>) -> Self {
+        Self {
+            route,
+            lookup,
+            refusals: connect::Refusals::default(),
+        }
+    }
+
+    /// Access to a loopback fixture server.
+    #[cfg(test)]
+    pub(crate) fn private() -> Self {
+        Self::new(
+            OriginRoute::Private,
+            Arc::new(crate::sources::origin::SystemLookup),
+        )
+    }
+
+    /// Whether the Origin is a Private origin the vault allows, so redirects may stay on
+    /// private hosts.
+    fn allows_private_hosts(&self) -> bool {
+        self.route == OriginRoute::Private
+    }
+}
+
 /// The web-crawl driver: crawl one web Source and collect its pages. It writes nothing; the
 /// Source lifecycle writes the pages and records the Sync run.
 ///
 /// Every Sync whose Origin passes the checks logs one `web_sync_summary` line: here when the
 /// crawl fails, otherwise from `on_written` once the lifecycle has written the pages.
-pub(crate) async fn collect(source: &SourceRecord, prune: bool) -> Result<SyncPages> {
+pub(crate) async fn collect(
+    source: &SourceRecord,
+    prune: bool,
+    access: &WebAccess,
+) -> Result<SyncPages> {
     let (origin, scope) = web_origin_and_scope(source)?;
-    let (result, acc) = collect_with_accounting(source, prune, &origin, &scope).await;
-    let mut pages = match result {
+    let (result, acc) = collect_with_accounting(source, prune, &origin, &scope, access).await;
+    let mut pages = match report_refusals(&source.name, &access.refusals, result) {
         Ok(pages) => pages,
         Err(err) => {
             log_web_sync_summary(source, false, &acc);
@@ -749,6 +806,36 @@ pub(crate) async fn collect(source: &SourceRecord, prune: bool) -> Result<SyncPa
     };
     pages.on_written = Some(log_after_write(source.clone(), acc));
     Ok(pages)
+}
+
+/// Report what the Sync's clients refused to connect to: one log line each, and one warning each
+/// when the crawl succeeded. A failed crawl has no warnings, so its error gets the first refusal
+/// and how many more the log has.
+fn report_refusals(
+    source_name: &str,
+    refusals: &connect::Refusals,
+    result: Result<SyncPages>,
+) -> Result<SyncPages> {
+    let refusals = refusals.list();
+    for refusal in &refusals {
+        tracing::warn!(source = %source_name, "{refusal}");
+    }
+    match (result, refusals.as_slice()) {
+        (Ok(mut pages), _) => {
+            pages
+                .warnings
+                .extend(refusals.iter().map(ToString::to_string));
+            Ok(pages)
+        }
+        (Err(VaultError::Other(cause)), [first, more @ ..]) => {
+            let more = match more.len() {
+                0 => String::new(),
+                count => format!(" ({count} more refused, see the log)"),
+            };
+            Err(VaultError::Other(format!("{cause}; {first}{more}")))
+        }
+        (result, _) => result,
+    }
 }
 
 /// The `on_written` hook of a web Sync: log its `web_sync_summary` line, with `ok` and
@@ -766,9 +853,10 @@ async fn collect_with_accounting(
     prune: bool,
     origin: &Url,
     scope: &WebScope,
+    access: &WebAccess,
 ) -> (Result<SyncPages>, WebSyncAccounting) {
     let mut acc = WebSyncAccounting::default();
-    let result = execute_web_crawl(source, origin, scope, prune, &mut acc)
+    let result = execute_web_crawl(source, origin, scope, access, prune, &mut acc)
         .await
         .map(|collected| SyncPages {
             outcomes: collected.outcomes,
@@ -830,6 +918,7 @@ async fn execute_web_crawl(
     source: &SourceRecord,
     origin: &Url,
     scope: &WebScope,
+    access: &WebAccess,
     prune: bool,
     acc: &mut WebSyncAccounting,
 ) -> Result<Collected> {
@@ -838,12 +927,26 @@ async fn execute_web_crawl(
         tracing::warn!(source = %source.name, "{}", NO_CHROME_WARNING);
         warnings.push(NO_CHROME_WARNING.to_string());
     }
+    connect::check_proxy_scheme(access)?;
+    if matches!(access.route, OriginRoute::Proxied { .. }) {
+        tracing::warn!(source = %source.name, "{}", connect::PROXIED_WARNING);
+        warnings.push(connect::PROXIED_WARNING.to_string());
+    }
+    #[cfg(feature = "chrome")]
+    if let Some(warning) = unpinned_warning(
+        source.render_js,
+        super::browser::chrome_url_set(),
+        &access.route,
+    ) {
+        tracing::warn!(source = %source.name, "{warning}");
+        warnings.push(warning.to_string());
+    }
 
     let discovery_start = std::time::Instant::now();
     let seed_urls = finish_step(
         &mut acc.discovery_ms,
         discovery_start,
-        discover_seed_urls(origin, scope).await,
+        discover_seed_urls(origin, scope, access).await,
     );
 
     let mut collected = CollectedPages::new(
@@ -852,7 +955,20 @@ async fn execute_web_crawl(
         source.safety_level,
         renders_pages(source.render_js),
     );
-    if let Err(err) = run_crawls(source, origin, scope, seed_urls, &mut collected, acc).await {
+    let crawled = run_crawls(
+        source,
+        origin,
+        scope,
+        access,
+        seed_urls,
+        &mut collected,
+        acc,
+    )
+    .await;
+    for url in collected.navigated_away() {
+        tracing::warn!(source = %source.name, url, "{NAVIGATED_AWAY}; it was not stored");
+    }
+    if let Err(err) = crawled {
         acc.pages = collected.counts().clone();
         return Err(err);
     }
@@ -899,6 +1015,7 @@ async fn run_crawls(
     source: &SourceRecord,
     origin: &Url,
     scope: &WebScope,
+    access: &WebAccess,
     seed_urls: Vec<Url>,
     collected: &mut CollectedPages,
     acc: &mut WebSyncAccounting,
@@ -906,6 +1023,7 @@ async fn run_crawls(
     let mut primary = configure_website(
         origin,
         scope,
+        access,
         source.max_pages,
         source.max_depth,
         source.render_js,
@@ -914,7 +1032,14 @@ async fn run_crawls(
     let first = finish_step(
         &mut acc.first_crawl_ms,
         first_crawl_start,
-        run_website_crawl(&mut primary, source.render_js, origin, CRAWL_STALL_LIMIT).await,
+        run_website_crawl(
+            &mut primary,
+            origin,
+            source.render_js,
+            access,
+            CRAWL_STALL_LIMIT,
+        )
+        .await,
     )?;
     acc.delay_ms = Some(millis(primary.get_delay()));
     collected.add_first_crawl(first.pages, first.lost);
@@ -924,7 +1049,7 @@ async fn run_crawls(
     }
 
     let later_crawls_start = std::time::Instant::now();
-    let later_crawls = run_later_crawls(source, origin, scope, seed_urls, collected).await;
+    let later_crawls = run_later_crawls(source, origin, scope, access, seed_urls, collected).await;
     finish_step(&mut acc.later_crawls_ms, later_crawls_start, later_crawls)
 }
 
@@ -934,6 +1059,7 @@ async fn run_later_crawls(
     source: &SourceRecord,
     origin: &Url,
     scope: &WebScope,
+    access: &WebAccess,
     seed_urls: Vec<Url>,
     collected: &mut CollectedPages,
 ) -> Result<()> {
@@ -943,10 +1069,22 @@ async fn run_later_crawls(
             LaterCrawl::Stop => break,
             LaterCrawl::Crawl(budget) => budget,
         };
-        let mut seed_site =
-            configure_website(&seed, scope, budget, source.max_depth, source.render_js);
-        let crawl =
-            run_website_crawl(&mut seed_site, source.render_js, origin, CRAWL_STALL_LIMIT).await?;
+        let mut seed_site = configure_website(
+            &seed,
+            scope,
+            access,
+            budget,
+            source.max_depth,
+            source.render_js,
+        );
+        let crawl = run_website_crawl(
+            &mut seed_site,
+            origin,
+            source.render_js,
+            access,
+            CRAWL_STALL_LIMIT,
+        )
+        .await?;
         collected.add_later_crawl(&seed, crawl.pages, crawl.lost);
         if crawl.stalled {
             collected.mark_stalled();
@@ -959,6 +1097,7 @@ async fn run_later_crawls(
 fn configure_website(
     seed: &Url,
     scope: &WebScope,
+    access: &WebAccess,
     max_pages: u32,
     max_depth: u32,
     render_js: bool,
@@ -967,7 +1106,7 @@ fn configure_website(
     let base_segments = seed.path().split('/').filter(|s| !s.is_empty()).count();
     let effective_depth = base_segments.saturating_add(max_depth as usize).max(1);
 
-    let redirect_policy = if is_private_host(seed) {
+    let redirect_policy = if access.allows_private_hosts() {
         RedirectPolicy::Strict
     } else {
         RedirectPolicy::Loose
@@ -999,11 +1138,6 @@ fn configure_website(
         // Script-built navigation (e.g. sidebars rendered from embedded JSON) only exists once
         // the page settles; read links after the network and DOM go quiet, capped per page.
         website
-            .with_execution_scripts(Some(
-                [("/".to_string(), PREPARE_RENDERED_PAGE_JS.to_string())]
-                    .into_iter()
-                    .collect(),
-            ))
             .with_wait_for_idle_network0(Some(WaitForIdleNetwork::new(Some(RENDER_WAIT_TIMEOUT))))
             .with_wait_for_idle_dom(Some(WaitForSelector::new(
                 Some(RENDER_WAIT_TIMEOUT),
@@ -1029,17 +1163,32 @@ async fn ensure_render_browser(website: &Website) -> Result<()> {
     }
 }
 
+/// The warning for a rendered Sync through `CHROME_URL`, whose browser Citadel cannot pin. A
+/// Private origin needs none: it has no connect-time protection to miss.
+#[cfg(feature = "chrome")]
+fn unpinned_warning(
+    render_js: bool,
+    chrome_url_set: bool,
+    route: &OriginRoute,
+) -> Option<&'static str> {
+    (render_js && chrome_url_set && *route != OriginRoute::Private)
+        .then_some(super::browser::CHROME_URL_UNPINNED_WARNING)
+}
+
 /// Give a `render_js` crawl its own browser: a remote one from `CHROME_URL` when set (checked
-/// up front), otherwise a private headless Chrome launched for this crawl only.
+/// up front), otherwise a private headless Chrome launched for this crawl only, which reaches
+/// `origin` on the route the gate decided.
 #[cfg(feature = "chrome")]
 async fn prepare_render_browser(
     website: &mut Website,
+    origin: &Url,
+    access: &WebAccess,
 ) -> Result<Option<super::browser::RenderBrowser>> {
-    if std::env::var_os(super::browser::CHROME_URL_ENV).is_some() {
+    if super::browser::chrome_url_set() {
         ensure_render_browser(website).await?;
         return Ok(None);
     }
-    let browser = super::browser::RenderBrowser::launch().await?;
+    let browser = super::browser::RenderBrowser::launch(origin, &access.route).await?;
     website.with_chrome_connection(Some(browser.websocket_url()));
     Ok(Some(browser))
 }
@@ -1097,26 +1246,142 @@ fn renders_pages(render_js: bool) -> bool {
     render_js && cfg!(feature = "chrome")
 }
 
+/// Proves which document a rendered page was read from. A page script can send the tab to another
+/// address, a private one included, after spider settled the page's final URL and before it reads
+/// the document, so that URL says nothing about the content. [`PREPARE_RENDERED_PAGE_JS`]
+/// therefore writes this crawl's random value and the document's own `location.origin` on the
+/// root element, the first tag of the HTML spider hands back. A document that arrives after the
+/// script has no stamp; one that arrives just before it names its own origin.
+struct DocumentStamp {
+    /// New for each crawl, so no document can carry a valid stamp in advance.
+    random: String,
+}
+
+impl DocumentStamp {
+    fn new() -> Self {
+        let random = RandomState::new().hash_one(());
+        Self {
+            random: format!("{random:016x}"),
+        }
+    }
+
+    /// The script to run in every page of the crawl.
+    fn script(&self) -> String {
+        PREPARE_RENDERED_PAGE_JS.replace(STAMP_RANDOM_PLACEHOLDER, &self.random)
+    }
+
+    /// `html` without its stamp, or `None` when the stamp is missing, comes from another crawl or
+    /// names another origin than `page_url`'s.
+    fn check(&self, html: &[u8], page_url: &Url) -> Option<Vec<u8>> {
+        let (stamp, range) = root_stamp(html)?;
+        let (random, origin) = stamp.split_once(' ')?;
+        if random != self.random || Url::parse(origin).ok()?.origin() != page_url.origin() {
+            return None;
+        }
+        Some([&html[..range.start], &html[range.end..]].concat())
+    }
+
+    /// The document of a page Chrome rendered, without its stamp, or `None` when the document
+    /// does not belong to the page's own origin.
+    fn own_document(&self, page: &Page) -> Option<Vec<u8>> {
+        self.check(page.get_html_bytes_u8(), &effective_url(page)?)
+    }
+
+    /// Whether the crawler may follow the links of `page`. Asked while the crawl runs, where
+    /// [`check_rendered_documents`] comes too late: a link of another document would already be
+    /// requested from the Origin and stored as a page. Only a page read from Chrome has a
+    /// transfer size; one fetched over plain HTTP carries no stamp.
+    fn allows_links_of(&self, page: &Page) -> bool {
+        page.bytes_transferred.is_none() || self.own_document(page).is_some()
+    }
+}
+
+/// The value of [`STAMP_ATTR`] on the first element of `html`, and the bytes to cut to remove the
+/// attribute with the space before it. Chrome writes every attribute as ` name="value"`.
+fn root_stamp(html: &[u8]) -> Option<(String, Range<usize>)> {
+    let mut found = None;
+    let mut rewriter = lol_html::HtmlRewriter::new(
+        lol_html::Settings {
+            element_content_handlers: vec![lol_html::element!("*", |root| {
+                found = root
+                    .attributes()
+                    .iter()
+                    .find(|attr| attr.name() == STAMP_ATTR)
+                    .and_then(|attr| {
+                        let name = attr.name_source_location()?.bytes();
+                        let value = attr.value_source_location()?.bytes();
+                        Some((attr.value(), name.start.checked_sub(1)?..value.end + 1))
+                    });
+                Err("only the root element is read".into())
+            })],
+            ..lol_html::Settings::new()
+        },
+        |_: &[u8]| {},
+    );
+    // Always an error for a document with a root element: the handler stops the parser there.
+    let _ = rewriter.write(html);
+    drop(rewriter);
+    found.filter(|(_, range)| html.get(range.end - 1) == Some(&b'"'))
+}
+
+/// Remove the stamp from every page Chrome rendered, and fail a page read from another document
+/// than its own origin's, dropping that content. The rule does not depend on the route or on who
+/// started the browser: it is about what was read.
+fn check_rendered_documents(pages: &mut [Page], stamp: &DocumentStamp) {
+    // spider renders a whole crawl or, when it cannot open the browser, fetches all of it over
+    // plain HTTP, where no script runs. Only a page read from Chrome has a transfer size. One such
+    // page is enough: a page without it in the same crawl must not pass for an HTTP one.
+    if !pages.iter().any(|page| page.bytes_transferred.is_some()) {
+        return;
+    }
+    for page in pages.iter_mut().filter(|page| fetched_ok(page)) {
+        let checked = stamp.own_document(page);
+        if checked.is_none() {
+            page.error_status = Some(NAVIGATED_AWAY.to_string());
+        }
+        page.set_html_bytes(checked);
+    }
+}
+
 /// How long the collector may keep draining pages already sent after a stalled crawl stops.
 const STALL_DRAIN: Duration = Duration::from_secs(2);
 
 /// Run one crawl and return the pages it delivered. A crawl in which no page finishes for
 /// `stall_limit` is stopped (a page or connection that never answers, or a loop inside spider),
 /// and the pages finished so far are returned with `stalled` set. On a rendered crawl, a
-/// browser-reported 4xx is checked against the server (`origin` builds the client) before the
-/// pages are returned.
+/// browser-reported 4xx is checked against the server (`access` builds the client), and each
+/// document against the crawl's [`DocumentStamp`], before the pages are returned. `origin` is the
+/// Source's Origin, which a launched browser reaches on the route in `access`.
 async fn run_website_crawl(
     website: &mut Website,
+    #[cfg_attr(not(feature = "chrome"), allow(unused_variables))] origin: &Url,
     render_js: bool,
-    origin: &Url,
+    access: &WebAccess,
     stall_limit: Duration,
 ) -> Result<CrawlOutput> {
+    // spider takes the client when a crawl starts, so each crawl is handed its own. Built before
+    // the browser starts: nothing may fail between its launch and its shutdown.
+    if let Some(client) = connect::crawler_client(website, access)? {
+        website.set_http_client(client);
+    }
     #[cfg(feature = "chrome")]
     let render_browser = if render_js {
-        prepare_render_browser(website).await?
+        prepare_render_browser(website, origin, access).await?
     } else {
         None
     };
+
+    let rendered = renders_pages(render_js);
+    let stamp = Arc::new(DocumentStamp::new());
+    if rendered {
+        let script = ("/".to_string(), stamp.script());
+        website.with_execution_scripts(Some([script].into_iter().collect()));
+        // spider still delivers a page whose links it may not follow.
+        let link_stamp = Arc::clone(&stamp);
+        website.with_on_should_crawl_callback_closure(Some(move |page: &Page| {
+            link_stamp.allows_links_of(page)
+        }));
+    }
 
     // The collector keeps pages here, not in its return value, so a stalled crawl's pages
     // survive the collector being stopped.
@@ -1147,7 +1412,6 @@ async fn run_website_crawl(
         }
     });
 
-    let rendered = renders_pages(render_js);
     let crawl = async {
         if rendered {
             website.crawl().await;
@@ -1188,7 +1452,8 @@ async fn run_website_crawl(
         .map(|mut delivered| std::mem::take(&mut *delivered))
         .map_err(|_| VaultError::Other("crawler collector task panicked".to_string()))?;
     if rendered {
-        confirm_render_failures(&mut pages, origin).await;
+        confirm_render_failures(&mut pages, access).await;
+        check_rendered_documents(&mut pages, &stamp);
     }
     Ok(CrawlOutput {
         pages,
@@ -1201,12 +1466,12 @@ async fn run_website_crawl(
 /// reports another response's status for a page (seen: the 404 of the browser's own
 /// `/favicon.ico` request recorded against a page served with 200), so a client error is only
 /// kept when a direct request to the server agrees.
-async fn confirm_render_failures(pages: &mut [Page], origin: &Url) {
+async fn confirm_render_failures(pages: &mut [Page], access: &WebAccess) {
     let suspects = pages.iter().any(is_unconfirmed_client_error);
     if !suspects {
         return;
     }
-    let client = match build_seed_http_client(origin) {
+    let client = match connect::seed_client(access) {
         Ok(client) => client,
         Err(err) => {
             tracing::warn!(error = %err, "failed to build HTTP client to confirm page errors");
@@ -1253,8 +1518,8 @@ fn confirmed_status(
     }
 }
 
-async fn discover_seed_urls(origin: &Url, scope: &WebScope) -> Vec<Url> {
-    let client = match build_seed_http_client(origin) {
+async fn discover_seed_urls(origin: &Url, scope: &WebScope, access: &WebAccess) -> Vec<Url> {
+    let client = match connect::seed_client(access) {
         Ok(c) => c,
         Err(err) => {
             tracing::warn!(error = %err, "failed to build HTTP client for llms.txt/sitemap seeding");
@@ -1304,25 +1569,6 @@ async fn discover_seed_urls(origin: &Url, scope: &WebScope) -> Vec<Url> {
     }
 
     seeds
-}
-
-fn build_seed_http_client(origin: &Url) -> std::result::Result<reqwest::Client, reqwest::Error> {
-    let allow_local = is_private_host(origin);
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > 5 {
-            return attempt.error("too many redirects");
-        }
-        if !allow_local && is_private_host(attempt.url()) {
-            return attempt.error("SSRF blocked: redirect to internal address");
-        }
-        attempt.follow()
-    });
-
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(SEED_FETCH_TIMEOUT_SECS))
-        .user_agent(USER_AGENT)
-        .redirect(policy)
-        .build()
 }
 
 async fn fetch_text_if_ok(client: &reqwest::Client, url: &Url) -> Option<String> {
@@ -1534,7 +1780,7 @@ mod scope_tests {
     use spider::website::ProcessLinkStatus;
     use spider::CaseInsensitiveString;
 
-    use super::{configure_website, Url, WebScope};
+    use super::{configure_website, Url, WebAccess, WebScope};
 
     /// One scope row: which patterns, which URL, and whether the URL is stored and crawled.
     struct Row {
@@ -1639,7 +1885,7 @@ mod scope_tests {
     /// and which of its compiled sets ("whitelist", "blacklist") came out empty: spider silently
     /// drops a set that fails to compile.
     fn spider_admits(origin: &Url, scope: &WebScope, url: &str) -> (bool, Vec<&'static str>) {
-        let mut site = configure_website(origin, scope, 100, 10, false);
+        let mut site = configure_website(origin, scope, &WebAccess::private(), 100, 10, false);
         site.configuration.configure_allowlist();
         let mut dropped = Vec::new();
         if site.configuration.get_whitelist_compiled().is_empty() {
@@ -1855,10 +2101,13 @@ mod tests {
 
     use tokio::net::TcpListener;
 
+    use super::{connect, WebAccess};
     use crate::config::VaultConfig;
     use crate::db::open_rw_db;
-    use crate::ingest::persist::SyncPages;
+    use crate::ingest::persist::{PageIngestOutcome, SyncPages};
+    use crate::ingest::safety::SafetyLevel;
     use crate::ingest::SourceKind;
+    use crate::sources::origin::{MapLookup, OriginRoute};
     use crate::sources::{AddSourceParams, Added, SourceLifecycle};
 
     type FixtureRouteMap = Arc<RwLock<HashMap<String, (StatusCode, String, String)>>>;
@@ -1948,6 +2197,9 @@ mod tests {
             agent,
         ));
         match entry {
+            Some((status, _, target)) if status.is_redirection() => {
+                (status, [(header::LOCATION, target)]).into_response()
+            }
             Some((status, content_type, body)) => (
                 status,
                 [
@@ -2544,7 +2796,6 @@ setTimeout(function () {
         let state = FixtureState::default();
         state.set_html("/docs/", StatusCode::OK, "<html><body>fine</body></html>");
         let (addr, server_handle) = spawn_fixture_server(state).await;
-        let origin = url::Url::parse(&format!("http://{addr}/docs/")).expect("origin");
 
         let page_with = |path: &str| {
             let mut page = build(
@@ -2558,7 +2809,7 @@ setTimeout(function () {
             page
         };
         let mut pages = vec![page_with("/docs/"), page_with("/docs/missing")];
-        confirm_render_failures(&mut pages, &origin).await;
+        confirm_render_failures(&mut pages, &WebAccess::private()).await;
         server_handle.abort();
 
         assert_eq!(
@@ -2571,6 +2822,138 @@ setTimeout(function () {
             reqwest::StatusCode::NOT_FOUND,
             "a real 404 stays a 404"
         );
+    }
+
+    /// A page as Chrome serializes it, with `attrs` on its root element.
+    fn rendered_html(attrs: &str) -> String {
+        format!(
+            "<!DOCTYPE html><html lang=\"en\"{attrs}><head><title>T</title></head>\
+             <body><main><h1>T</h1><p>bodytoken</p></main></body></html>"
+        )
+    }
+
+    fn stamp_attr(random: &str, origin: &str) -> String {
+        format!(" {}=\"{random} {origin}\"", super::STAMP_ATTR)
+    }
+
+    #[test]
+    fn a_stamp_must_be_this_crawls_and_name_the_pages_origin() {
+        let stamp = super::DocumentStamp::new();
+        let other = super::DocumentStamp::new();
+        let mine = stamp.random.as_str();
+        let origin = "https://docs.example.com";
+        let forged = stamp_attr(mine, origin);
+        for (page_url, attrs, accepted) in [
+            (origin, stamp_attr(mine, origin), true),
+            (
+                origin,
+                stamp_attr(mine, "https://docs.example.com:443"),
+                true,
+            ),
+            (
+                "https://docs.example.com:443/a",
+                stamp_attr(mine, origin),
+                true,
+            ),
+            (origin, String::new(), false),
+            (origin, stamp_attr(&other.random, origin), false),
+            (origin, stamp_attr("", origin), false),
+            (origin, stamp_attr(mine, "http://127.0.0.1:8080"), false),
+            (origin, stamp_attr(mine, "http://docs.example.com"), false),
+            (
+                origin,
+                stamp_attr(mine, "https://docs.example.com:8443"),
+                false,
+            ),
+            (origin, stamp_attr(mine, "null"), false),
+            // Not an attribute of the root element.
+            (origin, format!("><body{forged}"), false),
+            (origin, format!(" title='{}'", forged.trim()), false),
+        ] {
+            let page_url = url::Url::parse(page_url).expect("page URL");
+            let checked = stamp.check(rendered_html(&attrs).as_bytes(), &page_url);
+            let expected = accepted.then(|| rendered_html("").into_bytes());
+            assert_eq!(checked, expected, "{page_url} {attrs}");
+        }
+    }
+
+    /// Pages of one crawl at `https://docs.example.com/<name>`, Chrome's with a transfer size.
+    fn crawled(pages: &[(&str, bool, &str)]) -> Vec<spider::page::Page> {
+        let page = |&(name, chrome, html): &(&str, bool, &str)| {
+            let response = spider::utils::PageResponse {
+                content: Some(html.as_bytes().to_vec()),
+                bytes_transferred: chrome.then_some(1.0),
+                ..Default::default()
+            };
+            let mut page =
+                spider::page::build(&format!("https://docs.example.com/{name}"), response);
+            page.status_code = reqwest::StatusCode::OK;
+            page
+        };
+        pages.iter().map(page).collect()
+    }
+
+    #[test]
+    fn a_page_without_a_valid_stamp_fails_and_loses_its_content() {
+        let stamp = super::DocumentStamp::new();
+        let good = rendered_html(&stamp_attr(&stamp.random, "https://docs.example.com"));
+        let bare = rendered_html("");
+        let mut pages = crawled(&[
+            ("good", true, &good),
+            ("other", true, &bare),
+            ("unsized", false, &bare),
+        ]);
+        pages.extend(crawled(&[("gone", true, &bare)]));
+        pages[3].status_code = reqwest::StatusCode::NOT_FOUND;
+
+        super::check_rendered_documents(&mut pages, &stamp);
+
+        let seen: Vec<_> = pages
+            .iter()
+            .map(|page| (page.error_status.as_deref(), page.get_html()))
+            .collect();
+        let refused = (Some(super::NAVIGATED_AWAY), String::new());
+        assert_eq!(seen[0], (None, bare.clone()));
+        assert_eq!(seen[1], refused);
+        assert_eq!(seen[2], refused, "Chrome rendered this crawl");
+        assert_eq!(seen[3], (None, bare), "a failed page keeps its own error");
+    }
+
+    #[test]
+    fn a_crawl_that_fell_back_to_http_needs_no_stamp() {
+        let bare = rendered_html("");
+        let mut pages = crawled(&[("a", false, &bare), ("b", false, &bare)]);
+        super::check_rendered_documents(&mut pages, &super::DocumentStamp::new());
+        for page in &pages {
+            assert_eq!(
+                (page.error_status.as_deref(), page.get_html()),
+                (None, bare.clone())
+            );
+        }
+    }
+
+    /// The random value changes on every crawl; an unchanged page must not.
+    #[test]
+    fn the_stamp_does_not_change_what_is_stored() {
+        let stored = || {
+            let stamp = super::DocumentStamp::new();
+            let html = rendered_html(&stamp_attr(&stamp.random, "https://docs.example.com"));
+            let mut pages = crawled(&[("a", true, &html)]);
+            super::check_rendered_documents(&mut pages, &stamp);
+            let origin = url::Url::parse("https://docs.example.com/").expect("origin");
+            let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
+            let mut collected = super::CollectedPages::new(scope, 10, SafetyLevel::Medium, true);
+            collected.add_first_crawl(pages, 0);
+            let outcomes = collected.finish(false).0.expect("stored").outcomes;
+            match outcomes.into_iter().next() {
+                Some(PageIngestOutcome::Ready { doc, .. }) => (doc.content_md, doc.content_hash),
+                _ => panic!("the page is stored"),
+            }
+        };
+        let first = stored();
+        assert!(first.0.contains("bodytoken"), "{}", first.0);
+        assert!(!first.0.contains("data-citadel"), "{}", first.0);
+        assert_eq!(first, stored());
     }
 
     #[tokio::test]
@@ -2679,9 +3062,11 @@ setTimeout(function () {
             spawn_raw_site(&[("/docs/", &docs), ("/docs/ready", &ready)], "/docs/stuck").await;
         let origin = url::Url::parse(&format!("http://{addr}/docs/")).expect("origin");
         let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
-        let mut site = super::configure_website(&origin, &scope, 100, 5, false);
+        let access = WebAccess::private();
+        let mut site = super::configure_website(&origin, &scope, &access, 100, 5, false);
 
-        let crawl = super::run_website_crawl(&mut site, false, &origin, Duration::from_secs(2));
+        let crawl =
+            super::run_website_crawl(&mut site, &origin, false, &access, Duration::from_secs(2));
         let output = tokio::time::timeout(Duration::from_secs(20), crawl)
             .await
             .unwrap_or_else(|_| {
@@ -2849,6 +3234,294 @@ doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
         assert!(content.contains("shadowbodytoken"), "missing: {content}");
     }
 
+    /// A `tracing` writer that keeps what is logged.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("capture lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn text(&self) -> String {
+            let bytes = self.0.lock().expect("capture lock").clone();
+            String::from_utf8(bytes).expect("utf-8 log")
+        }
+    }
+
+    /// Access on `route`, for an Origin named `docs.test` that now resolves to the loopback
+    /// fixture; the returned lookup tells what was looked up.
+    fn rebound_access(route: OriginRoute) -> (WebAccess, MapLookup) {
+        let lookup = MapLookup::new(&[("docs.test", &["127.0.0.1"])]);
+        (WebAccess::new(route, Arc::new(lookup.clone())), lookup)
+    }
+
+    fn proxied(proxy: &str) -> OriginRoute {
+        OriginRoute::Proxied {
+            proxy: url::Url::parse(proxy).expect("proxy URL"),
+        }
+    }
+
+    /// The request targets a fixture server served.
+    fn requested(state: &FixtureState) -> Vec<String> {
+        let requests = state.requests.read().expect("lock requests");
+        requests.iter().map(|(uri, ..)| uri.clone()).collect()
+    }
+
+    fn docs_fixture() -> FixtureState {
+        let state = FixtureState::default();
+        state.set_text("/robots.txt", StatusCode::OK, "User-agent: *\nAllow: /\n");
+        state.set_html("/docs/", StatusCode::OK, &raw_page("Docs", &[]));
+        state
+    }
+
+    /// Run the crawler over `origin` the way a Sync does.
+    async fn crawl(origin: &str, access: &WebAccess) -> Vec<spider::page::Page> {
+        let origin = url::Url::parse(origin).expect("origin");
+        let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
+        let mut site = super::configure_website(&origin, &scope, access, 10, 1, false);
+        super::run_website_crawl(&mut site, &origin, false, access, Duration::from_secs(30))
+            .await
+            .expect("crawl")
+            .pages
+    }
+
+    #[tokio::test]
+    async fn direct_route_seed_client_never_connects_to_a_private_resolution() {
+        let state = docs_fixture();
+        let (addr, server) = spawn_fixture_server(state.clone()).await;
+        let (access, lookup) = rebound_access(OriginRoute::Direct { addresses: vec![] });
+
+        let client = connect::seed_client(&access).expect("client");
+        let result = client
+            .get(format!("http://docs.test:{}/llms.txt", addr.port()))
+            .send()
+            .await;
+        server.abort();
+
+        assert!(result.is_err());
+        assert_eq!(requested(&state), [""; 0]);
+        assert_eq!(lookup.calls(), vec!["docs.test"]);
+    }
+
+    #[tokio::test]
+    async fn direct_route_crawler_never_connects_to_a_private_resolution() {
+        let state = docs_fixture();
+        let (addr, server) = spawn_fixture_server(state.clone()).await;
+        let (access, lookup) = rebound_access(OriginRoute::Direct { addresses: vec![] });
+
+        let pages = crawl(&format!("http://docs.test:{}/docs/", addr.port()), &access).await;
+        server.abort();
+
+        assert_eq!(requested(&state), [""; 0]);
+        assert!(
+            lookup.calls().iter().any(|h| h == "docs.test"),
+            "spider must use the client it was handed"
+        );
+        assert!(!pages.iter().any(|page| page.status_code.is_success()));
+    }
+
+    /// Collect the docs fixture as the Origin `http://docs.test:<port>/docs/` on a direct route,
+    /// with `lookup` as the resolver; also returns what the fixture was asked for.
+    async fn collect_by_name(lookup: MapLookup) -> (crate::error::Result<SyncPages>, Vec<String>) {
+        let state = docs_fixture();
+        let site = add_unsynced_docs_source(&state, AddSourceParams::default()).await;
+        let mut source = site.source.clone();
+        source.origin = format!("http://docs.test:{}/docs/", site.addr.port());
+        let route = OriginRoute::Direct { addresses: vec![] };
+        let access = WebAccess::new(route, Arc::new(lookup));
+        let result = super::collect(&source, false, &access).await;
+        site.server.abort();
+        (result, requested(&state))
+    }
+
+    #[tokio::test]
+    async fn a_sync_refused_when_it_connects_says_so_in_its_error() {
+        let (result, requested) =
+            collect_by_name(MapLookup::new(&[("docs.test", &["127.0.0.1"])])).await;
+        assert_eq!(requested, [""; 0]);
+        let Err(err) = result else {
+            panic!("a Sync that reached nothing fails");
+        };
+        let err = err.to_string();
+        let refusal = "host 'docs.test' resolved to a private address (127.0.0.1), which is a \
+                       private origin; set CITADEL_ALLOW_PRIVATE_ORIGINS=1 to allow it";
+        assert_eq!(err.matches(refusal).count(), 1, "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_sync_whose_origin_does_not_resolve_reports_no_private_address() {
+        let (result, requested) = collect_by_name(MapLookup::new(&[])).await;
+        assert_eq!(requested, [""; 0]);
+        let Err(err) = result else {
+            panic!("a Sync that reached nothing fails");
+        };
+        assert!(!err.to_string().contains("private"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_sync_names_its_first_refusal_and_counts_the_others() {
+        let refusals = connect::Refusals::default();
+        let failed = || Err(crate::error::VaultError::Other("HTTP 525".to_string()));
+        let report = |result| match super::report_refusals("docs", &refusals, result) {
+            Ok(_) => panic!("a failed Sync stays failed"),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(report(failed()), "HTTP 525");
+        for host in ["a.test", "b.test", "c.test"] {
+            refusals.record(connect::Refusal::Name {
+                host: host.to_string(),
+                address: "10.0.0.1".parse().expect("ip"),
+            });
+        }
+        assert_eq!(
+            report(failed()),
+            "HTTP 525; host 'a.test' resolved to a private address (10.0.0.1), which is a private \
+             origin; set CITADEL_ALLOW_PRIVATE_ORIGINS=1 to allow it as a Source origin (2 more \
+             refused, see the log)"
+        );
+    }
+
+    /// Both clients meet the same refused redirect, and the Sync still stores a page.
+    #[tokio::test]
+    async fn a_refused_redirect_becomes_one_warning_without_its_path_or_query() {
+        let state = docs_fixture();
+        state.set_html(
+            "/docs/",
+            StatusCode::OK,
+            &raw_page("Docs", &["/docs/moved"]),
+        );
+        for path in ["/llms.txt", "/docs/moved"] {
+            let target = "http://100.64.0.1:8080/callback?token=s3cret";
+            state.set_text(path, StatusCode::FOUND, target);
+        }
+        let site = add_unsynced_docs_source(&state, AddSourceParams::default()).await;
+        let access = WebAccess::new(
+            OriginRoute::Direct { addresses: vec![] },
+            Arc::new(MapLookup::new(&[])),
+        );
+        let result = super::collect(&site.source, false, &access).await;
+        site.server.abort();
+
+        let requested = requested(&state);
+        for path in ["/llms.txt", "/docs/moved"] {
+            assert!(requested.iter().any(|r| r == path), "{requested:?}");
+        }
+        let pages = result.expect("collect");
+        let warning = "a redirect pointed at a private address ('http://100.64.0.1:8080'), which \
+                       is a private origin; set CITADEL_ALLOW_PRIVATE_ORIGINS=1 to allow it as a \
+                       Source origin";
+        assert_eq!(pages.warnings, [warning]);
+        let failures: Vec<&str> = pages
+            .outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                PageIngestOutcome::Failed { error_message, .. } => Some(error_message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(!failures[0].contains("s3cret"), "{failures:?}");
+    }
+
+    #[tokio::test]
+    async fn proxied_route_sends_requests_to_the_proxy_only() {
+        let state = docs_fixture();
+        let (addr, server) = spawn_fixture_server(state.clone()).await;
+        let (access, lookup) = rebound_access(proxied(&format!("http://{addr}")));
+
+        let client = connect::seed_client(&access).expect("client");
+        client
+            .get("http://pub.test/llms.txt")
+            .send()
+            .await
+            .expect("answer from the proxy");
+        assert_eq!(requested(&state), ["http://pub.test/llms.txt"]);
+
+        let pages = crawl("http://pub.test/docs/", &access).await;
+        server.abort();
+        assert!(pages.iter().any(|page| page.status_code.is_success()));
+        let requested = requested(&state);
+        for target in ["http://pub.test/robots.txt", "http://pub.test/docs/"] {
+            assert!(requested.iter().any(|r| r == target), "{requested:?}");
+        }
+        assert!(lookup.calls().is_empty(), "{:?}", lookup.calls());
+    }
+
+    /// Collect the docs fixture through `proxy`, and what that logs. Every test that reaches the
+    /// proxy warning goes through here: `tracing` caches per log statement whether anyone
+    /// listens, so reaching it once without a subscriber could silence it for the others.
+    async fn collect_through(proxy: &str) -> (crate::error::Result<SyncPages>, String) {
+        let site = add_unsynced_docs_source(&docs_fixture(), AddSourceParams::default()).await;
+        let proxy = proxy.replace("{fixture}", &site.addr.to_string());
+        let (access, _) = rebound_access(proxied(&proxy));
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let result = super::collect(&site.source, false, &access).await;
+        drop(guard);
+        site.server.abort();
+        (result, captured.text())
+    }
+
+    #[tokio::test]
+    async fn proxied_warning_never_shows_the_proxy_url() {
+        let (result, log) = collect_through("http://user:pw@{fixture}").await;
+        let warnings = result.expect("collect").warnings;
+        let count = |text: &str| text.matches(connect::PROXIED_WARNING).count();
+        assert_eq!(count(&warnings.join("\n")), 1, "{warnings:?}");
+        assert_eq!(count(&log), 1, "{log}");
+        assert!(!log.contains("user:pw"), "{log}");
+        assert!(!warnings.iter().any(|w| w.contains("user:pw")));
+    }
+
+    #[tokio::test]
+    async fn unreachable_proxy_sync_never_shows_the_proxy_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed = listener.local_addr().expect("local_addr");
+        drop(listener);
+        let (result, log) = collect_through(&format!("http://user:s3cret@{closed}")).await;
+        let result = match result {
+            Ok(pages) => {
+                let failures = pages.outcomes.iter().filter_map(|outcome| match outcome {
+                    PageIngestOutcome::Failed { error_message, .. } => Some(error_message.clone()),
+                    _ => None,
+                });
+                failures
+                    .chain(pages.warnings.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            Err(err) => format!("{err} {err:?}"),
+        };
+        assert!(log.contains(connect::PROXIED_WARNING), "{log}");
+        assert!(!log.contains("s3cret"), "{log}");
+        assert!(!result.contains("s3cret"), "{result}");
+        assert!(!result.contains(&closed.to_string()), "{result}");
+    }
+
+    #[tokio::test]
+    async fn socks_proxy_fails_the_sync_naming_the_scheme() {
+        let (result, log) = collect_through("socks5://user:s3cret@{fixture}").await;
+        let Err(err) = result else {
+            panic!("a SOCKS proxy must fail the Sync");
+        };
+        let err = err.to_string();
+        assert!(err.contains("'socks5'"), "{err}");
+        assert!(!err.contains("s3cret") && !log.contains("s3cret"));
+    }
+
     /// Every crawl skips spider's own sitemap pass (issue #23) and fetches a failed or cut-off
     /// page once more (issue #38), static or rendered.
     #[test]
@@ -2856,10 +3529,39 @@ doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
         let origin = url::Url::parse("https://docs.example/docs/").expect("origin");
         let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
         for render_js in [false, true] {
-            let site = super::configure_website(&origin, &scope, 100, 5, render_js);
+            let site =
+                super::configure_website(&origin, &scope, &WebAccess::private(), 100, 5, render_js);
             assert!(site.configuration.ignore_sitemap, "render_js={render_js}");
             assert_eq!(site.configuration.retry, 1, "render_js={render_js}");
         }
+    }
+
+    /// The route decides, not the URL text: an intranet name looks public, yet its redirects
+    /// may stay on private hosts.
+    #[test]
+    fn redirect_policy_follows_the_route_not_the_url_text() {
+        use spider::configuration::RedirectPolicy;
+
+        let origin = url::Url::parse("http://intra.test/docs/").expect("origin");
+        let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
+        let policy_for = |route: OriginRoute| {
+            let access = WebAccess {
+                route,
+                ..WebAccess::private()
+            };
+            super::configure_website(&origin, &scope, &access, 100, 5, false)
+                .configuration
+                .redirect_policy
+        };
+        assert!(matches!(
+            policy_for(OriginRoute::Private),
+            RedirectPolicy::Strict
+        ));
+        let addresses = vec!["93.184.216.34".parse().expect("ip")];
+        assert!(matches!(
+            policy_for(OriginRoute::Direct { addresses }),
+            RedirectPolicy::Loose
+        ));
     }
 
     /// Issue #23: when `sitemap.xml` is missing, spider's own sitemap pass reads the site root to
@@ -3131,6 +3833,349 @@ setTimeout(function () {{
     }
 
     #[cfg(feature = "chrome")]
+    #[test]
+    fn chrome_url_sync_carries_the_unpinned_warning() {
+        use super::super::browser::CHROME_URL_UNPINNED_WARNING;
+
+        let direct = OriginRoute::Direct { addresses: vec![] };
+        let proxied = proxied("http://proxy.example:3128");
+        for (render_js, chrome_url_set, route, expected) in [
+            (true, true, &direct, Some(CHROME_URL_UNPINNED_WARNING)),
+            (true, true, &proxied, Some(CHROME_URL_UNPINNED_WARNING)),
+            (true, true, &OriginRoute::Private, None),
+            (true, false, &direct, None),
+            (false, true, &direct, None),
+            (false, false, &direct, None),
+        ] {
+            assert_eq!(
+                super::unpinned_warning(render_js, chrome_url_set, route),
+                expected,
+                "render_js={render_js} chrome_url_set={chrome_url_set} {route:?}"
+            );
+        }
+    }
+
+    /// The page waits for the markers Citadel's script writes, then leaves for another server:
+    /// after spider settled the page's final URL, before it reads the document. Neither that
+    /// document nor the pages it links to may be crawled, whether the page is the first of the
+    /// crawl or found through a link (spider handles the two in different code).
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_never_stores_or_follows_a_document_the_page_navigated_to() {
+        let _chrome = chrome_slots(1).await;
+        navigate_away_from("/docs/", 8).await;
+        navigate_away_from("/docs/linked", 2).await;
+    }
+
+    /// Sync a site whose page at `path` navigates to a private server, for at least `min_rounds`
+    /// rounds and until one round read that server's document and refused it.
+    #[cfg(feature = "chrome")]
+    async fn navigate_away_from(path: &str, min_rounds: usize) {
+        // The navigation wins its race in most rounds on an idle machine. Even if a loaded one
+        // brings that down to one round in four, 40 losses in a row happen once in 100,000 runs.
+        const MAX_ROUNDS: usize = 40;
+        let private = FixtureState::default();
+        let links = ["/docs/leakedpath?t=secret", "leakedrel"];
+        private.set_html("/", StatusCode::OK, &raw_page("privatetoken", &links));
+        let (private_addr, private_server) = spawn_fixture_server(private.clone()).await;
+        let state = FixtureState::default();
+        state.set_html("/docs/", StatusCode::OK, &raw_page("indextoken", &[path]));
+        // Served, so that a followed link would end as a stored page.
+        state.set_html("/docs/leakedpath", StatusCode::OK, &raw_page("Leak", &[]));
+        state.set_html(
+            path,
+            StatusCode::OK,
+            &format!(
+                r#"<html><head><title>Host</title></head><body><main><h1>Host</h1>
+<p>origintoken</p><p style="display:none">hidden</p></main><script>
+new MutationObserver(function () {{
+  location.href = "http://{private_addr}/";
+  // Hold Citadel's script until the other document is ready to replace this one.
+  for (var end = performance.now() + 300; performance.now() < end;) {{}}
+}}).observe(
+  document, {{ subtree: true, attributes: true, attributeFilter: ["data-citadel-hidden"] }});
+</script></body></html>"#
+            ),
+        );
+        let params = AddSourceParams {
+            render_js: true,
+            max_pages: Some(10),
+            ..Default::default()
+        };
+        let site = add_unsynced_docs_source(&state, params).await;
+        let page_uri = format!("http://{}{path}", site.addr);
+
+        let (mut rounds, mut stored, mut refused, mut unread) = (0, 0, 0, 0);
+        let mut leaked_uris = Vec::new();
+        while rounds < min_rounds || (refused == 0 && rounds < MAX_ROUNDS) {
+            rounds += 1;
+            let pages = super::collect(&site.source, false, &WebAccess::private())
+                .await
+                .expect("collect");
+            let mut seen = false;
+            for outcome in &pages.outcomes {
+                let (PageIngestOutcome::Ready { uri, .. }
+                | PageIngestOutcome::Failed { uri, .. }
+                | PageIngestOutcome::Retired { uri }
+                | PageIngestOutcome::Escaped { uri }) = outcome;
+                if *uri != page_uri {
+                    if uri.contains("leaked") {
+                        leaked_uris.push(uri.clone());
+                    }
+                    continue;
+                }
+                seen = true;
+                match outcome {
+                    PageIngestOutcome::Ready { doc, .. }
+                        if doc.content_md.contains("privatetoken") =>
+                    {
+                        stored += 1;
+                    }
+                    // Read before the navigation took hold.
+                    PageIngestOutcome::Ready { doc, .. } => {
+                        assert!(doc.content_md.contains("origintoken"), "round {rounds}");
+                        assert_eq!(pages.warnings, [""; 0], "round {rounds}");
+                    }
+                    // The read hit the navigation itself and got no document at all.
+                    PageIngestOutcome::Failed { error_message, .. }
+                        if error_message == "HTTP 504 Gateway Timeout" =>
+                    {
+                        unread += 1;
+                    }
+                    PageIngestOutcome::Failed { error_message, .. } => {
+                        refused += 1;
+                        assert_eq!(
+                            error_message,
+                            "HTTP 200: the page navigated to another document while it was being \
+                             read; any earlier copy was kept"
+                        );
+                        let [warning] = pages.warnings.as_slice() else {
+                            panic!("round {rounds}: one warning, got {:?}", pages.warnings);
+                        };
+                        assert!(warning.contains(&page_uri), "{warning}");
+                        assert!(!warning.contains(&private_addr.to_string()), "{warning}");
+                    }
+                    _ => panic!("round {rounds}: {uri} was neither stored nor failed"),
+                }
+            }
+            assert!(seen, "round {rounds}: no result for {page_uri}");
+        }
+        site.server.abort();
+        private_server.abort();
+
+        let tally =
+            format!("{path}: {rounds} rounds, {stored} stored, {refused} refused, {unread} unread");
+        let mut leaked_requests = requested(&state);
+        leaked_requests.retain(|uri| uri.contains("leaked"));
+        assert_eq!(stored, 0, "the other document was stored ({tally})");
+        assert!(
+            leaked_requests.is_empty() && leaked_uris.is_empty(),
+            "links of the other document were followed ({tally}): {} requests {leaked_requests:?}, \
+             {} URIs {leaked_uris:?}",
+            leaked_requests.len(),
+            leaked_uris.len()
+        );
+        assert!(
+            refused > 0,
+            "no round read the other document, so nothing was tested ({tally})"
+        );
+        assert!(!requested(&private).is_empty());
+    }
+
+    /// Nothing resolves these names, so only the pin can lead Chrome to the fixture. The HTTP
+    /// client cannot reach it either, which alone must not fail the crawl.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_crawls_through_the_pinned_address() {
+        use spider::configuration::CrawlEnhancement;
+
+        let _chrome = chrome_slots(1).await;
+        for (host, pinned) in [("pinned.test", true), ("unpinned.test", false)] {
+            let state = FixtureState::default();
+            state.set_html("/docs/", StatusCode::OK, &raw_page("pinnedtoken", &[]));
+            let (addr, server) = spawn_fixture_server(state.clone()).await;
+            let origin =
+                url::Url::parse(&format!("http://{host}:{}/docs/", addr.port())).expect("origin");
+            let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
+            let lookup = MapLookup::new(&[]);
+            let addresses = pinned.then_some(addr.ip()).into_iter().collect();
+            let route = OriginRoute::Direct { addresses };
+            let access = WebAccess::new(route, Arc::new(lookup.clone()));
+            let mut site = super::configure_website(&origin, &scope, &access, 10, 1, true);
+            // spider asks the system's DNS too, and gives up on a page that takes over 3 s when
+            // the name does not exist: a slow machine would fail this test.
+            site.with_enhancement(CrawlEnhancement::DnsHedge, false);
+
+            let limit = Duration::from_secs(60);
+            let crawl = super::run_website_crawl(&mut site, &origin, true, &access, limit)
+                .await
+                .expect("crawl");
+            server.abort();
+
+            // Only the crawler's client looks names up here, not Citadel's own.
+            let calls = lookup.calls();
+            assert!(
+                !calls.is_empty() && calls.iter().all(|call| call == host),
+                "spider must use the client it was handed when Chrome renders: {calls:?}"
+            );
+            if !pinned {
+                assert_eq!(
+                    requested(&state),
+                    [""; 0],
+                    "nothing else leads to the fixture"
+                );
+                continue;
+            }
+            let mut collected = super::CollectedPages::new(scope, 10, SafetyLevel::Medium, true);
+            collected.add_first_crawl(crawl.pages, crawl.lost);
+            let pages = collected.finish(false).0.expect("a stored page");
+            let [PageIngestOutcome::Ready { doc, .. }] = pages.outcomes.as_slice() else {
+                panic!("one stored page, got {}", pages.outcomes.len());
+            };
+            assert!(doc.content_md.contains("pinnedtoken"), "{}", doc.content_md);
+        }
+    }
+
+    /// Run a rendered crawl of `http://docs.test:<port>/docs/` the way a Sync does and return what
+    /// it would store. Chrome alone resolves `docs.test`, to loopback, as the public DNS could.
+    #[cfg(feature = "chrome")]
+    async fn render_docs_test(port: u16, route: OriginRoute) -> Vec<String> {
+        use super::super::browser::EXTRA_CHROME_ARGS;
+        use spider::configuration::CrawlEnhancement;
+
+        let origin = url::Url::parse(&format!("http://docs.test:{port}/docs/")).expect("origin");
+        let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
+        let access = WebAccess::new(route, Arc::new(MapLookup::new(&[])));
+        let mut site = super::configure_website(&origin, &scope, &access, 10, 1, true);
+        // See `render_js_crawls_through_the_pinned_address`.
+        site.with_enhancement(CrawlEnhancement::DnsHedge, false);
+        let limit = Duration::from_secs(60);
+        let rule = "--host-resolver-rules=MAP docs.test 127.0.0.1".to_string();
+        let crawl = super::run_website_crawl(&mut site, &origin, true, &access, limit);
+        let crawl = EXTRA_CHROME_ARGS
+            .scope(vec![rule], crawl)
+            .await
+            .expect("crawl");
+
+        let mut collected = super::CollectedPages::new(scope, 10, SafetyLevel::Medium, true);
+        collected.add_first_crawl(crawl.pages, crawl.lost);
+        let outcomes = match collected.finish(false).0 {
+            Ok(pages) => pages.outcomes,
+            Err(_) => Vec::new(),
+        };
+        outcomes
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                PageIngestOutcome::Ready { doc, .. } => Some(doc.content_md),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A loopback address nothing listens on.
+    #[cfg(feature = "chrome")]
+    async fn closed_address() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        listener.local_addr().expect("local_addr")
+    }
+
+    /// Behind a proxy nobody checked what the name resolves to, so Chrome must not connect
+    /// itself, not even when the proxy does not answer.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_behind_a_proxy_never_connects_directly() {
+        let _chrome = chrome_slots(1).await;
+        let state = FixtureState::default();
+        state.set_html("/docs/", StatusCode::OK, &raw_page("privatetoken", &[]));
+        let (addr, server) = spawn_fixture_server(state.clone()).await;
+
+        let behind_proxy = proxied(&format!("http://{}", closed_address().await));
+        let stored = render_docs_test(addr.port(), behind_proxy).await;
+        assert_eq!(requested(&state), [""; 0], "Chrome went past the proxy");
+        assert_eq!(stored, [""; 0]);
+
+        // The same name does lead Chrome to the fixture when no proxy is in the way.
+        let stored = render_docs_test(addr.port(), OriginRoute::Private).await;
+        server.abort();
+        assert!(
+            stored.iter().any(|page| page.contains("privatetoken")),
+            "{stored:?}"
+        );
+    }
+
+    /// The fixture plays the proxy: only a rendered page holds the token its script builds.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_reaches_a_proxied_origin_through_the_proxy() {
+        let _chrome = chrome_slots(1).await;
+        let state = FixtureState::default();
+        state.set_html(
+            "/docs/",
+            StatusCode::OK,
+            r#"<html><head><title>Docs</title></head><body><main><h1>Docs</h1><p id="t"></p></main>
+<script>document.getElementById("t").textContent = "via" + "proxytoken";</script></body></html>"#,
+        );
+        let (addr, server) = spawn_fixture_server(state.clone()).await;
+        // Nothing listens at the Origin itself.
+        let port = closed_address().await.port();
+        let stored = render_docs_test(port, proxied(&format!("http://{addr}"))).await;
+        server.abort();
+
+        let requested = requested(&state);
+        let target = format!("http://docs.test:{port}/docs/");
+        assert!(requested.contains(&target), "{requested:?}");
+        assert!(
+            stored.iter().any(|page| page.contains("viaproxytoken")),
+            "{stored:?}"
+        );
+    }
+
+    /// Chrome wraps text in a page of its own and shows XML in a viewer; spider reads the XML
+    /// source out of that viewer.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_stores_documents_that_are_not_html() {
+        let _chrome = chrome_slots(1).await;
+        let state = docs_fixture();
+        for path in ["/docs/feed.xml", "/docs/feed"] {
+            state.set_xml(
+                path,
+                StatusCode::OK,
+                "<feed><entry><p>xmltoken body text</p></entry></feed>",
+            );
+        }
+        state.set_markdown("/docs/note.md", StatusCode::OK, "# Note\n\nmarkdowntoken\n");
+        state.set_text("/docs/plain", StatusCode::OK, "plaintoken\n");
+        let (addr, server) = spawn_fixture_server(state).await;
+        for (path, token) in [
+            ("feed.xml", "xmltoken"),
+            ("feed", "xmltoken"),
+            ("note.md", "markdowntoken"),
+            ("plain", "plaintoken"),
+        ] {
+            let origin = url::Url::parse(&format!("http://{addr}/docs/{path}")).expect("origin");
+            let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
+            let access = WebAccess::private();
+            let mut site = super::configure_website(&origin, &scope, &access, 1, 1, true);
+            let limit = Duration::from_secs(60);
+            let crawl = super::run_website_crawl(&mut site, &origin, true, &access, limit)
+                .await
+                .expect("crawl");
+            let [page] = crawl.pages.as_slice() else {
+                panic!("{path}: one page, got {}", crawl.pages.len());
+            };
+            assert_eq!(page.error_status, None, "{path}");
+            assert!(
+                page.get_html().contains(token),
+                "{path}: {}",
+                page.get_html()
+            );
+            assert!(!page.get_html().contains(super::STAMP_ATTR), "{path}");
+        }
+        server.abort();
+    }
+
+    #[cfg(feature = "chrome")]
     #[tokio::test(flavor = "multi_thread")]
     async fn render_js_without_reachable_browser_is_an_actionable_error() {
         // No Chrome slot: this test launches no browser, it only waits out spider's retries
@@ -3140,7 +4185,7 @@ setTimeout(function () {{
 
         let origin = Url::parse("https://example.com/docs/").expect("url");
         let scope = WebScope::new(&origin, &[], &[]).expect("scope");
-        let mut website = configure_website(&origin, &scope, 5, 1, true);
+        let mut website = configure_website(&origin, &scope, &WebAccess::private(), 5, 1, true);
         website.with_chrome_connection(Some("http://127.0.0.1:9".to_string()));
 
         let err = ensure_render_browser(&website)
@@ -3335,7 +4380,7 @@ setTimeout(function () {{
         source: &crate::ingest::SourceRecord,
     ) -> (crate::error::Result<SyncPages>, super::WebSyncAccounting) {
         let (origin, scope) = super::web_origin_and_scope(source).expect("checked origin");
-        super::collect_with_accounting(source, false, &origin, &scope).await
+        super::collect_with_accounting(source, false, &origin, &scope, &WebAccess::private()).await
     }
 
     /// Write crawled pages the way a Sync does: through the Source lifecycle.
@@ -3430,17 +4475,6 @@ setTimeout(function () {{
 
     /// The `web_sync_summary` line a web Sync's `on_written` hook logs for a write.
     fn summary_line_after_write(site: &UnsyncedSite, ok: bool, took: Duration) -> String {
-        #[derive(Clone, Default)]
-        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("capture lock").extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let captured = Captured::default();
         let writer = captured.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -3449,8 +4483,7 @@ setTimeout(function () {{
             .finish();
         let hook = super::log_after_write(site.source.clone(), super::WebSyncAccounting::default());
         tracing::subscriber::with_default(subscriber, || hook(ok, took));
-        let bytes = captured.0.lock().expect("capture lock").clone();
-        String::from_utf8(bytes).expect("utf-8 log")
+        captured.text()
     }
 
     #[tokio::test]

@@ -214,7 +214,7 @@ pub enum Commands {
     /// Run the all-in-one server (daemon + Web UI + MCP Streamable HTTP on /mcp).
     Serve {
         /// Socket address to bind (also respects CITADEL_BIND).
-        #[arg(long, env = "CITADEL_BIND", default_value = "0.0.0.0:4317")]
+        #[arg(long, env = "CITADEL_BIND", default_value = crate::serve::DEFAULT_SERVE_BIND)]
         bind: String,
 
         /// Hide and refuse the MCP `manage` tool on /mcp (also CITADEL_MCP_READ_ONLY=1).
@@ -2000,6 +2000,20 @@ mod tests {
             Cli::try_parse_from(*args)
                 .unwrap_or_else(|e| panic!("failed to parse {:?}: {e}", args));
         }
+    }
+
+    #[test]
+    fn serve_binds_loopback_by_default() {
+        assert_eq!(crate::serve::DEFAULT_SERVE_BIND, "127.0.0.1:4317");
+        // clap prefers CITADEL_BIND to the default, so a caller's value would hide it.
+        if std::env::var_os("CITADEL_BIND").is_some() {
+            return;
+        }
+        let cli = Cli::try_parse_from(["citadel", "serve"]).expect("serve");
+        let Commands::Serve { bind, .. } = cli.command else {
+            panic!("expected the serve command");
+        };
+        assert_eq!(bind, "127.0.0.1:4317");
     }
 
     #[test]

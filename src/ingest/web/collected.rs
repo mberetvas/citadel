@@ -31,6 +31,11 @@ use crate::ingest::sections::split_sections;
 /// an HTML page over the raw cap does not reject its twin.
 const TWIN_TITLE_SCAN_BYTES: usize = 64 * 1024;
 
+/// The [`Page::error_status`] of a page whose tab went to another document before the crawler read
+/// it (see [`DocumentStamp`](super::DocumentStamp)); its content is dropped.
+pub(super) const NAVIGATED_AWAY: &str =
+    "the page navigated to another document while it was being read";
+
 /// Counts of the pages one web Sync's crawls delivered. When every crawl finishes, each page
 /// received is counted once: as `results_stored`, `results_failed`, or under one of the nine drop
 /// reasons (`unparsable_url` to `binary_file`).
@@ -202,6 +207,14 @@ impl CollectedPages {
         self.counts.stalled
     }
 
+    /// The requested URLs of the pages that failed with [`NAVIGATED_AWAY`].
+    pub(super) fn navigated_away(&self) -> impl Iterator<Item = &str> {
+        self.pages
+            .iter()
+            .filter(|page| navigated_away(page))
+            .map(Page::get_url)
+    }
+
     /// The counts so far, for the summary line of a Sync whose crawl failed.
     pub(super) fn counts(&self) -> &PageCounts {
         &self.counts
@@ -214,6 +227,7 @@ impl CollectedPages {
     pub(super) fn finish(mut self, prune: bool) -> (Result<Collected>, PageCounts) {
         let max_pages = self.max_pages as usize;
         let collected_storable_urls = count_scoped_urls(&self.pages, &self.scope);
+        let navigated_warning = navigated_away_warning(self.navigated_away());
         let pages = std::mem::take(&mut self.pages);
         let (outcomes, ok_count, transport_failures) = build_page_outcomes(
             pages,
@@ -256,6 +270,7 @@ impl CollectedPages {
         let missing_policy = missing_page_policy(end, prune);
         let warnings = budget_warning(&self.counts, &self.redirect_examples, max_pages)
             .into_iter()
+            .chain(navigated_warning)
             .collect();
         let collected = Collected {
             outcomes,
@@ -454,7 +469,7 @@ impl OutcomeBuilder<'_> {
         let status_u16 = page.status_code.as_u16();
         let is_transport = status_u16 == 0
             || status_u16 >= 520
-            || page.error_status.is_some()
+            || (page.error_status.is_some() && !navigated_away(page))
             || page.content_truncated;
         if requested != canonical_url {
             if fetched_ok(page) {
@@ -606,8 +621,14 @@ fn page_failed(page: &Page) -> bool {
     status >= 400 || status == 0 || page.error_status.is_some() || page.content_truncated
 }
 
+/// Whether another document was read in the page's place. The server did answer, so this is not a
+/// transport failure.
+fn navigated_away(page: &Page) -> bool {
+    page.error_status.as_deref() == Some(NAVIGATED_AWAY)
+}
+
 /// A page that fetched cleanly with text content.
-fn fetched_ok(page: &Page) -> bool {
+pub(super) fn fetched_ok(page: &Page) -> bool {
     !page_failed(page) && !page.binary_file
 }
 
@@ -854,6 +875,9 @@ fn markdown_twin_urls(url: &Url) -> Vec<Url> {
 fn format_page_error(page: &Page, status_u16: u16) -> String {
     if page.content_truncated && (1..400).contains(&status_u16) {
         return format!("HTTP {status_u16}: page body was cut off; any earlier copy was kept");
+    }
+    if navigated_away(page) {
+        return format!("HTTP {status_u16}: {NAVIGATED_AWAY}; any earlier copy was kept");
     }
     let reason = page.status_code.canonical_reason().unwrap_or("Error");
     match page.error_status.as_deref() {
@@ -1311,6 +1335,23 @@ fn budget_warning(
     ))
 }
 
+/// How many URLs the [`navigated_away_warning`] names.
+const MAX_NAVIGATED_EXAMPLES: usize = 3;
+
+/// One warning for all the pages that navigated away while they were read, or `None`.
+fn navigated_away_warning<'p>(urls: impl Iterator<Item = &'p str>) -> Option<String> {
+    let urls: Vec<&str> = urls.collect();
+    let examples = urls.get(..MAX_NAVIGATED_EXAMPLES).unwrap_or(&urls);
+    (!urls.is_empty()).then(|| {
+        format!(
+            "{} page(s) navigated to another document while being read and were not stored, for \
+             example {}",
+            urls.len(),
+            examples.join(", ")
+        )
+    })
+}
+
 /// Results that stand for a page of their own (stored or failed), leaving out superseded copies.
 fn result_count(outcomes: &[PageIngestOutcome]) -> usize {
     outcomes
@@ -1412,6 +1453,7 @@ mod tests {
                 PageIngestOutcome::Ready { uri, .. } => ("ready", uri.as_str()),
                 PageIngestOutcome::Failed { uri, .. } => ("failed", uri.as_str()),
                 PageIngestOutcome::Retired { uri } => ("retired", uri.as_str()),
+                PageIngestOutcome::Escaped { uri } => panic!("unexpected escaped {uri}"),
             })
             .collect()
     }
@@ -1516,6 +1558,42 @@ mod tests {
             "HTTP 200: page body was cut off; any earlier copy was kept"
         );
         assert_eq!(counts.results_failed, 1);
+    }
+
+    /// The server answered, so the page itself fails (`error`, earlier copy kept), not the Sync.
+    #[test]
+    fn pages_that_navigated_away_fail_and_share_one_warning() {
+        let urls: Vec<String> = (0..5)
+            .map(|i| format!("https://docs.example/docs/p{i}"))
+            .collect();
+        let navigated = |url: &String| {
+            let mut page = page(url);
+            page.error_status = Some(super::NAVIGATED_AWAY.to_string());
+            page
+        };
+
+        let (result, counts) = first_crawl(urls.iter().map(navigated).collect(), 0, 100, false);
+
+        let collected = result.expect("a failed page is still a result");
+        let failed: Vec<_> = urls.iter().map(|url| ("failed", url.as_str())).collect();
+        assert_eq!(results(&collected), failed);
+        for outcome in &collected.outcomes {
+            assert!(matches!(
+                outcome,
+                PageIngestOutcome::Failed { error_message, http_status: Some(200), .. }
+                    if error_message == "HTTP 200: the page navigated to another document while \
+                        it was being read; any earlier copy was kept"
+            ));
+        }
+        assert_eq!(counts.results_failed, 5);
+        assert_eq!(
+            collected.warnings,
+            [format!(
+                "5 page(s) navigated to another document while being read and were not stored, \
+                 for example {}",
+                urls[..3].join(", ")
+            )]
+        );
     }
 
     /// A Sync whose every page was cut off fails, like one whose every page failed to load.
@@ -2134,6 +2212,7 @@ mod tests {
                     PageIngestOutcome::Ready { uri, .. }
                     | PageIngestOutcome::Failed { uri, .. } => stored.push(uri),
                     PageIngestOutcome::Retired { uri } => retired.push(uri),
+                    PageIngestOutcome::Escaped { uri } => panic!("unexpected escaped {uri}"),
                 }
             }
             stored.sort();

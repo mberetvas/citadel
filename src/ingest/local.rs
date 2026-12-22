@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -135,8 +136,14 @@ fn collect_local_outcomes(
     matcher: &PatternMatcher,
     policy: &SafetyPolicy,
 ) -> Result<Vec<PageIngestOutcome>> {
-    let files = collect_markdown_files(canon_root, matcher)?;
-    let mut outcomes = Vec::with_capacity(files.len());
+    let LocalWalk { files, escaped, .. } =
+        collect_markdown_files(source_name, canon_root, matcher)?;
+    let mut outcomes = Vec::with_capacity(files.len() + escaped.len());
+    outcomes.extend(
+        escaped
+            .into_iter()
+            .map(|uri| PageIngestOutcome::Escaped { uri }),
+    );
 
     for (uri, abs_path) in files {
         // A file over the level's ceiling is never read: it becomes an Error page.
@@ -182,7 +189,8 @@ fn collect_local_outcomes(
             }
         };
 
-        let fallback_title = abs_path
+        // From the URI: the path to read may be the target of a symlink with another name.
+        let fallback_title = Path::new(&uri)
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
@@ -227,50 +235,167 @@ fn oversized(source_name: &str, uri: String, err: &SafetyError) -> PageIngestOut
     }
 }
 
-fn collect_markdown_files(root: &Path, matcher: &PatternMatcher) -> Result<Vec<(String, PathBuf)>> {
-    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-    visited_dirs.insert(root.to_path_buf());
-
-    let mut files = Vec::new();
-    walk_dir(root, root, &mut visited_dirs, matcher, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(files)
+/// What the walk of one local Source found.
+#[derive(Default)]
+struct LocalWalk {
+    /// The Markdown files to index: (URI, path to read).
+    files: Vec<(String, PathBuf)>,
+    /// URIs of the symlinks that leave the root and may have pages stored from outside it.
+    escaped: Vec<String>,
+    /// The same symlinks by place on disk: (canonical folder, name in it).
+    escaping_links: Vec<(PathBuf, OsString)>,
+    /// Every entry that leads into a folder, also when the folder was already walked under
+    /// another name: canonical folder -> (canonical parent, name in it).
+    folder_entries: HashMap<PathBuf, Vec<(PathBuf, OsString)>>,
 }
 
-fn walk_dir(
-    root: &Path,
-    dir: &Path,
-    visited_dirs: &mut HashSet<PathBuf>,
+impl LocalWalk {
+    fn record_folder_entry(&mut self, folder: &Path, parent: &Path, name: &OsStr) {
+        self.folder_entries
+            .entry(folder.to_path_buf())
+            .or_default()
+            .push((parent.to_path_buf(), name.to_os_string()));
+    }
+}
+
+/// What stays the same in every folder of one walk.
+struct WalkScope<'a> {
+    source_name: &'a str,
+    canon_root: &'a Path,
+    matcher: &'a PatternMatcher,
+}
+
+fn collect_markdown_files(
+    source_name: &str,
+    canon_root: &Path,
     matcher: &PatternMatcher,
-    out: &mut Vec<(String, PathBuf)>,
+) -> Result<LocalWalk> {
+    let scope = WalkScope {
+        source_name,
+        canon_root,
+        matcher,
+    };
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    visited_dirs.insert(canon_root.to_path_buf());
+
+    let mut walk = LocalWalk::default();
+    walk_dir(
+        &scope,
+        canon_root,
+        Path::new(""),
+        &mut visited_dirs,
+        &mut walk,
+    )?;
+    walk.files.sort_by(|a, b| a.0.cmp(&b.0));
+    add_other_names_of_escaped(&scope, &mut walk);
+    Ok(walk)
+}
+
+/// How many folder entries [`add_other_names_of_escaped`] follows in one walk. Links that
+/// lead into each other can give one folder exponentially many names.
+const MAX_NAME_STEPS: usize = 100_000;
+
+/// Each folder is walked under the first name found only, but a page may be stored under
+/// another one. Add the URI of every escaping link under all names of its folder, following
+/// the folder entries from the link up to the root. No name passes a folder twice: a walk
+/// never enters a folder it is already in, so no page was stored under such a name.
+fn add_other_names_of_escaped(scope: &WalkScope<'_>, walk: &mut LocalWalk) {
+    if walk.folder_entries.values().all(|names| names.len() == 1) {
+        return;
+    }
+    // (the folders passed so far, the path from the last of them to the link)
+    let mut pending: Vec<(Vec<&Path>, PathBuf)> = walk
+        .escaping_links
+        .iter()
+        .map(|(folder, name)| (vec![folder.as_path()], PathBuf::from(name)))
+        .collect();
+    let mut steps = 0;
+    while let Some((passed, rel)) = pending.pop() {
+        let Some(&folder) = passed.last() else {
+            continue;
+        };
+        if folder == scope.canon_root {
+            walk.escaped.extend(relative_path_to_uri(&rel).ok());
+            continue;
+        }
+        for (parent, name) in walk.folder_entries.get(folder).into_iter().flatten() {
+            if passed.contains(&parent.as_path()) {
+                continue;
+            }
+            if steps == MAX_NAME_STEPS {
+                tracing::warn!(
+                    source = scope.source_name,
+                    "folders holding symlinks that leave the Source root have too many names; \
+                     pages stored under some of them may remain"
+                );
+                pending.clear();
+                break;
+            }
+            steps += 1;
+            let mut passed = passed.clone();
+            passed.push(parent);
+            pending.push((passed, Path::new(name).join(&rel)));
+        }
+    }
+    walk.escaped.sort();
+    walk.escaped.dedup();
+}
+
+/// Walk `dir`, a canonical path inside the root. `rel_dir` is the way the walk came to it,
+/// through any symlinks, relative to the root: page URIs are built from it.
+fn walk_dir(
+    scope: &WalkScope<'_>,
+    dir: &Path,
+    rel_dir: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
+    walk: &mut LocalWalk,
 ) -> Result<()> {
     let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|entry| entry.file_name());
 
     for entry in entries {
         let name = entry.file_name();
-        let name_lossy = name.to_string_lossy();
-        if should_skip_entry(&name_lossy) {
+        if should_skip_entry(&name.to_string_lossy()) {
             continue;
         }
 
-        let path = entry.path();
+        let mut path = entry.path();
+        let rel = rel_dir.join(&name);
         let file_type = entry.file_type()?;
 
         if file_type.is_dir() {
             let canon_sub = fs::canonicalize(&path)?;
-            if visited_dirs.insert(canon_sub) {
-                walk_dir(root, &path, visited_dirs, matcher, out)?;
+            walk.record_folder_entry(&canon_sub, dir, &name);
+            if visited_dirs.insert(canon_sub.clone()) {
+                walk_dir(scope, &canon_sub, &rel, visited_dirs, walk)?;
             }
             continue;
         }
 
         if file_type.is_symlink() {
+            let Some(target) = target_inside_root(&path, scope.canon_root) else {
+                tracing::warn!(
+                    source = scope.source_name,
+                    link = %rel.display(),
+                    "symlink leaves the Source root; skipped"
+                );
+                // A link to a file that is not Markdown never had a page. A broken link may
+                // have been a directory link, so it counts whatever its name.
+                let never_had_pages = !is_markdown_file(&rel)
+                    && fs::metadata(&path).is_ok_and(|target| target.is_file());
+                if !never_had_pages {
+                    // No page can be stored under a name that is not UTF-8.
+                    walk.escaped.extend(relative_path_to_uri(&rel).ok());
+                    walk.escaping_links.push((dir.to_path_buf(), name));
+                }
+                continue;
+            };
+            path = target;
             match fs::metadata(&path) {
                 Ok(meta) if meta.is_dir() => {
-                    let canon_sub = fs::canonicalize(&path)?;
-                    if visited_dirs.insert(canon_sub) {
-                        walk_dir(root, &path, visited_dirs, matcher, out)?;
+                    walk.record_folder_entry(&path, dir, &name);
+                    if visited_dirs.insert(path.clone()) {
+                        walk_dir(scope, &path, &rel, visited_dirs, walk)?;
                     }
                     continue;
                 }
@@ -284,23 +409,70 @@ fn walk_dir(
             continue;
         }
 
-        if !is_markdown_file(&path) {
+        if !is_markdown_file(&rel) {
             continue;
         }
 
-        let rel = path.strip_prefix(root).map_err(|err| {
-            VaultError::Other(format!(
-                "failed to compute relative path for '{}': {err}",
-                path.display()
-            ))
-        })?;
-        let uri = relative_path_to_uri(rel)?;
-        if matcher.matches(&uri) {
-            out.push((uri, path));
+        let uri = relative_path_to_uri(&rel)?;
+        if scope.matcher.matches(&uri) {
+            walk.files.push((uri, path));
         }
     }
 
     Ok(())
+}
+
+/// The path to read `link` through, or `None` when it leaves the root: its canonical target,
+/// or the link itself when it is broken and its target path lies inside the root.
+fn target_inside_root(link: &Path, canon_root: &Path) -> Option<PathBuf> {
+    match fs::canonicalize(link) {
+        Ok(target) => target.starts_with(canon_root).then_some(target),
+        Err(_) => broken_link_target(link)
+            .filter(|target| target.starts_with(canon_root))
+            .map(|_| link.to_path_buf()),
+    }
+}
+
+/// How many symlinks [`broken_link_target`] follows, so a cycle of links ends.
+const MAX_LINK_HOPS: usize = 40;
+
+/// Where a broken `link` points, resolved as far as it exists: the longest existing ancestor
+/// of its target is canonical, the rest is applied by name. A target that is itself a broken
+/// link is followed; a cycle ends at its last hop. `None` when a link cannot be read.
+fn broken_link_target(link: &Path) -> Option<PathBuf> {
+    let mut path = link.to_path_buf();
+    let mut resolved = None;
+    for _ in 0..MAX_LINK_HOPS {
+        let (base, missing) = path.ancestors().skip(1).find_map(|ancestor| {
+            let base = fs::canonicalize(ancestor).ok()?;
+            Some((base, path.strip_prefix(ancestor).ok()?))
+        })?;
+        resolved = Some(join_by_name(&base, missing));
+
+        let mut rest = missing.components();
+        let first = base.join(rest.next()?);
+        path = match fs::read_link(&first) {
+            Ok(target) => base.join(target).join(rest.as_path()),
+            Err(_) if first.is_symlink() => return None,
+            Err(_) => return resolved,
+        };
+    }
+    resolved
+}
+
+/// `base` joined with `rest` without touching the disk: `..` drops the last component.
+fn join_by_name(base: &Path, rest: &Path) -> PathBuf {
+    let mut joined = base.to_path_buf();
+    for component in rest.components() {
+        match component {
+            Component::ParentDir => {
+                joined.pop();
+            }
+            Component::Normal(name) => joined.push(name),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    joined
 }
 
 fn should_skip_entry(name: &str) -> bool {
@@ -710,7 +882,9 @@ mod tests {
                     assert!(*insert_if_missing);
                     assert_eq!(*http_status, None);
                 }
-                PageIngestOutcome::Retired { uri } => panic!("unexpected retired {uri}"),
+                PageIngestOutcome::Retired { uri } | PageIngestOutcome::Escaped { uri } => {
+                    panic!("unexpected {uri}")
+                }
             }
         }
 
@@ -719,5 +893,428 @@ mod tests {
             .filter(|o| matches!(o, PageIngestOutcome::Ready { .. }))
             .count();
         assert_eq!(ready, 2, "300 KiB is under the low ceiling");
+    }
+
+    /// Symlinks inside a local Source: `root` is the Source, `outside` its sibling.
+    #[cfg(unix)]
+    mod symlinks {
+        use super::*;
+        use std::os::unix::fs::symlink;
+        use tempfile::TempDir;
+
+        const OUTSIDE_TEXT: &str = "OUTSIDE-ROOT-456";
+
+        struct Folders {
+            _parent: TempDir,
+            vault: TempDir,
+            root: PathBuf,
+            outside: PathBuf,
+        }
+
+        impl Folders {
+            /// `tracing` caches per log statement whether anyone listens, and the thread that
+            /// reaches the statement first can answer for all of them: a test without a
+            /// subscriber would switch the escaping-link warning off for the test that reads
+            /// it. So the first walk over an escaping link has a subscriber, and every other
+            /// test waits for it.
+            fn new() -> Self {
+                static WARNING_REGISTERED: std::sync::Once = std::sync::Once::new();
+                WARNING_REGISTERED.call_once(|| {
+                    let folders = Self::create();
+                    folders.link("../outside/credentials", "leak.md");
+                    folders.log_of_a_walk();
+                });
+                Self::create()
+            }
+
+            fn create() -> Self {
+                let parent = tempdir().expect("parent tempdir");
+                let root = parent.path().join("root");
+                let outside = parent.path().join("outside");
+                fs::create_dir(&root).expect("create root");
+                fs::create_dir(&outside).expect("create outside");
+                fs::write(outside.join("credentials"), OUTSIDE_TEXT).expect("write credentials");
+                fs::write(outside.join("a.md"), format!("# A\n\n{OUTSIDE_TEXT}\n"))
+                    .expect("write outside a.md");
+                Self {
+                    _parent: parent,
+                    vault: tempdir().expect("vault tempdir"),
+                    root,
+                    outside,
+                }
+            }
+
+            fn write(&self, uri: &str) {
+                let path = self.root.join(uri);
+                fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+                fs::write(path, format!("# Page\n\nBody of {uri}.\n")).expect("write page");
+            }
+
+            fn link(&self, target: &str, uri: &str) {
+                symlink(target, self.root.join(uri)).expect("symlink");
+            }
+
+            async fn source(&self) -> LocalVault {
+                LocalVault::new(self.vault.path(), &self.root, "docs").await
+            }
+
+            /// What one walk of the folder logs.
+            fn log_of_a_walk(&self) -> String {
+                #[derive(Clone, Default)]
+                struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+                impl std::io::Write for Captured {
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        self.0.lock().expect("capture lock").extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+
+                let captured = Captured::default();
+                let writer = captured.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish();
+                tracing::subscriber::with_default(subscriber, || {
+                    collect("docs", &self.root, &[], &[], SafetyLevel::Low, false)
+                })
+                .expect("collect");
+                let bytes = captured.0.lock().expect("capture lock").clone();
+                String::from_utf8(bytes).expect("utf-8 log")
+            }
+        }
+
+        /// Every stored page as (URI, status), in URI order.
+        fn pages(vault: &LocalVault) -> Vec<(String, String)> {
+            vault
+                .conn
+                .prepare("SELECT uri, status FROM pages WHERE source_id = ?1 ORDER BY uri")
+                .expect("prepare")
+                .query_map([vault.source_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .expect("query")
+                .collect::<rusqlite::Result<_>>()
+                .expect("rows")
+        }
+
+        fn page(uri: &str, status: &str) -> (String, String) {
+            (uri.to_string(), status.to_string())
+        }
+
+        fn sections_with_outside_text(vault: &LocalVault) -> i64 {
+            vault
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sections WHERE instr(content_md, ?1) > 0",
+                    [OUTSIDE_TEXT],
+                    |r| r.get(0),
+                )
+                .expect("count sections")
+        }
+
+        #[tokio::test]
+        async fn escaping_file_link_is_not_stored() {
+            let folders = Folders::new();
+            folders.write("ok.md");
+            folders.link("../outside/credentials", "leak.md");
+
+            let vault = folders.source().await;
+            vault.sync(false).await;
+
+            assert_eq!(pages(&vault), vec![page("ok.md", "active")]);
+            assert_eq!(sections_with_outside_text(&vault), 0);
+        }
+
+        #[tokio::test]
+        async fn escaping_dir_link_is_not_walked() {
+            let folders = Folders::new();
+            folders.write("ok.md");
+            folders.link("../outside", "ext");
+
+            let vault = folders.source().await;
+            vault.sync(false).await;
+
+            assert_eq!(pages(&vault), vec![page("ok.md", "active")]);
+        }
+
+        #[tokio::test]
+        async fn inside_root_links_still_index() {
+            let folders = Folders::new();
+            folders.write("real/a.md");
+            folders.link("real/a.md", "alias.md");
+            folders.link("real", "dirlink");
+
+            let vault = folders.source().await;
+            let summary = vault.sync(false).await;
+
+            assert_eq!(summary.pages_failed, 0);
+            let pages = pages(&vault);
+            assert!(pages.contains(&page("alias.md", "active")), "{pages:?}");
+            let copies = pages.iter().filter(|(uri, _)| uri.ends_with("/a.md"));
+            assert_eq!(copies.count(), 1, "{pages:?}");
+        }
+
+        #[test]
+        fn a_linked_page_without_a_heading_is_titled_after_the_link() {
+            let folders = Folders::new();
+            fs::write(folders.root.join("target.md"), "No heading.\n").expect("write target");
+            folders.link("target.md", "alias.md");
+
+            let pages =
+                collect("docs", &folders.root, &[], &[], SafetyLevel::Low, false).expect("collect");
+
+            let titles: Vec<(&str, &str)> = pages
+                .outcomes
+                .iter()
+                .filter_map(|outcome| match outcome {
+                    PageIngestOutcome::Ready { uri, doc, .. } => {
+                        Some((uri.as_str(), doc.title.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(titles, vec![("alias.md", "alias"), ("target.md", "target")]);
+        }
+
+        #[tokio::test]
+        async fn stored_escaped_pages_are_purged_without_prune() {
+            let folders = Folders::new();
+            folders.write("leak.md");
+            folders.write("sub/a.md");
+            folders.write("ok.md");
+            let vault = folders.source().await;
+            vault.sync(false).await;
+
+            fs::remove_file(folders.root.join("leak.md")).expect("remove leak.md");
+            fs::remove_dir_all(folders.root.join("sub")).expect("remove sub");
+            folders.link("../outside/credentials", "leak.md");
+            folders.link("../outside", "sub");
+            let summary = vault.sync(false).await;
+
+            assert_eq!(pages(&vault), vec![page("ok.md", "active")]);
+            assert_eq!((summary.pruned, summary.pages_stale), (2, 0));
+        }
+
+        #[tokio::test]
+        async fn broken_link_pointing_outside_is_purged() {
+            let folders = Folders::new();
+            folders.write("gone.md");
+            let vault = folders.source().await;
+            vault.sync(false).await;
+
+            fs::remove_file(folders.root.join("gone.md")).expect("remove gone.md");
+            folders.link("../outside/missing.md", "gone.md");
+            vault.sync(false).await;
+
+            assert_eq!(pages(&vault), vec![]);
+        }
+
+        /// `dirlink` sorts first, so the walk indexes the folder under that name and skips
+        /// `real`, the name the outside text was stored under.
+        #[tokio::test]
+        async fn an_escaped_page_is_purged_under_the_name_the_walk_skips() {
+            let folders = Folders::new();
+            folders.write("real/leak.md");
+            folders.write("real/ok.md");
+            let vault = folders.source().await;
+            vault.sync(false).await;
+
+            fs::remove_file(folders.root.join("real/leak.md")).expect("remove leak.md");
+            folders.link("../../outside/credentials", "real/leak.md");
+            folders.link("real", "dirlink");
+            let summary = vault.sync(false).await;
+
+            assert_eq!(
+                pages(&vault),
+                vec![page("dirlink/ok.md", "active"), page("real/ok.md", "stale")]
+            );
+            assert_eq!((summary.pruned, summary.pages_stale), (1, 1));
+        }
+
+        /// The URIs reported as escaped by a walk of the Source, in the order they come.
+        fn escaped_uris(folders: &Folders) -> Vec<String> {
+            collect("docs", &folders.root, &[], &[], SafetyLevel::Low, false)
+                .expect("collect")
+                .outcomes
+                .into_iter()
+                .filter_map(|outcome| match outcome {
+                    PageIngestOutcome::Escaped { uri } => Some(uri),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn escaping_links_are_reported_under_nested_folder_names() {
+            let folders = Folders::new();
+            fs::create_dir_all(folders.root.join("real/sub")).expect("create real/sub");
+            folders.link("../../outside/credentials", "real/top.md");
+            folders.link("../../../outside", "real/sub/ext");
+            folders.link("real", "dirlink");
+            folders.link("real/sub", "deep");
+            folders.link("sub", "real/again");
+            // A cycle: no walk enters a folder it is already in, so names never repeat one.
+            folders.link("..", "real/sub/up");
+
+            assert_eq!(
+                escaped_uris(&folders),
+                vec![
+                    "deep/ext",
+                    "deep/up/top.md",
+                    "dirlink/again/ext",
+                    "dirlink/sub/ext",
+                    "dirlink/top.md",
+                    "real/again/ext",
+                    "real/sub/ext",
+                    "real/top.md",
+                ]
+            );
+        }
+
+        /// Every level doubles the names of the folders under it: 2^40 for the last one.
+        #[test]
+        fn folders_with_too_many_names_do_not_hang_the_walk() {
+            let folders = Folders::new();
+            let mut deepest = String::new();
+            for _ in 0..40 {
+                fs::create_dir(folders.root.join(format!("{deepest}a"))).expect("create a");
+                folders.link("a", &format!("{deepest}b"));
+                deepest.push_str("a/");
+            }
+            let outside = folders.outside.join("credentials");
+            symlink(outside, folders.root.join(format!("{deepest}leak.md"))).expect("symlink");
+
+            let escaped = escaped_uris(&folders);
+
+            assert!(escaped.contains(&format!("{deepest}leak.md")));
+            assert!(escaped.len() <= MAX_NAME_STEPS, "{}", escaped.len());
+        }
+
+        /// The outside folder of a stored directory link was unmounted or moved.
+        #[tokio::test]
+        async fn broken_dir_link_pointing_outside_is_purged() {
+            let folders = Folders::new();
+            folders.write("ext/a.md");
+            let vault = folders.source().await;
+            vault.sync(false).await;
+
+            fs::remove_dir_all(folders.root.join("ext")).expect("remove ext");
+            folders.link("../outside", "ext");
+            fs::remove_dir_all(&folders.outside).expect("remove outside");
+            vault.sync(false).await;
+
+            assert_eq!(pages(&vault), vec![]);
+        }
+
+        /// `gone.md` points at another link of the root, and that one leaves it.
+        #[tokio::test]
+        async fn broken_link_leaving_through_a_second_link_is_purged() {
+            let folders = Folders::new();
+            folders.write("gone.md");
+            let vault = folders.source().await;
+            vault.sync(false).await;
+
+            fs::remove_file(folders.root.join("gone.md")).expect("remove gone.md");
+            folders.link("hop", "gone.md");
+            folders.link("../outside/missing.md", "hop");
+            vault.sync(false).await;
+
+            assert_eq!(pages(&vault), vec![]);
+        }
+
+        #[tokio::test]
+        async fn broken_link_pointing_inside_stays_a_failed_page() {
+            let folders = Folders::new();
+            folders.write("dead.md");
+            folders.write("loop.md");
+            let vault = folders.source().await;
+            vault.sync(false).await;
+
+            for (target, uri) in [("./nowhere.md", "dead.md"), ("loop.md", "loop.md")] {
+                fs::remove_file(folders.root.join(uri)).expect("remove page");
+                folders.link(target, uri);
+            }
+            let summary = vault.sync(false).await;
+
+            assert_eq!(
+                pages(&vault),
+                vec![page("dead.md", "error"), page("loop.md", "error")]
+            );
+            assert_eq!((summary.pages_failed, summary.pruned), (2, 0));
+        }
+
+        #[test]
+        fn escaping_links_are_reported_whatever_the_patterns() {
+            let folders = Folders::new();
+            folders.link("../outside/credentials", "leak.md");
+            folders.link("../outside", "ext");
+            folders.link("../outside/credentials", "data.txt");
+
+            let excludes = ["leak.md".to_string(), "ext".to_string()];
+            let pages = collect(
+                "docs",
+                &folders.root,
+                &[],
+                &excludes,
+                SafetyLevel::Low,
+                false,
+            )
+            .expect("collect");
+
+            let escaped: Vec<&str> = pages
+                .outcomes
+                .iter()
+                .map(|outcome| match outcome {
+                    PageIngestOutcome::Escaped { uri } => uri.as_str(),
+                    _ => panic!("only escaping links in this folder"),
+                })
+                .collect();
+            assert_eq!(escaped, vec!["ext", "leak.md"], "data.txt never had a page");
+        }
+
+        #[tokio::test]
+        async fn link_to_an_ancestor_is_skipped() {
+            let folders = Folders::new();
+            folders.write("ok.md");
+            folders.link("..", "up");
+
+            let vault = folders.source().await;
+            vault.sync(false).await;
+
+            assert_eq!(pages(&vault), vec![page("ok.md", "active")]);
+        }
+
+        #[tokio::test]
+        async fn symlinked_root_still_indexes_its_files() {
+            let folders = Folders::new();
+            folders.write("a.md");
+            let link_root = folders.root.with_file_name("link_root");
+            symlink(&folders.root, &link_root).expect("symlink root");
+
+            let vault = LocalVault::new(folders.vault.path(), &link_root, "docs").await;
+            let summary = vault.sync(false).await;
+
+            assert_eq!(pages(&vault), vec![page("a.md", "active")]);
+            assert_eq!(summary.pruned, 0);
+        }
+
+        #[test]
+        fn escaping_link_is_logged_without_its_content() {
+            let folders = Folders::new();
+            folders.write("ok.md");
+            folders.link("../outside/credentials", "leak.md");
+
+            let log = folders.log_of_a_walk();
+
+            assert!(
+                log.lines().any(|line| line.contains("WARN")
+                    && line.contains("docs")
+                    && line.contains("leak.md")),
+                "{log}"
+            );
+            assert!(!log.contains(OUTSIDE_TEXT), "{log}");
+        }
     }
 }

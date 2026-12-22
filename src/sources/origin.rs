@@ -1,17 +1,171 @@
 //! Origin classification and the Private-origin rule.
 //!
 //! This is the only place that decides whether an Origin is a Private origin.
-//! The Source lifecycle applies it on `add` and before every web Sync; the
+//! The Source lifecycle applies it through [`OriginGate`] on `add` and before every web
+//! Sync, to the Origin's text and to the addresses its host name resolves to; the
 //! crawler's redirect guard reuses [`is_private_host`].
 
+use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use url::{Host, Url};
 
-use crate::config::ALLOW_PRIVATE_ORIGINS_ENV;
+use super::proxy::ProxySettings;
+use crate::config::{VaultConfig, ALLOW_PRIVATE_ORIGINS_ENV};
 use crate::error::{Result, VaultError};
 use crate::ingest::{canonicalize_local_dir, SourceKind};
+
+/// How long the gate waits for a host name to resolve.
+pub(crate) const ORIGIN_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A host name lookup, in flight.
+pub(crate) type LookupFuture<'a> =
+    Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send + 'a>>;
+
+/// Resolves host names; tests use `MapLookup`.
+pub(crate) trait HostLookup: fmt::Debug + Send + Sync {
+    fn lookup<'a>(&'a self, host: &'a str) -> LookupFuture<'a>;
+}
+
+/// The operating system's resolver.
+#[derive(Debug)]
+pub(crate) struct SystemLookup;
+
+impl HostLookup for SystemLookup {
+    fn lookup<'a>(&'a self, host: &'a str) -> LookupFuture<'a> {
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((host, 0)).await?;
+            Ok(addresses.map(|address| address.ip()).collect())
+        })
+    }
+}
+
+/// How a Sync reaches an Origin the gate accepted.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum OriginRoute {
+    /// A Private origin the vault allows: no connect-time protection.
+    Private,
+    /// A proxy resolves the name: text check only. The URL can hold credentials, so `Debug`
+    /// leaves it out.
+    Proxied { proxy: Url },
+    /// Citadel connects itself to these checked public addresses: full protection. Empty
+    /// only on `add`, for a name that did not resolve.
+    Direct { addresses: Vec<IpAddr> },
+}
+
+impl fmt::Debug for OriginRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Private => f.write_str("Private"),
+            Self::Proxied { .. } => f.debug_struct("Proxied").finish_non_exhaustive(),
+            Self::Direct { addresses } => f
+                .debug_struct("Direct")
+                .field("addresses", addresses)
+                .finish(),
+        }
+    }
+}
+
+/// When the gate runs: a name that does not resolve may be registered, but not synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateMoment {
+    Add,
+    Sync,
+}
+
+/// The Private-origin rule applied to a web Origin and to what its host name resolves to.
+#[derive(Debug, Clone)]
+pub(crate) struct OriginGate {
+    pub(crate) allow_private_origins: bool,
+    pub(crate) lookup: Arc<dyn HostLookup>,
+    pub(crate) proxy: ProxySettings,
+}
+
+impl OriginGate {
+    pub(crate) fn from_config(config: &VaultConfig) -> Self {
+        Self {
+            allow_private_origins: config.allow_private_origins,
+            lookup: Arc::new(SystemLookup),
+            proxy: ProxySettings::from_env(),
+        }
+    }
+
+    /// Refuse a Private origin the vault does not allow; otherwise say how `origin` is reached.
+    pub(crate) async fn check(&self, origin: &str, moment: GateMoment) -> Result<OriginRoute> {
+        let url = parse_web_origin(origin)?;
+        check_private_origin(url.as_str(), self.allow_private_origins)?;
+        if is_private_host(&url) {
+            return Ok(OriginRoute::Private);
+        }
+        if let Some(proxy) = self.proxy.proxy_for(&url) {
+            return Ok(OriginRoute::Proxied { proxy });
+        }
+        let host = match url.host() {
+            Some(Host::Ipv4(ip)) => {
+                return Ok(OriginRoute::Direct {
+                    addresses: vec![ip.into()],
+                })
+            }
+            Some(Host::Ipv6(ip)) => {
+                return Ok(OriginRoute::Direct {
+                    addresses: vec![ip.into()],
+                })
+            }
+            Some(Host::Domain(host)) => host,
+            // `parse_web_origin` already refused this; fail closed.
+            None => {
+                return Err(VaultError::Validation(format!(
+                    "origin URL '{url}' must include a valid host"
+                )))
+            }
+        };
+
+        let addresses = match self.resolve(host).await {
+            Ok(addresses) => addresses,
+            Err(_) if moment == GateMoment::Add => Vec::new(),
+            Err(cause) => {
+                return Err(VaultError::Other(format!(
+                    "could not resolve origin host '{host}': {cause}"
+                )))
+            }
+        };
+        match addresses.iter().find(|ip| is_private_ip(**ip)) {
+            None => Ok(OriginRoute::Direct { addresses }),
+            Some(_) if self.allow_private_origins => Ok(OriginRoute::Private),
+            Some(ip) => Err(VaultError::Validation(format!(
+                "origin URL '{url}' resolves to a private address ({ip}) and is a private \
+                 origin; set {ALLOW_PRIVATE_ORIGINS_ENV}=1 to allow it"
+            ))),
+        }
+    }
+
+    /// [`check`](Self::check) an Origin about to be registered, as the user wrote it. Does
+    /// nothing for a local folder path.
+    pub(crate) async fn check_new(&self, raw_origin: &str) -> Result<()> {
+        if looks_like_url(raw_origin.trim()) {
+            self.check(raw_origin, GateMoment::Add).await?;
+        }
+        Ok(())
+    }
+
+    /// The addresses of `host`, at least one, or why there are none.
+    async fn resolve(&self, host: &str) -> std::result::Result<Vec<IpAddr>, String> {
+        match tokio::time::timeout(ORIGIN_LOOKUP_TIMEOUT, self.lookup.lookup(host)).await {
+            Ok(Ok(addresses)) if addresses.is_empty() => Err("no address found".to_string()),
+            Ok(Ok(addresses)) => Ok(addresses),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err(format!(
+                "timed out after {} s",
+                ORIGIN_LOOKUP_TIMEOUT.as_secs()
+            )),
+        }
+    }
+}
 
 /// Classify a raw Origin as a web URL or a local Markdown folder and normalize it.
 ///
@@ -186,11 +340,14 @@ fn is_private_domain(domain: &str) -> bool {
         return true;
     }
     let unbracketed = normalized.trim_start_matches('[').trim_end_matches(']');
-    unbracketed.parse::<IpAddr>().is_ok_and(is_blocked_ip)
+    unbracketed.parse::<IpAddr>().is_ok_and(is_private_ip)
 }
 
-fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
+/// Whether an address a host name resolved to is private, by the ranges of
+/// [`is_private_host`]. An IPv6 address that embeds an IPv4 one (IPv4-mapped, NAT64, 6to4)
+/// counts as that IPv4 address.
+pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
         IpAddr::V6(v6) => is_blocked_ipv6(v6),
     }
@@ -217,14 +374,17 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     let is_ipv4_mapped = seg[0..6] == [0, 0, 0, 0, 0, 0xffff];
     let is_ipv4_compat = seg[0..6] == [0, 0, 0, 0, 0, 0];
 
-    let blocked_v4_compat = is_ipv4_compat && {
-        let mapped = Ipv4Addr::new(
-            (seg[6] >> 8) as u8,
-            (seg[6] & 0xff) as u8,
-            (seg[7] >> 8) as u8,
-            (seg[7] & 0xff) as u8,
-        );
-        is_blocked_ipv4(mapped)
+    let is_nat64 = seg[0..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    let is_6to4 = seg[0] == 0x2002;
+
+    // A gateway forwards a NAT64 or 6to4 address to the IPv4 address inside it. The prefixes
+    // themselves stay allowed: DNS64 networks use them for public sites.
+    let embedded_v4 = if is_ipv4_compat || is_nat64 {
+        Some(ipv4_from_segments(seg[6], seg[7]))
+    } else if is_6to4 {
+        Some(ipv4_from_segments(seg[1], seg[2]))
+    } else {
+        None
     };
 
     ip.is_loopback()
@@ -233,13 +393,297 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         || is_unique_local
         || is_link_local
         || is_ipv4_mapped
-        || blocked_v4_compat
+        || embedded_v4.is_some_and(is_blocked_ipv4)
+}
+
+fn ipv4_from_segments(high: u16, low: u16) -> Ipv4Addr {
+    Ipv4Addr::from_bits(u32::from(high) << 16 | u32::from(low))
+}
+
+#[cfg(test)]
+pub(crate) use map_lookup::MapLookup;
+
+#[cfg(test)]
+mod map_lookup {
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+    use std::sync::{Arc, Mutex};
+
+    use super::{HostLookup, LookupFuture};
+
+    /// A test lookup over a fixed table; a host outside it is not found. Clones share the
+    /// record of calls.
+    #[derive(Debug, Clone)]
+    pub(crate) struct MapLookup {
+        hosts: HashMap<String, Vec<IpAddr>>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl MapLookup {
+        pub(crate) fn new(hosts: &[(&str, &[&str])]) -> Self {
+            let hosts = hosts
+                .iter()
+                .map(|(host, ips)| {
+                    let ips = ips.iter().map(|ip| ip.parse().expect("ip")).collect();
+                    (host.to_string(), ips)
+                })
+                .collect();
+            Self {
+                hosts,
+                calls: Arc::default(),
+            }
+        }
+
+        /// The hosts looked up so far.
+        pub(crate) fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("calls lock").clone()
+        }
+    }
+
+    impl HostLookup for MapLookup {
+        fn lookup<'a>(&'a self, host: &'a str) -> LookupFuture<'a> {
+            self.calls
+                .lock()
+                .expect("calls lock")
+                .push(host.to_string());
+            let answer =
+                self.hosts.get(host).cloned().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "unknown host")
+                });
+            Box::pin(std::future::ready(answer))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn gate(
+        allow_private_origins: bool,
+        lookup: impl HostLookup + 'static,
+        proxy: ProxySettings,
+    ) -> OriginGate {
+        OriginGate {
+            allow_private_origins,
+            lookup: Arc::new(lookup),
+            proxy,
+        }
+    }
+
+    fn direct(addresses: &[&str]) -> OriginRoute {
+        OriginRoute::Direct {
+            addresses: addresses.iter().map(|ip| ip.parse().expect("ip")).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_refuses_names_resolving_private() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "192.168.1.9",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:5",
+        ] {
+            let g = gate(
+                false,
+                MapLookup::new(&[("docs.test", &[ip])]),
+                ProxySettings::default(),
+            );
+            let err = g
+                .check("http://docs.test/", GateMoment::Sync)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, VaultError::Validation(_)), "{ip}: {err:?}");
+            let err = err.to_string();
+            assert!(err.contains("resolves to a private address"), "{ip}: {err}");
+            assert!(
+                err.contains(ip) && err.contains("CITADEL_ALLOW_PRIVATE_ORIGINS=1"),
+                "{ip}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_judges_a_mapped_answer_as_the_ipv4_address_it_carries() {
+        let lookup = MapLookup::new(&[("docs.test", &["::ffff:93.184.216.34"])]);
+        let g = gate(false, lookup, ProxySettings::default());
+        assert_eq!(
+            g.check("https://docs.test/", GateMoment::Sync)
+                .await
+                .unwrap(),
+            direct(&["::ffff:93.184.216.34"])
+        );
+    }
+
+    #[test]
+    fn an_ipv6_address_that_embeds_an_ipv4_one_is_judged_by_it() {
+        for (address, private) in [
+            // NAT64: 10.0.0.5, 127.0.0.1, 93.184.216.34.
+            ("64:ff9b::a00:5", true),
+            ("64:ff9b::7f00:1", true),
+            ("64:ff9b::5db8:d822", false),
+            // 6to4: 10.0.0.5, 192.168.1.1, 93.184.216.34.
+            ("2002:0a00:0005::1", true),
+            ("2002:c0a8:0101::1", true),
+            ("2002:5db8:d822::1", false),
+        ] {
+            let ip: IpAddr = address.parse().expect("ip");
+            assert_eq!(is_private_ip(ip), private, "{address}");
+            // The same rule holds for an address written in a URL.
+            let url = Url::parse(&format!("http://[{address}]/")).expect("url");
+            assert_eq!(is_private_host(&url), private, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_refuses_a_mixed_public_and_private_answer() {
+        let g = gate(
+            false,
+            MapLookup::new(&[("docs.test", &["93.184.216.34", "10.0.0.5"])]),
+            ProxySettings::default(),
+        );
+        assert!(g
+            .check("https://docs.test/", GateMoment::Add)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn gate_routes() {
+        let lookup = MapLookup::new(&[
+            ("pub.test", &["93.184.216.34"]),
+            ("intra.test", &["10.0.0.5"]),
+        ]);
+        let strict = gate(false, lookup.clone(), ProxySettings::default());
+        for origin in ["https://pub.test/", "https://93.184.216.34/"] {
+            assert_eq!(
+                strict.check(origin, GateMoment::Sync).await.unwrap(),
+                direct(&["93.184.216.34"]),
+                "{origin}"
+            );
+        }
+        let allow = gate(true, lookup.clone(), ProxySettings::default());
+        for origin in ["http://intra.test/", "http://127.0.0.1:8080/"] {
+            assert_eq!(
+                allow.check(origin, GateMoment::Sync).await.unwrap(),
+                OriginRoute::Private,
+                "{origin}"
+            );
+        }
+        assert_eq!(
+            allow
+                .check("https://pub.test/", GateMoment::Sync)
+                .await
+                .unwrap(),
+            direct(&["93.184.216.34"])
+        );
+        // Only names are looked up, never an address.
+        assert_eq!(lookup.calls(), ["pub.test", "intra.test", "pub.test"]);
+    }
+
+    #[tokio::test]
+    async fn gate_stands_down_behind_a_proxy_but_keeps_the_text_check() {
+        let proxy = ProxySettings::from_values(
+            Some("http://p:3128"),
+            Some("http://p:3128"),
+            None,
+            Some("intra.test"),
+        );
+        let lookup = MapLookup::new(&[("intra.test", &["10.0.0.5"])]);
+        let g = gate(false, lookup.clone(), proxy);
+        assert_eq!(
+            g.check("https://pub.test/", GateMoment::Sync)
+                .await
+                .unwrap(),
+            OriginRoute::Proxied {
+                proxy: Url::parse("http://p:3128").expect("proxy")
+            }
+        );
+        assert!(lookup.calls().is_empty(), "the proxy resolves the name");
+        // A private literal is still refused, and a NO_PROXY name is direct, so checked.
+        assert!(g
+            .check("http://127.0.0.1/", GateMoment::Sync)
+            .await
+            .is_err());
+        assert!(g
+            .check("http://intra.test/", GateMoment::Sync)
+            .await
+            .is_err());
+        assert_eq!(lookup.calls(), ["intra.test"]);
+    }
+
+    #[tokio::test]
+    async fn gate_resolution_failure_registers_on_add_and_fails_a_sync() {
+        let lookup = MapLookup::new(&[("empty.test", &[])]);
+        let g = gate(false, lookup, ProxySettings::default());
+        for host in ["nowhere.test", "empty.test"] {
+            let origin = format!("https://{host}/");
+            assert_eq!(
+                g.check(&origin, GateMoment::Add).await.unwrap(),
+                direct(&[])
+            );
+            let err = g.check(&origin, GateMoment::Sync).await.unwrap_err();
+            assert!(matches!(err, VaultError::Other(_)), "{err:?}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("could not resolve origin host '{host}': ")),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_times_out_a_lookup_that_never_answers() {
+        #[derive(Debug)]
+        struct NeverAnswers;
+        impl HostLookup for NeverAnswers {
+            fn lookup<'a>(&'a self, _host: &'a str) -> LookupFuture<'a> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        tokio::time::pause();
+        let g = gate(false, NeverAnswers, ProxySettings::default());
+        let err = g
+            .check("https://slow.test/", GateMoment::Sync)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("could not resolve origin host 'slow.test': timed out after 5 s"),
+            "{err}"
+        );
+        assert_eq!(
+            g.check("https://slow.test/", GateMoment::Add)
+                .await
+                .unwrap(),
+            direct(&[])
+        );
+    }
+
+    #[test]
+    fn a_route_never_prints_its_proxy() {
+        let route = OriginRoute::Proxied {
+            proxy: Url::parse("http://user:pw@p:3128").expect("proxy"),
+        };
+        let printed = format!("{route:?}");
+        assert!(printed.contains("Proxied"), "{printed}");
+        for part in ["user", "pw", "3128"] {
+            assert!(!printed.contains(part), "`{part}` leaked: {printed}");
+        }
+        assert_eq!(
+            format!("{:?}", direct(&["93.184.216.34"])),
+            "Direct { addresses: [93.184.216.34] }"
+        );
+    }
 
     fn validate_web(raw: &str) -> Result<String> {
         match classify_origin(raw)? {
