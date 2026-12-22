@@ -917,6 +917,15 @@ async fn execute_web_crawl(
         tracing::warn!(source = %source.name, "{}", connect::PROXIED_WARNING);
         warnings.push(connect::PROXIED_WARNING.to_string());
     }
+    #[cfg(feature = "chrome")]
+    if let Some(warning) = unpinned_warning(
+        source.render_js,
+        super::browser::chrome_url_set(),
+        &access.route,
+    ) {
+        tracing::warn!(source = %source.name, "{warning}");
+        warnings.push(warning.to_string());
+    }
 
     let discovery_start = std::time::Instant::now();
     let seed_urls = finish_step(
@@ -1005,7 +1014,14 @@ async fn run_crawls(
     let first = finish_step(
         &mut acc.first_crawl_ms,
         first_crawl_start,
-        run_website_crawl(&mut primary, source.render_js, access, CRAWL_STALL_LIMIT).await,
+        run_website_crawl(
+            &mut primary,
+            origin,
+            source.render_js,
+            access,
+            CRAWL_STALL_LIMIT,
+        )
+        .await,
     )?;
     acc.delay_ms = Some(millis(primary.get_delay()));
     collected.add_first_crawl(first.pages, first.lost);
@@ -1015,7 +1031,7 @@ async fn run_crawls(
     }
 
     let later_crawls_start = std::time::Instant::now();
-    let later_crawls = run_later_crawls(source, scope, access, seed_urls, collected).await;
+    let later_crawls = run_later_crawls(source, origin, scope, access, seed_urls, collected).await;
     finish_step(&mut acc.later_crawls_ms, later_crawls_start, later_crawls)
 }
 
@@ -1023,6 +1039,7 @@ async fn run_crawls(
 /// each limited to what is left of the page budget.
 async fn run_later_crawls(
     source: &SourceRecord,
+    origin: &Url,
     scope: &WebScope,
     access: &WebAccess,
     seed_urls: Vec<Url>,
@@ -1042,8 +1059,14 @@ async fn run_later_crawls(
             source.max_depth,
             source.render_js,
         );
-        let crawl =
-            run_website_crawl(&mut seed_site, source.render_js, access, CRAWL_STALL_LIMIT).await?;
+        let crawl = run_website_crawl(
+            &mut seed_site,
+            origin,
+            source.render_js,
+            access,
+            CRAWL_STALL_LIMIT,
+        )
+        .await?;
         collected.add_later_crawl(&seed, crawl.pages, crawl.lost);
         if crawl.stalled {
             collected.mark_stalled();
@@ -1127,17 +1150,47 @@ async fn ensure_render_browser(website: &Website) -> Result<()> {
     }
 }
 
+/// The pin for the Chrome that renders `origin`: its host name at the first address the gate
+/// checked. `None` when there is no name to pin (an IP literal) or no checked address: on a
+/// Private origin, and behind a proxy, which resolves names itself.
+#[cfg(feature = "chrome")]
+fn host_pin(origin: &Url, access: &WebAccess) -> Option<super::browser::HostPin> {
+    let OriginRoute::Direct { addresses } = &access.route else {
+        return None;
+    };
+    Some(super::browser::HostPin {
+        host: origin.domain()?.to_string(),
+        address: *addresses.first()?,
+    })
+}
+
+/// The warning for a rendered Sync through `CHROME_URL`, whose browser Citadel cannot pin. A
+/// Private origin needs none: it has no connect-time protection to miss.
+#[cfg(feature = "chrome")]
+fn unpinned_warning(
+    render_js: bool,
+    chrome_url_set: bool,
+    route: &OriginRoute,
+) -> Option<&'static str> {
+    (render_js && chrome_url_set && *route != OriginRoute::Private)
+        .then_some(super::browser::CHROME_URL_UNPINNED_WARNING)
+}
+
 /// Give a `render_js` crawl its own browser: a remote one from `CHROME_URL` when set (checked
-/// up front), otherwise a private headless Chrome launched for this crawl only.
+/// up front), otherwise a private headless Chrome launched for this crawl only, pinned to the
+/// address the gate checked for `origin`.
 #[cfg(feature = "chrome")]
 async fn prepare_render_browser(
     website: &mut Website,
+    origin: &Url,
+    access: &WebAccess,
 ) -> Result<Option<super::browser::RenderBrowser>> {
-    if std::env::var_os(super::browser::CHROME_URL_ENV).is_some() {
+    if super::browser::chrome_url_set() {
         ensure_render_browser(website).await?;
         return Ok(None);
     }
-    let browser = super::browser::RenderBrowser::launch().await?;
+    let pin = host_pin(origin, access);
+    let browser = super::browser::RenderBrowser::launch(pin.as_ref()).await?;
     website.with_chrome_connection(Some(browser.websocket_url()));
     Ok(Some(browser))
 }
@@ -1202,23 +1255,25 @@ const STALL_DRAIN: Duration = Duration::from_secs(2);
 /// `stall_limit` is stopped (a page or connection that never answers, or a loop inside spider),
 /// and the pages finished so far are returned with `stalled` set. On a rendered crawl, a
 /// browser-reported 4xx is checked against the server (`access` builds the client) before the
-/// pages are returned.
+/// pages are returned. `origin` is the Source's Origin, whose host the browser is pinned to.
 async fn run_website_crawl(
     website: &mut Website,
+    #[cfg_attr(not(feature = "chrome"), allow(unused_variables))] origin: &Url,
     render_js: bool,
     access: &WebAccess,
     stall_limit: Duration,
 ) -> Result<CrawlOutput> {
-    #[cfg(feature = "chrome")]
-    let render_browser = if render_js {
-        prepare_render_browser(website).await?
-    } else {
-        None
-    };
-    // spider takes the client when a crawl starts, so each crawl is handed its own.
+    // spider takes the client when a crawl starts, so each crawl is handed its own. Built before
+    // the browser starts: nothing may fail between its launch and its shutdown.
     if let Some(client) = connect::crawler_client(website, access)? {
         website.set_http_client(client);
     }
+    #[cfg(feature = "chrome")]
+    let render_browser = if render_js {
+        prepare_render_browser(website, origin, access).await?
+    } else {
+        None
+    };
 
     // The collector keeps pages here, not in its return value, so a stalled crawl's pages
     // survive the collector being stopped.
@@ -2769,7 +2824,8 @@ setTimeout(function () {
         let access = WebAccess::private();
         let mut site = super::configure_website(&origin, &scope, &access, 100, 5, false);
 
-        let crawl = super::run_website_crawl(&mut site, false, &access, Duration::from_secs(2));
+        let crawl =
+            super::run_website_crawl(&mut site, &origin, false, &access, Duration::from_secs(2));
         let output = tokio::time::timeout(Duration::from_secs(20), crawl)
             .await
             .unwrap_or_else(|_| {
@@ -2989,7 +3045,7 @@ doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
         let origin = url::Url::parse(origin).expect("origin");
         let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
         let mut site = super::configure_website(&origin, &scope, access, 10, 1, false);
-        super::run_website_crawl(&mut site, false, access, Duration::from_secs(30))
+        super::run_website_crawl(&mut site, &origin, false, access, Duration::from_secs(30))
             .await
             .expect("crawl")
             .pages
@@ -3533,6 +3589,107 @@ setTimeout(function () {{
         let (first, second) = tokio::join!(add_js_links_source(true), add_js_links_source(true));
         assert_eq!(first.pages_added, 3, "first sync: {first:?}");
         assert_eq!(second.pages_added, 3, "second sync: {second:?}");
+    }
+
+    #[cfg(feature = "chrome")]
+    #[test]
+    fn only_a_direct_named_origin_is_pinned() {
+        let direct = |addresses: &[&str]| OriginRoute::Direct {
+            addresses: addresses.iter().map(|a| a.parse().expect("ip")).collect(),
+        };
+        let pin_for = |origin: &str, route: OriginRoute| {
+            let origin = url::Url::parse(origin).expect("origin");
+            let access = WebAccess::new(route, Arc::new(MapLookup::new(&[])));
+            super::host_pin(&origin, &access).map(|pin| (pin.host, pin.address.to_string()))
+        };
+        let named = "https://docs.example.com/";
+
+        assert_eq!(
+            pin_for(named, direct(&["93.184.216.34", "93.184.216.35"])),
+            Some(("docs.example.com".to_string(), "93.184.216.34".to_string())),
+            "the first checked address"
+        );
+        for (origin, route) in [
+            ("https://93.184.216.34/", direct(&["93.184.216.34"])),
+            ("https://[2606:2800::1]/", direct(&["2606:2800::1"])),
+            (named, direct(&[])),
+            (named, OriginRoute::Private),
+            (named, proxied("http://proxy.example:3128")),
+        ] {
+            assert_eq!(pin_for(origin, route.clone()), None, "{origin} {route:?}");
+        }
+    }
+
+    #[cfg(feature = "chrome")]
+    #[test]
+    fn chrome_url_sync_carries_the_unpinned_warning() {
+        use super::super::browser::CHROME_URL_UNPINNED_WARNING;
+
+        let direct = OriginRoute::Direct { addresses: vec![] };
+        let proxied = proxied("http://proxy.example:3128");
+        for (render_js, chrome_url_set, route, expected) in [
+            (true, true, &direct, Some(CHROME_URL_UNPINNED_WARNING)),
+            (true, true, &proxied, Some(CHROME_URL_UNPINNED_WARNING)),
+            (true, true, &OriginRoute::Private, None),
+            (true, false, &direct, None),
+            (false, true, &direct, None),
+            (false, false, &direct, None),
+        ] {
+            assert_eq!(
+                super::unpinned_warning(render_js, chrome_url_set, route),
+                expected,
+                "render_js={render_js} chrome_url_set={chrome_url_set} {route:?}"
+            );
+        }
+    }
+
+    /// Nothing resolves `pinned.test`, so only the pin can lead Chrome to the fixture. The HTTP
+    /// clients cannot reach it either, which alone must not fail the Sync.
+    #[cfg(feature = "chrome")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn render_js_crawls_through_the_pinned_address() {
+        let _chrome = chrome_slots(1).await;
+        let state = FixtureState::default();
+        state.set_html("/docs/", StatusCode::OK, &raw_page("pinnedtoken", &[]));
+        let params = AddSourceParams {
+            render_js: true,
+            ..Default::default()
+        };
+        let site = add_unsynced_docs_source(&state, params).await;
+        let mut source = site.source.clone();
+        source.origin = format!("http://pinned.test:{}/docs/", site.addr.port());
+        let lookup = MapLookup::new(&[]);
+        let route = OriginRoute::Direct {
+            addresses: vec![site.addr.ip()],
+        };
+        let access = WebAccess::new(route, Arc::new(lookup.clone()));
+        // A Sync seeds with Citadel's own client first: count those lookups to tell them from
+        // the crawler's.
+        let (origin, scope) = super::web_origin_and_scope(&source).expect("checked origin");
+        super::discover_seed_urls(&origin, &scope, &access).await;
+        let seeding = lookup.calls().len();
+
+        let result = super::collect(&source, false, &access).await;
+        site.server.abort();
+
+        let pages = result.expect("collect");
+        let stored: Vec<&str> = pages
+            .outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                PageIngestOutcome::Ready { doc, .. } => Some(doc.content_md.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert!(stored[0].contains("pinnedtoken"), "{stored:?}");
+        assert_eq!(pages.warnings, [""; 0]);
+        let calls = lookup.calls();
+        assert!(
+            calls.len() > 2 * seeding,
+            "spider must use the client it was handed when Chrome renders: {seeding} {calls:?}"
+        );
+        assert!(calls.iter().all(|host| host == "pinned.test"), "{calls:?}");
     }
 
     #[cfg(feature = "chrome")]

@@ -7,6 +7,7 @@
 //! collide and a missing browser surfaces as one actionable error.
 
 use std::ffi::OsStr;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -37,6 +38,9 @@ const SHUTDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Environment variable spider reads to reach an already-running browser.
 pub(crate) const CHROME_URL_ENV: &str = "CHROME_URL";
 
+/// The Sync warning for a rendered crawl in a browser Citadel cannot pin (see [`HostPin`]).
+pub(crate) const CHROME_URL_UNPINNED_WARNING: &str = "render_js uses the browser at CHROME_URL: only the pre-Sync check protects it against private addresses";
+
 /// Environment variable that launches Chrome without its sandbox when set to `1` or `true`.
 /// Explicit opt-out only: Citadel never drops the sandbox on its own outside a container.
 pub(crate) const CHROME_NO_SANDBOX_ENV: &str = "CITADEL_CHROME_NO_SANDBOX";
@@ -45,6 +49,37 @@ pub(crate) const NO_BROWSER_ERROR: &str = "render_js needs a Chrome or Chromium 
 
 /// Chrome's own guide to the AppArmor restriction on unprivileged user namespaces.
 const APPARMOR_USERNS_DOC: &str = "https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md";
+
+/// Whether [`CHROME_URL_ENV`] names a running browser to use instead of launching one.
+pub(crate) fn chrome_url_set() -> bool {
+    std::env::var_os(CHROME_URL_ENV).is_some()
+}
+
+/// The one address Chrome connects to for `host`. Chrome resolves names itself, so without a
+/// pin a name could lead it to a private address after the Origin gate checked it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostPin {
+    /// The domain of a parsed URL, never raw input.
+    pub host: String,
+    pub address: IpAddr,
+}
+
+impl HostPin {
+    /// Chrome flags for the pin. A proxy would resolve the name itself, so none is used.
+    pub(crate) fn chrome_args(&self) -> [String; 2] {
+        // A URL's domain holds no space, so it cannot add a rule. It can hold a comma, where Chrome
+        // splits rules, but Chrome never connects to such a host, pinned or not.
+        let host = &self.host;
+        let address = match self.address {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        [
+            format!("--host-resolver-rules=MAP {host} {address}"),
+            "--no-proxy-server".to_string(),
+        ]
+    }
+}
 
 /// A headless Chrome owned by one crawl. Close it with [`RenderBrowser::shutdown`]; dropping it
 /// without shutting down still stops the event loop and removes the profile directory.
@@ -59,7 +94,8 @@ impl RenderBrowser {
     /// Launch a headless Chrome with a private profile, or return [`NO_BROWSER_ERROR`] when no
     /// browser executable is installed or it fails to start. A start that fails because Chrome's
     /// sandbox is unavailable (AppArmor, root) returns an error naming those fixes instead.
-    pub(crate) async fn launch() -> Result<Self> {
+    /// With a `pin`, Chrome connects to that address for the pinned host.
+    pub(crate) async fn launch(pin: Option<&HostPin>) -> Result<Self> {
         let profile = tempfile::Builder::new()
             .prefix("citadel-chrome-")
             .tempdir()
@@ -80,6 +116,9 @@ impl RenderBrowser {
                 );
             }
             builder = builder.no_sandbox();
+        }
+        if let Some(pin) = pin {
+            builder = builder.args(pin.chrome_args());
         }
         let config = builder
             .user_data_dir(profile.path())
@@ -213,8 +252,27 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::{
-        browser_error, chrome_sandbox_enabled, find_browser_on_path, CHROME_NO_SANDBOX_ENV,
+        browser_error, chrome_sandbox_enabled, find_browser_on_path, HostPin, CHROME_NO_SANDBOX_ENV,
     };
+
+    #[test]
+    fn host_pin_chrome_args() {
+        let pin = |address: &str| HostPin {
+            host: "docs.example.com".to_string(),
+            address: address.parse().expect("address"),
+        };
+        assert_eq!(
+            pin("93.184.216.34").chrome_args(),
+            [
+                "--host-resolver-rules=MAP docs.example.com 93.184.216.34",
+                "--no-proxy-server"
+            ]
+        );
+        assert_eq!(
+            pin("2001:db8::1").chrome_args()[0],
+            "--host-resolver-rules=MAP docs.example.com [2001:db8::1]"
+        );
+    }
 
     fn fake_executable(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         let path = dir.join(name);
