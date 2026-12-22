@@ -297,6 +297,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel list [--json] [--totals]` | List configured sources, page counts, health status, safety level (`SAFETY`), pages with stripped content (`STRIPS`), and the storage size of each source (`SIZE` column, an estimate in B/KB/MB/GB), with a total line under the table: `Sources: 412.0 MB · database file: 530.4 MB`. `--json` adds `size_bytes` per source; `--totals` prints only the total line (`--totals --json`: `sources_bytes`, `database_file_bytes`). |
 | `citadel show <NAME> [--json]` | Inspect source details, safety level (pages pending re-sanitization, pages with strips), size breakdown (page text, sections, search index, last changes), recent sync runs, and stale/error pages. |
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
+| `citadel gaps [NAME] [--limit N] [--json]` | List URLs that a web Source's stored pages link to and the vault lacks. Reads only; see [Coverage gaps](#coverage-gaps). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
 | `citadel ui [--port PORT] [--no-open]` | Launch the embedded local Web UI server on `127.0.0.1` (default port 4317; falls back to a free port if 4317 is taken). |
@@ -309,6 +310,22 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux). |
 
 All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the vault data directory.
+
+### Coverage gaps
+
+```text
+$ citadel gaps docs
+docs: 500 pages stored (max_pages 500)
+  missed (1 URL; linking pages, URL):
+      12  https://example.com/docs/api/reference
+  out of scope (1 URL):
+    /api/  1 URL, linked from 3 pages
+  hint: The page budget is used up: `citadel edit docs --max-pages 600 --sync`. A new Source or --include patterns would cover the top out-of-scope group.
+```
+
+- `missed`: the Source's scope would store it, but the vault does not have it. `out of scope`: same host, but the path prefix or a pattern keeps it out. `external`: another host.
+- `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
+- Only links that survived extraction are seen. Navigation menus are stripped before storage, so a page linked only from a menu is not found.
 
 ### Update checks
 

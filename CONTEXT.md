@@ -102,5 +102,9 @@ A page whose `rel=canonical` names another collected page that differs only by i
 Another URL of a collected document: a redirect source, or a `/` or `/index` variant (`/guide/`, `/guide/index.html` for `/guide`). A Sync stores the document once, at its redirect destination; among variants, a cleanly fetched one wins, then the one a `rel=canonical` names, then the shortest URL.
 _Avoid_: duplicate URL
 
+**Coverage gap**:
+A URL that an active Page of a web Source links to and no Page of the vault is at. It is missed (the Source's scope would store it), out of scope (same host, not stored) or external (another host).
+_Avoid_: broken link, dead link
+
 **Error page**:
 A Page whose latest fetch or parse failed, including a body that was cut off (truncated). It keeps its last good content.

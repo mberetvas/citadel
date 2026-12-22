@@ -130,6 +130,8 @@ src/
     web.rs           # Web-crawl driver: spider + spider_transformations integration
     web/connect.rs   # The HTTP clients of a web Sync, built for its `OriginRoute`: connect-time
                      # address check and redirect policies
+    web/gaps.rs      # `citadel gaps`: links of stored Pages that the vault has no Page for, classified
+                     # by the Source's `WebScope`; reads through `read.rs`, never fetches
     local.rs         # Folder-walk driver: Local Markdown walker + frontmatter stripping
     normalize.rs     # Noise stripping, SHA-256 hashing, unified diff generation
     sections.rs      # pulldown-cmark heading splitter (H1-H3 breadcrumbs)
@@ -555,6 +557,7 @@ citadel
   list [--json] [--totals]        # sources table with SIZE column and a total line; --totals: total line only
   show <name> [--json]            # source details, size breakdown, sync history, stale/error pages
   sync [<name>] [--all] [--prune] # manual sync; --all reports every source, exits 1 if any failed
+  gaps [<name>] [--limit <n>] [--json]   # linked pages the vault lacks, per web Source; read-only
   rm <name> [--yes]               # remove source and cascade stored pages
                                   # add/sync refuse Private origins (loopback, RFC1918,
                                   # link-local, localhost, or a name that resolves to one) unless
@@ -587,6 +590,16 @@ citadel
 - `edit` lowering a level prints that stripped text returns only with a Sync; on a Source whose Sync claim is held, an `edit` with `--safety-level`, `--render-js`, `--include`/`--clear-include` or `--sync` fails and changes nothing; an `edit` of only other fields still applies.
 - A `render_js` Source in a build without the `chrome` feature warns that stylesheet-hidden content cannot be detected.
 - `citadel update` reminds the user to refresh installed skills (`citadel skill install --global --force`, or `citadel skill install --force` in a project with its own copy) and names `citadel doctor`, which lists outdated copies.
+
+### Coverage Gaps (`gaps`)
+- Checks one web Source by name (a local or unknown name is an error) or every web Source. A missing vault is not created and reads as no Sources. Exit code 0, with or without gaps.
+- Links are the inline, reference and autolinks of the Markdown of the Source's `active` Pages, resolved against the Page URI, without fragment. Images, `mailto:` and other schemes, links in code and frontmatter, and `example.net` links from a Page on another host are ignored.
+- A link is covered when any Source holds a Page (any status) at that URL: `http` equals `https`; a trailing `/`, `/index`, `/index.html`, `/index.htm` and the `.md` of a Markdown twin are ignored; a URL with a query is also covered by the Page without it.
+- An uncovered link is judged by the Source's `WebScope` (under the Origin's scheme): `missed` (the scope would store it), `out_of_scope` (the Origin's host and port; grouped by first path segment) or `external` (another host or port; grouped by host). Static assets are not gaps.
+- `missed` lists URLs by distinct linking Pages, then URL; groups sort by linking Pages, then name. `--limit` (default 10, minimum 1) caps each list per Source; `totals` count distinct URLs before it.
+- A hint names `citadel edit <name> --max-pages <n> --sync` when the page budget is used up (stored Pages at least `max_pages`), else `citadel sync <name>`. A Source whose stored patterns no longer parse carries `error` and does not stop the others.
+- `--json`: `{"sources":[{name, pages, max_pages, error, missed:[{url, linked_from}], out_of_scope:[{prefix, urls, linked_from}], external:[{host, urls, linked_from}], totals:{missed, out_of_scope, external}, hint}]}`.
+- Pages are read in batches, each under the read timeout; parsing runs outside it. Links removed at extraction (navigation menus) are not seen.
 
 ### Source Storage Size (`list`, `show`)
 How much storage each Source takes, read through `ingest::read` and `src/ingest/size.rs` (read-only, one aggregate query per part grouped by Source; `v_sources` and the MCP contracts do not change). Design: [source-storage-size-spec](./NewFeatures/source-storage-size-spec.md).
