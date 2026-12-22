@@ -141,6 +141,11 @@ spider's policy stays as it is.
 address>` (IPv6 in brackets), using the first address the gate returned. With `CHROME_URL`
 set Citadel cannot pin; it logs a warning per Sync that only the pre-Sync check applies.
 
+**IPv6 answers that embed an IPv4 address are judged by that address** (added after the
+whole-branch review): IPv4-mapped (`::ffff:a.b.c.d`), NAT64 (`64:ff9b::/96`) and 6to4
+(`2002::/16`). The prefixes themselves stay allowed, because DNS64 networks use them for
+public sites.
+
 **A rendered page is stored only when the document that was read belongs to the page's own
 origin** (added after the Task 7 review; this replaces the earlier premise that pinning the
 Origin host covers stored content). A page script can send the tab to another address, a
@@ -163,6 +168,15 @@ user, not by a page or an agent, so standing down does not reopen the hole.
 - Proxied Origin: the text-only check still runs on `add` and before each Sync; the DNS
   lookup, the filtering resolver and the Chrome pin are skipped; one warning per Sync says
   the proxy resolves names, so Citadel cannot check them.
+- Proxied Origin with `render_js`: the Chrome that Citadel launches is started with
+  `--proxy-server=<scheme>://<host>[:<port>]` for that same proxy, so the browser reaches
+  the Origin the way the gate assumed (corrected after the whole-branch review: Chrome on
+  macOS ignores the proxy variables, connected directly and resolved the name itself,
+  unpinned and unchecked). The proxy's credentials never go on the command line, which
+  other local processes can read: a `render_js` Sync through a proxy URL that carries
+  credentials fails before Chrome starts, with an error that says so. With `CHROME_URL`
+  Citadel cannot set the browser's proxy; the Sync carries the `CHROME_URL` warning and
+  only the text check applies.
 - Direct Origin (no proxy set, or the Origin matches `NO_PROXY`): the clients are built
   with proxies disabled and the full protection applies. A proxy given by IP can therefore
   never bypass the check silently, and an intranet name listed in `NO_PROXY` is still
@@ -269,7 +283,10 @@ Lessons (one rule per finding).
 
 ## Residual risk (documented, accepted)
 
-- `render_js` through `CHROME_URL` has only the pre-Sync check.
+- `render_js` through `CHROME_URL` has only the pre-Sync check, and behind a proxy that
+  check is the text check alone.
+- A redirect of a rendered page to a private address is followed by Chrome (a blind
+  request); the page is dropped as out of scope and nothing of the target is stored.
 - An Origin reached through an HTTP proxy has only the text check; the proxy resolves.
 - A script on a rendered page can read a private service that itself allows cross-origin
   reads (for example `Access-Control-Allow-Origin: *`) and write what it read into its own
