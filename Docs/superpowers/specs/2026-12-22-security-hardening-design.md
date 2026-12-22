@@ -138,9 +138,19 @@ spider's policy stays as it is.
 
 **Chrome pin.** For a `render_js` crawl with the protection on, the Chrome that
 `RenderBrowser::launch` starts gets `--host-resolver-rules=MAP <origin host> <checked
-address>` (IPv6 in brackets), using the first address the gate returned. Only pages of the
-Origin host are stored, so pinning that host covers stored content. With `CHROME_URL` set
-Citadel cannot pin; it logs a warning per Sync that only the pre-Sync check applies.
+address>` (IPv6 in brackets), using the first address the gate returned. With `CHROME_URL`
+set Citadel cannot pin; it logs a warning per Sync that only the pre-Sync check applies.
+
+**A rendered page is stored only when the document that was read belongs to the page's own
+origin** (added after the Task 7 review; this replaces the earlier premise that pinning the
+Origin host covers stored content). A page script can send the tab to another address, a
+private one included, after the crawler has settled the page's final URL and before it
+reads the DOM, and that address's content would then be stored under the Origin's URL. So
+the script Citadel runs in every rendered page stamps the document with a random value
+made for that crawl and the document's own `location.origin`, and a rendered page is
+refused when the stamp is missing or names another origin than the page's URL. The rule
+applies on every route and to `CHROME_URL` browsers too. A refused page is marked failed
+with that reason, never stored, and the refusal is logged and reported on the Sync.
 
 **Behind an HTTP proxy (owner's decision: detect and stand down).** Both clients pick up
 `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` today through reqwest's default, and a proxy
@@ -261,6 +271,11 @@ Lessons (one rule per finding).
 
 - `render_js` through `CHROME_URL` has only the pre-Sync check.
 - An Origin reached through an HTTP proxy has only the text check; the proxy resolves.
+- A script on a rendered page can read a private service that itself allows cross-origin
+  reads (for example `Access-Control-Allow-Origin: *`) and write what it read into its own
+  page, wherever Chrome's own local-network protection does not stop it. Any website the
+  user opens in a normal browser can do the same, so this is the browser's threat model,
+  not a hole Citadel adds; the document stamp cannot see it.
 - In Citadel's own Chrome, page scripts can still send blind requests to other hosts. A
   slow DNS rebind of a second host inside a frame could in theory pass data back to the
   pinned page; the 10 s per-page cap and Chrome's own host cache make this impractical.
