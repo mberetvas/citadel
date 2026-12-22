@@ -3,6 +3,7 @@ pub mod escape;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
@@ -20,6 +21,7 @@ use crate::sources::{
     AddSourceParams, MutationPolicy, Removal, SourceLifecycle, SourceSyncResult, SyncOutcome,
     UpdateOutcome, UpdateSourceParams,
 };
+use crate::verify;
 use escape::format_terminal_escaped;
 
 /// Local knowledge vault & MCP server for documentation sites and Markdown folders.
@@ -151,6 +153,30 @@ pub enum Commands {
         /// Level to sanitize at (default high, to show everything strippable).
         #[arg(long, value_enum, value_name = "LEVEL", default_value_t = SafetyLevelArg::High)]
         safety_level: SafetyLevelArg,
+    },
+
+    /// Check that the quotes in an answer are in the vault. Exits 1 if one is not verified.
+    Verify {
+        /// Markdown or text file of at most 1 MiB, or `-` for stdin.
+        #[arg(value_name = "FILE|-")]
+        input: String,
+
+        /// Search only this Source (repeatable).
+        #[arg(long = "source", value_name = "NAME")]
+        sources: Vec<String>,
+
+        /// Skip quotes with fewer words than this.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 4,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        min_words: u32,
+
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// List configured sources and health metrics.
@@ -468,6 +494,7 @@ fn checks_for_update(command: &Commands) -> bool {
             | Commands::Doctor { .. }
             | Commands::List { json: true, .. }
             | Commands::Show { json: true, .. }
+            | Commands::Verify { json: true, .. }
             | Commands::Query {
                 format: QueryFormat::Json,
                 ..
@@ -586,6 +613,31 @@ fn dispatch_command<W: Write>(
                     out,
                 )
             }
+        }
+        Commands::Verify {
+            input,
+            sources,
+            min_words,
+            json,
+        } => {
+            let document = if input == "-" {
+                verify::read_document(std::io::stdin().lock())?
+            } else {
+                let file = std::fs::File::open(&input)
+                    .with_context(|| format!("cannot open '{input}'"))?;
+                verify::read_document(file)?
+            };
+            let report = verify::verify(&config, &document, &sources, min_words as usize)?;
+            if json {
+                serde_json::to_writer_pretty(&mut *out, &report)?;
+                writeln!(out)?;
+            } else {
+                verify::write_report(out, &report)?;
+            }
+            if report.summary.verified < report.summary.checked {
+                return Err(SilentExit.into());
+            }
+            Ok(())
         }
         Commands::List { json, totals } => {
             if totals {
@@ -2574,5 +2626,190 @@ mod safety_cli_tests {
             "{text:?}"
         );
         assert!(text.contains("2 new safety signals"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod verify_cli_tests {
+    use super::*;
+    use tempfile::{tempdir, TempDir};
+
+    /// Run `citadel verify` on `answer`; the output and the command's result.
+    fn verify(vault: &TempDir, answer: &[u8], args: &[&str]) -> (String, anyhow::Result<()>) {
+        let file = vault.path().join("answer.md");
+        std::fs::write(&file, answer).expect("write answer");
+        let mut argv = vec![
+            "citadel".to_string(),
+            "--data-dir".to_string(),
+            vault.path().join("vault").display().to_string(),
+            "verify".to_string(),
+            file.display().to_string(),
+        ];
+        argv.extend(args.iter().map(|s| (*s).to_string()));
+        let cli = Cli::try_parse_from(argv).expect("parse");
+        let mut out = Vec::new();
+        let result = run_cli_with_writer(cli, &mut out);
+        (String::from_utf8(out).expect("utf8"), result)
+    }
+
+    fn seed(vault: &TempDir, uri: &str, body: &str) {
+        let db = vault.path().join("vault").join("vault.db");
+        let conn = crate::db::open_rw_db(&db).expect("open_rw_db");
+        conn.execute(
+            "INSERT OR IGNORE INTO sources (id, name, kind, origin)
+             VALUES (1, 'docs', 'web', 'https://docs.example.com/')",
+            [],
+        )
+        .expect("source");
+        conn.execute(
+            "INSERT INTO pages (source_id, uri, content_md, content_hash, last_changed_at)
+             VALUES (1, ?1, ?2, ?1, '2026-11-01T00:00:00Z')",
+            [uri, body],
+        )
+        .expect("page");
+    }
+
+    #[test]
+    fn a_verified_answer_exits_zero_and_names_the_page() {
+        let vault = tempdir().expect("tempdir");
+        seed(
+            &vault,
+            "https://docs.example.com/a",
+            "The port is 4317 by default.",
+        );
+        let (out, result) = verify(&vault, b"It says \"the port is 4317 by default\".", &[]);
+        result.expect("all verified");
+        assert_eq!(
+            out,
+            "verified  \"the port is 4317 by default\"  docs https://docs.example.com/a \
+             (active, changed 2026-11-01T00:00:00Z)\n\
+             1 checked: 1 verified, 0 outdated, 0 removed, 0 missing; 0 skipped\n"
+        );
+    }
+
+    #[test]
+    fn an_unverified_quote_exits_one_after_the_full_report() {
+        let vault = tempdir().expect("tempdir");
+        seed(
+            &vault,
+            "https://docs.example.com/a",
+            "The port is 4317 by default.",
+        );
+        let long = "nobody ever wrote this very long sentence about the port in any stored page";
+        let answer = format!("> the port is 4317 by default\n\n> {long}\n\n\"too short\"");
+        let (out, result) = verify(&vault, answer.as_bytes(), &[]);
+        let err = result.expect_err("one quote is missing");
+        assert!(err.is::<SilentExit>(), "{err}");
+        assert_eq!(out.lines().count(), 3, "{out}");
+        assert!(
+            out.contains("\nmissing   \"nobody ever wrote this very long sentence about the port in\u{2026}\"\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("2 checked: 1 verified, 0 outdated, 0 removed, 1 missing; 1 skipped\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn nothing_to_check_exits_zero() {
+        let vault = tempdir().expect("tempdir");
+        let (out, result) = verify(&vault, b"No quotes here.", &[]);
+        result.expect("nothing checked");
+        assert_eq!(
+            out,
+            "0 checked: 0 verified, 0 outdated, 0 removed, 0 missing; 0 skipped\n"
+        );
+        assert!(!vault.path().join("vault").join("vault.db").exists());
+    }
+
+    #[test]
+    fn json_reports_every_field_with_null_where_none_applies() {
+        let vault = tempdir().expect("tempdir");
+        seed(
+            &vault,
+            "https://docs.example.com/a",
+            "stored words are right here",
+        );
+        seed(
+            &vault,
+            "https://docs.example.com/b",
+            "stored words are right here",
+        );
+        let (out, result) = verify(
+            &vault,
+            b"> stored words are right here\n\n> invented words are not here",
+            &["--json", "--source", "docs"],
+        );
+        assert!(result.expect_err("missing").is::<SilentExit>());
+        let value: Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "quotes": [
+                    {"text": "stored words are right here", "verdict": "verified",
+                     "source": "docs", "uri": "https://docs.example.com/a",
+                     "page_status": "active", "changed_at": "2026-11-01T00:00:00Z",
+                     "matching_pages": 2},
+                    {"text": "invented words are not here", "verdict": "missing",
+                     "source": null, "uri": null, "page_status": null, "changed_at": null,
+                     "matching_pages": null}
+                ],
+                "summary": {"checked": 2, "verified": 1, "outdated": 0, "removed": 0,
+                            "missing": 1, "skipped": 0}
+            })
+        );
+    }
+
+    #[test]
+    fn terminal_control_characters_are_escaped() {
+        let vault = tempdir().expect("tempdir");
+        seed(
+            &vault,
+            "https://docs.example.com/\u{1b}[31m",
+            "stored words are right here",
+        );
+        let (out, _) = verify(
+            &vault,
+            b"> stored words are right here\n\n> an \x1b[2J escape in the quote",
+            &[],
+        );
+        assert!(!out.contains('\u{1b}'), "{out:?}");
+        assert!(
+            out.contains("/\\x1b[31m") && out.contains("an \\x1b[2J"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn input_over_one_mib_is_refused_and_invalid_utf8_is_read_lossily() {
+        let vault = tempdir().expect("tempdir");
+        let (out, result) = verify(&vault, &vec![b'a'; (1 << 20) + 1], &[]);
+        let err = result.expect_err("too large").to_string();
+        assert!(err.contains("1 MiB") && out.is_empty(), "{err}");
+        verify(&vault, &vec![b'a'; 1 << 20], &[])
+            .1
+            .expect("at the limit");
+
+        let (out, _) = verify(&vault, b"> caf\xff is not valid utf8 text", &[]);
+        assert!(out.contains("caf\u{fffd} is not valid"), "{out}");
+    }
+
+    #[test]
+    fn min_words_and_unknown_sources() {
+        let vault = tempdir().expect("tempdir");
+        let (out, _) = verify(&vault, b"\"two words\"", &["--min-words", "2"]);
+        assert!(out.contains("1 checked"), "{out}");
+        assert!(Cli::try_parse_from(["citadel", "verify", "-", "--min-words", "0"]).is_err());
+        let (_, result) = verify(&vault, b"x", &["--source", "nope"]);
+        assert!(result.expect_err("unknown").to_string().contains("'nope'"));
+    }
+
+    #[test]
+    fn a_json_run_skips_the_update_check() {
+        let cli = Cli::try_parse_from(["citadel", "verify", "-", "--json"]).expect("parse");
+        assert!(!checks_for_update(&cli.command));
+        let cli = Cli::try_parse_from(["citadel", "verify", "-"]).expect("parse");
+        assert!(checks_for_update(&cli.command));
     }
 }

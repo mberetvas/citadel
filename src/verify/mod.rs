@@ -2,9 +2,12 @@
 
 pub mod text;
 
+use std::io::{Read, Write};
+
 use serde::Serialize;
 
 use self::text::{extract_quotes, normalize, plain_text, Normalized};
+use crate::cli::escape::format_terminal_escaped;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::{all_sources, read_vault};
@@ -21,6 +24,17 @@ pub enum Verdict {
     Outdated,
     Removed,
     Missing,
+}
+
+impl Verdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Outdated => "outdated",
+            Self::Removed => "removed",
+            Self::Missing => "missing",
+        }
+    }
 }
 
 /// One checked quote; the location fields are `None` when it is `missing`.
@@ -49,6 +63,69 @@ pub struct Tally {
 pub struct Report {
     pub quotes: Vec<QuoteCheck>,
     pub summary: Tally,
+}
+
+/// Most bytes of an answer that are read.
+const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
+
+/// How much of a quote one report line shows.
+const SHOWN_QUOTE_CHARS: usize = 60;
+
+/// The answer to check. A stream that holds more than 1 MiB is refused after one byte past
+/// the limit; bytes that are not UTF-8 are replaced.
+pub fn read_document<R: Read>(reader: R) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_DOCUMENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(VaultError::Validation(
+            "input is larger than 1 MiB".to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// One line per quote and a summary line. Quote and Page text is remote: all of it is escaped.
+pub fn write_report<W: Write>(out: &mut W, report: &Report) -> std::io::Result<()> {
+    for quote in &report.quotes {
+        let mut shown: String = quote.text.chars().take(SHOWN_QUOTE_CHARS).collect();
+        if shown.len() < quote.text.len() {
+            shown.truncate(shown.trim_end().len());
+            shown.push('…');
+        }
+        write!(
+            out,
+            "{:<8}  \"{}\"",
+            quote.verdict.as_str(),
+            format_terminal_escaped(&shown)
+        )?;
+        if let (Some(source), Some(uri), Some(status), Some(changed_at), Some(pages)) = (
+            &quote.source,
+            &quote.uri,
+            &quote.page_status,
+            &quote.changed_at,
+            quote.matching_pages,
+        ) {
+            write!(
+                out,
+                "  {} {} ({status}, changed {changed_at}",
+                format_terminal_escaped(source),
+                format_terminal_escaped(uri)
+            )?;
+            if pages > 1 {
+                write!(out, "; {pages} pages match")?;
+            }
+            write!(out, ")")?;
+        }
+        writeln!(out)?;
+    }
+    let tally = &report.summary;
+    writeln!(
+        out,
+        "{} checked: {} verified, {} outdated, {} removed, {} missing; {} skipped",
+        tally.checked, tally.verified, tally.outdated, tally.removed, tally.missing, tally.skipped
+    )
 }
 
 /// Check every quote of `markdown` with at least `min_words` words against the Pages of
