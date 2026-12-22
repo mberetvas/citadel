@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -135,7 +136,8 @@ fn collect_local_outcomes(
     matcher: &PatternMatcher,
     policy: &SafetyPolicy,
 ) -> Result<Vec<PageIngestOutcome>> {
-    let LocalWalk { files, escaped } = collect_markdown_files(source_name, canon_root, matcher)?;
+    let LocalWalk { files, escaped, .. } =
+        collect_markdown_files(source_name, canon_root, matcher)?;
     let mut outcomes = Vec::with_capacity(files.len() + escaped.len());
     outcomes.extend(
         escaped
@@ -240,6 +242,20 @@ struct LocalWalk {
     files: Vec<(String, PathBuf)>,
     /// URIs of the symlinks that leave the root and may have pages stored from outside it.
     escaped: Vec<String>,
+    /// The same symlinks by place on disk: (canonical folder, name in it).
+    escaping_links: Vec<(PathBuf, OsString)>,
+    /// Every entry that leads into a folder, also when the folder was already walked under
+    /// another name: canonical folder -> (canonical parent, name in it).
+    folder_entries: HashMap<PathBuf, Vec<(PathBuf, OsString)>>,
+}
+
+impl LocalWalk {
+    fn record_folder_entry(&mut self, folder: &Path, parent: &Path, name: &OsStr) {
+        self.folder_entries
+            .entry(folder.to_path_buf())
+            .or_default()
+            .push((parent.to_path_buf(), name.to_os_string()));
+    }
 }
 
 /// What stays the same in every folder of one walk.
@@ -271,7 +287,58 @@ fn collect_markdown_files(
         &mut walk,
     )?;
     walk.files.sort_by(|a, b| a.0.cmp(&b.0));
+    add_other_names_of_escaped(&scope, &mut walk);
     Ok(walk)
+}
+
+/// How many folder entries [`add_other_names_of_escaped`] follows in one walk. Links that
+/// lead into each other can give one folder exponentially many names.
+const MAX_NAME_STEPS: usize = 100_000;
+
+/// Each folder is walked under the first name found only, but a page may be stored under
+/// another one. Add the URI of every escaping link under all names of its folder, following
+/// the folder entries from the link up to the root. No name passes a folder twice: a walk
+/// never enters a folder it is already in, so no page was stored under such a name.
+fn add_other_names_of_escaped(scope: &WalkScope<'_>, walk: &mut LocalWalk) {
+    if walk.folder_entries.values().all(|names| names.len() == 1) {
+        return;
+    }
+    // (the folders passed so far, the path from the last of them to the link)
+    let mut pending: Vec<(Vec<&Path>, PathBuf)> = walk
+        .escaping_links
+        .iter()
+        .map(|(folder, name)| (vec![folder.as_path()], PathBuf::from(name)))
+        .collect();
+    let mut steps = 0;
+    while let Some((passed, rel)) = pending.pop() {
+        let Some(&folder) = passed.last() else {
+            continue;
+        };
+        if folder == scope.canon_root {
+            walk.escaped.extend(relative_path_to_uri(&rel).ok());
+            continue;
+        }
+        for (parent, name) in walk.folder_entries.get(folder).into_iter().flatten() {
+            if passed.contains(&parent.as_path()) {
+                continue;
+            }
+            if steps == MAX_NAME_STEPS {
+                tracing::warn!(
+                    source = scope.source_name,
+                    "folders holding symlinks that leave the Source root have too many names; \
+                     pages stored under some of them may remain"
+                );
+                pending.clear();
+                break;
+            }
+            steps += 1;
+            let mut passed = passed.clone();
+            passed.push(parent);
+            pending.push((passed, Path::new(name).join(&rel)));
+        }
+    }
+    walk.escaped.sort();
+    walk.escaped.dedup();
 }
 
 /// Walk `dir`, a canonical path inside the root. `rel_dir` is the way the walk came to it,
@@ -298,6 +365,7 @@ fn walk_dir(
 
         if file_type.is_dir() {
             let canon_sub = fs::canonicalize(&path)?;
+            walk.record_folder_entry(&canon_sub, dir, &name);
             if visited_dirs.insert(canon_sub.clone()) {
                 walk_dir(scope, &canon_sub, &rel, visited_dirs, walk)?;
             }
@@ -318,12 +386,14 @@ fn walk_dir(
                 if !never_had_pages {
                     // No page can be stored under a name that is not UTF-8.
                     walk.escaped.extend(relative_path_to_uri(&rel).ok());
+                    walk.escaping_links.push((dir.to_path_buf(), name));
                 }
                 continue;
             };
             path = target;
             match fs::metadata(&path) {
                 Ok(meta) if meta.is_dir() => {
+                    walk.record_folder_entry(&path, dir, &name);
                     if visited_dirs.insert(path.clone()) {
                         walk_dir(scope, &path, &rel, visited_dirs, walk)?;
                     }
@@ -996,6 +1066,87 @@ mod tests {
             vault.sync(false).await;
 
             assert_eq!(pages(&vault), vec![]);
+        }
+
+        /// `dirlink` sorts first, so the walk indexes the folder under that name and skips
+        /// `real`, the name the outside text was stored under.
+        #[tokio::test]
+        async fn an_escaped_page_is_purged_under_the_name_the_walk_skips() {
+            let folders = Folders::new();
+            folders.write("real/leak.md");
+            folders.write("real/ok.md");
+            let vault = folders.source().await;
+            vault.sync(false).await;
+
+            fs::remove_file(folders.root.join("real/leak.md")).expect("remove leak.md");
+            folders.link("../../outside/credentials", "real/leak.md");
+            folders.link("real", "dirlink");
+            let summary = vault.sync(false).await;
+
+            assert_eq!(
+                pages(&vault),
+                vec![page("dirlink/ok.md", "active"), page("real/ok.md", "stale")]
+            );
+            assert_eq!((summary.pruned, summary.pages_stale), (1, 1));
+        }
+
+        /// The URIs reported as escaped by a walk of the Source, in the order they come.
+        fn escaped_uris(folders: &Folders) -> Vec<String> {
+            collect("docs", &folders.root, &[], &[], SafetyLevel::Low, false)
+                .expect("collect")
+                .outcomes
+                .into_iter()
+                .filter_map(|outcome| match outcome {
+                    PageIngestOutcome::Escaped { uri } => Some(uri),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn escaping_links_are_reported_under_nested_folder_names() {
+            let folders = Folders::new();
+            fs::create_dir_all(folders.root.join("real/sub")).expect("create real/sub");
+            folders.link("../../outside/credentials", "real/top.md");
+            folders.link("../../../outside", "real/sub/ext");
+            folders.link("real", "dirlink");
+            folders.link("real/sub", "deep");
+            folders.link("sub", "real/again");
+            // A cycle: no walk enters a folder it is already in, so names never repeat one.
+            folders.link("..", "real/sub/up");
+
+            assert_eq!(
+                escaped_uris(&folders),
+                vec![
+                    "deep/ext",
+                    "deep/up/top.md",
+                    "dirlink/again/ext",
+                    "dirlink/sub/ext",
+                    "dirlink/top.md",
+                    "real/again/ext",
+                    "real/sub/ext",
+                    "real/top.md",
+                ]
+            );
+        }
+
+        /// Every level doubles the names of the folders under it: 2^40 for the last one.
+        #[test]
+        fn folders_with_too_many_names_do_not_hang_the_walk() {
+            let folders = Folders::new();
+            let mut deepest = String::new();
+            for _ in 0..40 {
+                fs::create_dir(folders.root.join(format!("{deepest}a"))).expect("create a");
+                folders.link("a", &format!("{deepest}b"));
+                deepest.push_str("a/");
+            }
+            let outside = folders.outside.join("credentials");
+            symlink(outside, folders.root.join(format!("{deepest}leak.md"))).expect("symlink");
+
+            let escaped = escaped_uris(&folders);
+
+            assert!(escaped.contains(&format!("{deepest}leak.md")));
+            assert!(escaped.len() <= MAX_NAME_STEPS, "{}", escaped.len());
         }
 
         /// The outside folder of a stored directory link was unmounted or moved.
