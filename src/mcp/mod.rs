@@ -1045,7 +1045,8 @@ mod tests {
         .expect("ssrf response");
         assert_eq!(ssrf_resp["result"]["isError"], true);
 
-        // 6. Public web URL with sync_now=false passes SSRF check and registers cleanly
+        // 6. Public web URL with sync_now=false passes SSRF check and registers cleanly. An IP
+        // literal, so the Origin gate looks no name up.
         let web_resp = handle_jsonrpc_value(
             &cfg,
             json!({
@@ -1056,7 +1057,7 @@ mod tests {
                     "name": "manage",
                     "arguments": {
                         "action": "add",
-                        "origin": "https://docs.example.com",
+                        "origin": "https://93.184.216.34",
                         "sync_now": false
                     }
                 }
@@ -1070,7 +1071,7 @@ mod tests {
             serde_json::from_str(web_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .expect("web add payload JSON");
         assert_eq!(web_payload["source"]["kind"], "web");
-        assert_eq!(web_payload["source"]["name"], "docs-example-com");
+        assert_eq!(web_payload["source"]["name"], "93-184-216-34");
         assert!(web_payload["sync_summary"].is_null());
 
         // 7. Remove source
@@ -1337,7 +1338,8 @@ pub(crate) mod safety_tests {
             "{bogus}"
         );
 
-        // `none` is a policy rejection, logged with the URL reduced to scheme, host and path.
+        // `none` is a policy rejection, logged with the URL reduced to scheme, host and path. An
+        // IP literal, so the Origin gate looks no name up.
         let logs = Captured::default();
         let rejected = {
             let _guard = logs.install();
@@ -1347,7 +1349,7 @@ pub(crate) mod safety_tests {
                     "manage",
                     json!({
                         "action": "add",
-                        "origin": "https://docs.example.com/guide/?token=secret#frag",
+                        "origin": "https://93.184.216.34/guide/?token=secret#frag",
                         "safety_level": "none",
                         "sync_now": false
                     }),
@@ -1369,7 +1371,7 @@ pub(crate) mod safety_tests {
             "tool=\"manage\"",
             "action=\"add\"",
             "reason_code=\"safety_level_none_forbidden\"",
-            "https://docs.example.com/guide/",
+            "https://93.184.216.34/guide/",
         ] {
             assert!(log.contains(needle), "missing `{needle}` in {log}");
         }

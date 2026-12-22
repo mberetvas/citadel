@@ -207,9 +207,10 @@ async fn stdio_stays_pure_across_query_manage_and_policy_rejections() {
         call(4, "query", json!({"sql": "SELECT * FROM sync_claims"})),
         call(5, "query", json!({"sql": "DELETE FROM pages"})),
         call(6, "manage", json!({"action": "list"})), // unsupported: an error, not a crash
-        // Policy rejections: an agent may not lower the posture floor.
+        // Policy rejections: an agent may not lower the posture floor. The Origin is an IP literal,
+        // so the Origin gate looks no name up.
         call(7, "manage", json!({"action": "update", "name": "notes", "safety_level": "none"})),
-        call(8, "manage", json!({"action": "add", "origin": "https://docs.example.com/a?k=secret", "safety_level": "none"})),
+        call(8, "manage", json!({"action": "add", "origin": "https://93.184.216.34/a?k=secret", "safety_level": "none"})),
         call(9, "manage", json!({"action": "remove", "name": "missing"})),
         call(10, "nonexistent", json!({})),
         json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "query", "arguments": "not-an-object"}}),
