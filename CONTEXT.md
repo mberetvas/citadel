@@ -73,6 +73,12 @@ A Sync whose first crawl used up the page budget (`max_pages`), or that collecte
 A Sync whose crawl was stopped because no page finished for 5 minutes. It writes the Pages it finished, leaves unvisited Pages as they were (even with `--prune`), and is recorded as failed.
 _Avoid_: hung sync, timed-out sync
 
+### Context packs
+
+**Context pack**:
+A file of Sections exported from the vault under a word budget, with a manifest of where each came from and a hash of its text, so it can be checked and rebuilt.
+_Avoid_: snapshot, bundle, export
+
 ### Daemon
 
 **Supervised daemon**:

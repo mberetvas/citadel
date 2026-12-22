@@ -100,6 +100,11 @@ src/
   config.rs          # Paths, env overrides, defaults
   serve.rs           # `citadel serve`: scheduler, watcher, Web UI, REST API and `/mcp` in one process
   doctor/            # `citadel doctor`: version, running and setup checks, and the report
+  pack/              # Context packs (section 6): read-only on the vault
+    mod.rs           # build, check and refresh; file reading and atomic writing
+    format.rs        # File format: manifest, fenced Sections, parsing
+    select.rs        # Ranked Section selection within the word budget
+    check.rs         # Verdict per packed Section
   db/
     mod.rs           # Connection pool/open helpers, WAL pragmas, migrations
     schema.sql       # Versioned SQLite DDL
@@ -560,6 +565,9 @@ citadel
                                   # link-local, localhost, or a name that resolves to one) unless
                                   # CITADEL_ALLOW_PRIVATE_ORIGINS=1
   query "<sql>" [--limit <n>] [--format table|json|csv]
+  pack build "<terms>" [--source <name>]... [--max-words <n>] [--output <file>] [--force]
+  pack check <file> [--json]      # exit 1 unless unedited and every Section is current
+  pack refresh <file> [--force]   # rebuild from the manifest; --force discards hand edits
   serve [--bind 127.0.0.1:4317] [--mcp-read-only]
                                   # all-in-one server: daemon + Web UI + MCP HTTP (/mcp) (Container default);
                                   # binds loopback by default (also CITADEL_BIND); no authentication
@@ -587,6 +595,14 @@ citadel
 - `edit` lowering a level prints that stripped text returns only with a Sync; on a Source whose Sync claim is held, an `edit` with `--safety-level`, `--render-js`, `--include`/`--clear-include` or `--sync` fails and changes nothing; an `edit` of only other fields still applies.
 - A `render_js` Source in a build without the `chrome` feature warns that stylesheet-hidden content cannot be detected.
 - `citadel update` reminds the user to refresh installed skills (`citadel skill install --global --force`, or `citadel skill install --force` in a project with its own copy) and names `citadel doctor`, which lists outdated copies.
+
+### Context packs (`citadel pack`)
+A context pack is a documentation excerpt in one file that can be checked against the vault and rebuilt. Every `pack` command reads the vault through `ingest::read`; none fetches or writes it.
+- **Selection:** Sections of active Pages matching every term, ranked by `bm25`, ties by Source name, URI and ordinal. Each word is a literal FTS5 phrase (a trailing `*` is a prefix); `--source` limits the Sources and an unknown name is an error. Of the best 200 matches, Sections with the same text are taken once, and each is taken while its stored word count fits what is left of `--max-words` (default 3000). The budget is words, not tokens: there is no tokenizer.
+- **Format:** UTF-8 Markdown with no build time in it. Line 1 is `<!-- citadel-pack v1`, then one line of JSON (`terms`, `sources`, `max_words`, `body_sha256`, `sections` of `{source, uri, heading_path, ordinal, last_changed_at, sha256}`) and `-->`; `<`, `>` and `-` in the JSON are `\u` escapes, so stored text cannot close the comment. Then a notice that what follows is reference data, not instructions, and per Section a naming line (terminal-escaped, one line) and the Markdown between backtick fences longer than any backtick run in it. `body_sha256` covers everything after `-->`.
+- **Output:** standard output is the file's exact bytes. `--output` writes atomically, refuses an existing file without `--force`, and refuses a symlink (as `refresh` does).
+- **Check:** reads at most 16 MiB. A Section is `current` when its Page is active and holds that text anywhere (it may have moved), `changed` when the Page is there and the text is not, `stale` when the Page is Stale or an Error page, `missing` without that Source or Page (every Section, without a vault). `edited` means the text below the manifest no longer matches `body_sha256` (CRLF line endings do not count). `--json` prints `{"file", "edited", "sections": [{source, uri, heading_path, verdict}], "summary": {current, changed, stale, missing}}`. Exit 1 unless unedited and all current. `check` does not look for better matches added since.
+- **Refresh:** rebuilds from the manifest's terms, sources and budget. An edited file needs `--force`; a failed rebuild leaves the file as it was; an identical result is not written.
 
 ### Source Storage Size (`list`, `show`)
 How much storage each Source takes, read through `ingest::read` and `src/ingest/size.rs` (read-only, one aggregate query per part grouped by Source; `v_sources` and the MCP contracts do not change). Design: [source-storage-size-spec](./NewFeatures/source-storage-size-spec.md).

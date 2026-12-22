@@ -299,6 +299,9 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
+| `citadel pack build "<TERMS>" [--source NAME]... [--max-words N] [--output FILE] [--force]` | Write the best-matching Sections as one Markdown file with a manifest (default 3000 words). |
+| `citadel pack check <FILE> [--json]` | Compare a pack with the vault; exits 1 if a Section is changed, Stale or missing, or the file was edited. |
+| `citadel pack refresh <FILE> [--force]` | Rebuild a pack from its own manifest; `--force` discards edits made by hand. |
 | `citadel ui [--port PORT] [--no-open]` | Launch the embedded local Web UI server on `127.0.0.1` (default port 4317; falls back to a free port if 4317 is taken). |
 | `citadel serve [--bind ADDR] [--mcp-read-only]` | Run the all-in-one server (daemon + Web UI + MCP Streamable HTTP on `/mcp`); default bind `127.0.0.1:4317` (also respects `CITADEL_BIND`). No authentication: see [Security](#security) before you bind anything else. |
 | `citadel mcp [--read-only]` | Run the MCP server over `stdio` (newline-delimited JSON-RPC 2.0); `--read-only` hides and refuses `manage`. |
@@ -309,6 +312,18 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux). |
 
 All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the vault data directory.
+
+### Context packs
+
+A context pack is a documentation excerpt you can commit next to `AGENTS.md`, so that an agent without Citadel has it too. The file records where each Section came from, so it can be checked and rebuilt:
+
+```bash
+citadel pack build "incremental model" --source dbt --output docs/dbt-pack.md
+citadel pack check docs/dbt-pack.md     # exit 1 once the vault's text differs
+citadel pack refresh docs/dbt-pack.md
+```
+
+The budget (`--max-words`) counts words, not tokens: Citadel ships no tokenizer. `check` says whether the packed text is still in the vault; it does not look for better matches added since (`refresh` does). It compares with the vault on that machine, so sync first.
 
 ### Update checks
 
