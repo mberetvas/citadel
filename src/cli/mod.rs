@@ -415,6 +415,26 @@ pub enum PackCommands {
         #[arg(long, requires = "output")]
         force: bool,
     },
+    /// Compare a pack with the vault; exits 1 unless it is unedited and current.
+    Check {
+        /// The pack file.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rebuild a pack from the terms, Sources and budget it records.
+    Refresh {
+        /// The pack file.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+
+        /// Discard edits made to the file by hand.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -501,6 +521,9 @@ fn checks_for_update(command: &Commands) -> bool {
             | Commands::Doctor { .. }
             | Commands::List { json: true, .. }
             | Commands::Show { json: true, .. }
+            | Commands::Pack {
+                command: PackCommands::Check { json: true, .. }
+            }
             | Commands::Query {
                 format: QueryFormat::Json,
                 ..
@@ -749,6 +772,17 @@ fn dispatch_command<W: Write>(
                     force,
                     out,
                 )?;
+                Ok(())
+            }
+            PackCommands::Check { file, json } => {
+                if crate::pack::check(&config, &file, json, out)? {
+                    Ok(())
+                } else {
+                    Err(SilentExit.into())
+                }
+            }
+            PackCommands::Refresh { file, force } => {
+                crate::pack::refresh(&config, &file, force, out)?;
                 Ok(())
             }
         },
@@ -1772,6 +1806,17 @@ mod tests {
         report_stopped(&mut out, Stopped::Stopped(7)).expect("a finished stop succeeds");
     }
 
+    #[test]
+    fn pack_check_json_prints_no_update_notice() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).expect("parse").command;
+        assert!(!checks_for_update(&command(&[
+            "citadel", "pack", "check", "p.md", "--json"
+        ])));
+        assert!(checks_for_update(&command(&[
+            "citadel", "pack", "check", "p.md"
+        ])));
+    }
+
     fn run_args(vault_dir: &std::path::Path, args: &[&str]) -> anyhow::Result<String> {
         let vault_str = vault_dir.to_string_lossy().into_owned();
         let mut argv = vec!["citadel".to_string(), "--data-dir".to_string(), vault_str];
@@ -2209,6 +2254,17 @@ mod safety_cli_tests {
     use super::*;
     use clap::CommandFactory;
     use tempfile::tempdir;
+
+    #[test]
+    fn pack_check_json_prints_no_update_notice() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).expect("parse").command;
+        assert!(!checks_for_update(&command(&[
+            "citadel", "pack", "check", "p.md", "--json"
+        ])));
+        assert!(checks_for_update(&command(&[
+            "citadel", "pack", "check", "p.md"
+        ])));
+    }
 
     fn run_args(vault_dir: &std::path::Path, args: &[&str]) -> anyhow::Result<String> {
         let vault_str = vault_dir.to_string_lossy().into_owned();

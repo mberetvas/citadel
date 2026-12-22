@@ -1,6 +1,7 @@
 //! Context packs: a documentation excerpt that can be committed, checked against the
 //! vault and rebuilt. Everything here only reads the vault.
 
+mod check;
 mod format;
 mod select;
 #[cfg(test)]
@@ -9,13 +10,17 @@ mod testing;
 mod tests;
 
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::path::Path;
+
+use serde::Serialize;
 
 use crate::cli::escape::format_terminal_escaped;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::fsutil::write_file_atomic;
+use check::Verdict;
+use format::ParsedPack;
 
 /// The word budget when `--max-words` is not given.
 pub const DEFAULT_MAX_WORDS: u64 = 3000;
@@ -98,6 +103,136 @@ pub fn build<W: Write>(
     Ok(())
 }
 
+#[derive(Serialize)]
+struct Report {
+    file: String,
+    edited: bool,
+    sections: Vec<SectionReport>,
+    summary: Summary,
+}
+
+#[derive(Serialize)]
+struct SectionReport {
+    source: String,
+    uri: String,
+    heading_path: String,
+    verdict: Verdict,
+}
+
+#[derive(Default, Serialize)]
+struct Summary {
+    current: usize,
+    changed: usize,
+    stale: usize,
+    missing: usize,
+}
+
+/// `citadel pack check`: report how `file` compares with the vault. Returns whether the
+/// pack is unedited and every Section is current.
+pub fn check<W: Write>(config: &VaultConfig, file: &Path, json: bool, out: &mut W) -> Result<bool> {
+    let (_, pack) = read_pack(file)?;
+    let verdicts = check::verdicts(config, &pack.manifest.sections)?;
+    let mut summary = Summary::default();
+    let sections: Vec<SectionReport> = pack
+        .manifest
+        .sections
+        .into_iter()
+        .zip(verdicts)
+        .map(|(entry, verdict)| {
+            *match verdict {
+                Verdict::Current => &mut summary.current,
+                Verdict::Changed => &mut summary.changed,
+                Verdict::Stale => &mut summary.stale,
+                Verdict::Missing => &mut summary.missing,
+            } += 1;
+            SectionReport {
+                source: entry.source,
+                uri: entry.uri,
+                heading_path: entry.heading_path,
+                verdict,
+            }
+        })
+        .collect();
+    let clean = !pack.edited && summary.current == sections.len();
+    let report = Report {
+        file: file.to_string_lossy().into_owned(),
+        edited: pack.edited,
+        sections,
+        summary,
+    };
+    if json {
+        serde_json::to_writer_pretty(&mut *out, &report)
+            .map_err(|e| VaultError::Other(format!("cannot write the report: {e}")))?;
+        writeln!(out)?;
+    } else {
+        write_report(out, file, &report)?;
+    }
+    Ok(clean)
+}
+
+fn write_report<W: Write>(out: &mut W, file: &Path, report: &Report) -> Result<()> {
+    for section in report
+        .sections
+        .iter()
+        .filter(|s| s.verdict != Verdict::Current)
+    {
+        writeln!(
+            out,
+            "{:<8} {} | {} | {}",
+            section.verdict.as_str(),
+            format_terminal_escaped(&section.source),
+            format_terminal_escaped(&section.heading_path),
+            format_terminal_escaped(&section.uri),
+        )?;
+    }
+    if report.edited {
+        writeln!(out, "edited   the text below the manifest was changed")?;
+    }
+    let s = &report.summary;
+    writeln!(
+        out,
+        "{}: {} current, {} changed, {} stale, {} missing.",
+        shown(file),
+        s.current,
+        s.changed,
+        s.stale,
+        s.missing
+    )?;
+    Ok(())
+}
+
+/// `citadel pack refresh`: rebuild `file` from its own manifest. A failed rebuild leaves
+/// the file as it was.
+pub fn refresh<W: Write>(
+    config: &VaultConfig,
+    file: &Path,
+    force: bool,
+    out: &mut W,
+) -> Result<()> {
+    refuse_symlink(file)?;
+    let (old, pack) = read_pack(file)?;
+    if pack.edited && !force {
+        return Err(VaultError::Validation(format!(
+            "{} was edited by hand; pass --force to discard the edits",
+            shown(file)
+        )));
+    }
+    let manifest = pack.manifest;
+    let built = assemble(
+        config,
+        &manifest.terms,
+        &manifest.sources,
+        manifest.max_words,
+    )?;
+    if built.text == old {
+        writeln!(out, "{} is already up to date.", shown(file))?;
+        return Ok(());
+    }
+    write_file_atomic(file, &built.text)?;
+    writeln!(out, "Refreshed {}: {}.", shown(file), built.summary())?;
+    Ok(())
+}
+
 fn shown(path: &Path) -> String {
     format_terminal_escaped(&path.to_string_lossy())
 }
@@ -111,4 +246,24 @@ fn refuse_symlink(path: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// The text of a pack file and what it parses to.
+fn read_pack(path: &Path) -> Result<(String, ParsedPack)> {
+    let fail = |why: &str| VaultError::Validation(format!("cannot read {}: {why}", shown(path)));
+    // Checked before opening: opening a FIFO would block.
+    let meta = std::fs::metadata(path).map_err(|e| fail(&e.to_string()))?;
+    if !meta.is_file() {
+        return Err(fail("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_PACK_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| fail(&e.to_string()))?;
+    if bytes.len() as u64 > MAX_PACK_BYTES {
+        return Err(fail("larger than 16 MiB"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| fail("not a citadel pack (not UTF-8)"))?;
+    let pack = format::parse(&text)?;
+    Ok((text, pack))
 }
