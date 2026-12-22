@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use regex::RegexSet;
@@ -11,7 +12,7 @@ use url::Url;
 use crate::error::{Result, VaultError};
 use crate::ingest::persist::{OnWritten, SyncPages};
 use crate::ingest::SourceRecord;
-use crate::sources::origin::is_private_host;
+use crate::sources::origin::{is_private_host, HostLookup, OriginRoute};
 
 mod collected;
 
@@ -732,14 +733,44 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// How a Sync may reach its Origin, as the Origin gate decided it.
+#[derive(Debug, Clone)]
+pub(crate) struct WebAccess {
+    pub(crate) route: OriginRoute,
+    // Used from Task 6 of the security-hardening plan, which removes this attribute.
+    #[allow(dead_code)]
+    pub(crate) lookup: Arc<dyn HostLookup>,
+}
+
+impl WebAccess {
+    /// Access to a loopback fixture server.
+    #[cfg(test)]
+    pub(crate) fn private() -> Self {
+        Self {
+            route: OriginRoute::Private,
+            lookup: Arc::new(crate::sources::origin::SystemLookup),
+        }
+    }
+
+    /// Whether the Origin is a Private origin the vault allows, so redirects may stay on
+    /// private hosts.
+    fn allows_private_hosts(&self) -> bool {
+        self.route == OriginRoute::Private
+    }
+}
+
 /// The web-crawl driver: crawl one web Source and collect its pages. It writes nothing; the
 /// Source lifecycle writes the pages and records the Sync run.
 ///
 /// Every Sync whose Origin passes the checks logs one `web_sync_summary` line: here when the
 /// crawl fails, otherwise from `on_written` once the lifecycle has written the pages.
-pub(crate) async fn collect(source: &SourceRecord, prune: bool) -> Result<SyncPages> {
+pub(crate) async fn collect(
+    source: &SourceRecord,
+    prune: bool,
+    access: &WebAccess,
+) -> Result<SyncPages> {
     let (origin, scope) = web_origin_and_scope(source)?;
-    let (result, acc) = collect_with_accounting(source, prune, &origin, &scope).await;
+    let (result, acc) = collect_with_accounting(source, prune, &origin, &scope, access).await;
     let mut pages = match result {
         Ok(pages) => pages,
         Err(err) => {
@@ -766,9 +797,10 @@ async fn collect_with_accounting(
     prune: bool,
     origin: &Url,
     scope: &WebScope,
+    access: &WebAccess,
 ) -> (Result<SyncPages>, WebSyncAccounting) {
     let mut acc = WebSyncAccounting::default();
-    let result = execute_web_crawl(source, origin, scope, prune, &mut acc)
+    let result = execute_web_crawl(source, origin, scope, access, prune, &mut acc)
         .await
         .map(|collected| SyncPages {
             outcomes: collected.outcomes,
@@ -830,6 +862,7 @@ async fn execute_web_crawl(
     source: &SourceRecord,
     origin: &Url,
     scope: &WebScope,
+    access: &WebAccess,
     prune: bool,
     acc: &mut WebSyncAccounting,
 ) -> Result<Collected> {
@@ -843,7 +876,7 @@ async fn execute_web_crawl(
     let seed_urls = finish_step(
         &mut acc.discovery_ms,
         discovery_start,
-        discover_seed_urls(origin, scope).await,
+        discover_seed_urls(origin, scope, access).await,
     );
 
     let mut collected = CollectedPages::new(
@@ -852,7 +885,17 @@ async fn execute_web_crawl(
         source.safety_level,
         renders_pages(source.render_js),
     );
-    if let Err(err) = run_crawls(source, origin, scope, seed_urls, &mut collected, acc).await {
+    if let Err(err) = run_crawls(
+        source,
+        origin,
+        scope,
+        access,
+        seed_urls,
+        &mut collected,
+        acc,
+    )
+    .await
+    {
         acc.pages = collected.counts().clone();
         return Err(err);
     }
@@ -899,6 +942,7 @@ async fn run_crawls(
     source: &SourceRecord,
     origin: &Url,
     scope: &WebScope,
+    access: &WebAccess,
     seed_urls: Vec<Url>,
     collected: &mut CollectedPages,
     acc: &mut WebSyncAccounting,
@@ -906,6 +950,7 @@ async fn run_crawls(
     let mut primary = configure_website(
         origin,
         scope,
+        access,
         source.max_pages,
         source.max_depth,
         source.render_js,
@@ -914,7 +959,7 @@ async fn run_crawls(
     let first = finish_step(
         &mut acc.first_crawl_ms,
         first_crawl_start,
-        run_website_crawl(&mut primary, source.render_js, origin, CRAWL_STALL_LIMIT).await,
+        run_website_crawl(&mut primary, source.render_js, access, CRAWL_STALL_LIMIT).await,
     )?;
     acc.delay_ms = Some(millis(primary.get_delay()));
     collected.add_first_crawl(first.pages, first.lost);
@@ -924,7 +969,7 @@ async fn run_crawls(
     }
 
     let later_crawls_start = std::time::Instant::now();
-    let later_crawls = run_later_crawls(source, origin, scope, seed_urls, collected).await;
+    let later_crawls = run_later_crawls(source, scope, access, seed_urls, collected).await;
     finish_step(&mut acc.later_crawls_ms, later_crawls_start, later_crawls)
 }
 
@@ -932,8 +977,8 @@ async fn run_crawls(
 /// each limited to what is left of the page budget.
 async fn run_later_crawls(
     source: &SourceRecord,
-    origin: &Url,
     scope: &WebScope,
+    access: &WebAccess,
     seed_urls: Vec<Url>,
     collected: &mut CollectedPages,
 ) -> Result<()> {
@@ -943,10 +988,16 @@ async fn run_later_crawls(
             LaterCrawl::Stop => break,
             LaterCrawl::Crawl(budget) => budget,
         };
-        let mut seed_site =
-            configure_website(&seed, scope, budget, source.max_depth, source.render_js);
+        let mut seed_site = configure_website(
+            &seed,
+            scope,
+            access,
+            budget,
+            source.max_depth,
+            source.render_js,
+        );
         let crawl =
-            run_website_crawl(&mut seed_site, source.render_js, origin, CRAWL_STALL_LIMIT).await?;
+            run_website_crawl(&mut seed_site, source.render_js, access, CRAWL_STALL_LIMIT).await?;
         collected.add_later_crawl(&seed, crawl.pages, crawl.lost);
         if crawl.stalled {
             collected.mark_stalled();
@@ -959,6 +1010,7 @@ async fn run_later_crawls(
 fn configure_website(
     seed: &Url,
     scope: &WebScope,
+    access: &WebAccess,
     max_pages: u32,
     max_depth: u32,
     render_js: bool,
@@ -967,7 +1019,7 @@ fn configure_website(
     let base_segments = seed.path().split('/').filter(|s| !s.is_empty()).count();
     let effective_depth = base_segments.saturating_add(max_depth as usize).max(1);
 
-    let redirect_policy = if is_private_host(seed) {
+    let redirect_policy = if access.allows_private_hosts() {
         RedirectPolicy::Strict
     } else {
         RedirectPolicy::Loose
@@ -1103,12 +1155,12 @@ const STALL_DRAIN: Duration = Duration::from_secs(2);
 /// Run one crawl and return the pages it delivered. A crawl in which no page finishes for
 /// `stall_limit` is stopped (a page or connection that never answers, or a loop inside spider),
 /// and the pages finished so far are returned with `stalled` set. On a rendered crawl, a
-/// browser-reported 4xx is checked against the server (`origin` builds the client) before the
+/// browser-reported 4xx is checked against the server (`access` builds the client) before the
 /// pages are returned.
 async fn run_website_crawl(
     website: &mut Website,
     render_js: bool,
-    origin: &Url,
+    access: &WebAccess,
     stall_limit: Duration,
 ) -> Result<CrawlOutput> {
     #[cfg(feature = "chrome")]
@@ -1188,7 +1240,7 @@ async fn run_website_crawl(
         .map(|mut delivered| std::mem::take(&mut *delivered))
         .map_err(|_| VaultError::Other("crawler collector task panicked".to_string()))?;
     if rendered {
-        confirm_render_failures(&mut pages, origin).await;
+        confirm_render_failures(&mut pages, access).await;
     }
     Ok(CrawlOutput {
         pages,
@@ -1201,12 +1253,12 @@ async fn run_website_crawl(
 /// reports another response's status for a page (seen: the 404 of the browser's own
 /// `/favicon.ico` request recorded against a page served with 200), so a client error is only
 /// kept when a direct request to the server agrees.
-async fn confirm_render_failures(pages: &mut [Page], origin: &Url) {
+async fn confirm_render_failures(pages: &mut [Page], access: &WebAccess) {
     let suspects = pages.iter().any(is_unconfirmed_client_error);
     if !suspects {
         return;
     }
-    let client = match build_seed_http_client(origin) {
+    let client = match build_seed_http_client(access) {
         Ok(client) => client,
         Err(err) => {
             tracing::warn!(error = %err, "failed to build HTTP client to confirm page errors");
@@ -1253,8 +1305,8 @@ fn confirmed_status(
     }
 }
 
-async fn discover_seed_urls(origin: &Url, scope: &WebScope) -> Vec<Url> {
-    let client = match build_seed_http_client(origin) {
+async fn discover_seed_urls(origin: &Url, scope: &WebScope, access: &WebAccess) -> Vec<Url> {
+    let client = match build_seed_http_client(access) {
         Ok(c) => c,
         Err(err) => {
             tracing::warn!(error = %err, "failed to build HTTP client for llms.txt/sitemap seeding");
@@ -1306,8 +1358,10 @@ async fn discover_seed_urls(origin: &Url, scope: &WebScope) -> Vec<Url> {
     seeds
 }
 
-fn build_seed_http_client(origin: &Url) -> std::result::Result<reqwest::Client, reqwest::Error> {
-    let allow_local = is_private_host(origin);
+fn build_seed_http_client(
+    access: &WebAccess,
+) -> std::result::Result<reqwest::Client, reqwest::Error> {
+    let allow_local = access.allows_private_hosts();
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > 5 {
             return attempt.error("too many redirects");
@@ -1534,7 +1588,7 @@ mod scope_tests {
     use spider::website::ProcessLinkStatus;
     use spider::CaseInsensitiveString;
 
-    use super::{configure_website, Url, WebScope};
+    use super::{configure_website, Url, WebAccess, WebScope};
 
     /// One scope row: which patterns, which URL, and whether the URL is stored and crawled.
     struct Row {
@@ -1639,7 +1693,7 @@ mod scope_tests {
     /// and which of its compiled sets ("whitelist", "blacklist") came out empty: spider silently
     /// drops a set that fails to compile.
     fn spider_admits(origin: &Url, scope: &WebScope, url: &str) -> (bool, Vec<&'static str>) {
-        let mut site = configure_website(origin, scope, 100, 10, false);
+        let mut site = configure_website(origin, scope, &WebAccess::private(), 100, 10, false);
         site.configuration.configure_allowlist();
         let mut dropped = Vec::new();
         if site.configuration.get_whitelist_compiled().is_empty() {
@@ -1855,6 +1909,7 @@ mod tests {
 
     use tokio::net::TcpListener;
 
+    use super::WebAccess;
     use crate::config::VaultConfig;
     use crate::db::open_rw_db;
     use crate::ingest::persist::SyncPages;
@@ -2544,7 +2599,6 @@ setTimeout(function () {
         let state = FixtureState::default();
         state.set_html("/docs/", StatusCode::OK, "<html><body>fine</body></html>");
         let (addr, server_handle) = spawn_fixture_server(state).await;
-        let origin = url::Url::parse(&format!("http://{addr}/docs/")).expect("origin");
 
         let page_with = |path: &str| {
             let mut page = build(
@@ -2558,7 +2612,7 @@ setTimeout(function () {
             page
         };
         let mut pages = vec![page_with("/docs/"), page_with("/docs/missing")];
-        confirm_render_failures(&mut pages, &origin).await;
+        confirm_render_failures(&mut pages, &WebAccess::private()).await;
         server_handle.abort();
 
         assert_eq!(
@@ -2679,9 +2733,10 @@ setTimeout(function () {
             spawn_raw_site(&[("/docs/", &docs), ("/docs/ready", &ready)], "/docs/stuck").await;
         let origin = url::Url::parse(&format!("http://{addr}/docs/")).expect("origin");
         let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
-        let mut site = super::configure_website(&origin, &scope, 100, 5, false);
+        let access = WebAccess::private();
+        let mut site = super::configure_website(&origin, &scope, &access, 100, 5, false);
 
-        let crawl = super::run_website_crawl(&mut site, false, &origin, Duration::from_secs(2));
+        let crawl = super::run_website_crawl(&mut site, false, &access, Duration::from_secs(2));
         let output = tokio::time::timeout(Duration::from_secs(20), crawl)
             .await
             .unwrap_or_else(|_| {
@@ -2856,10 +2911,40 @@ doc.innerHTML = "<p>Shadow shadowbodytoken.</p>";
         let origin = url::Url::parse("https://docs.example/docs/").expect("origin");
         let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
         for render_js in [false, true] {
-            let site = super::configure_website(&origin, &scope, 100, 5, render_js);
+            let site =
+                super::configure_website(&origin, &scope, &WebAccess::private(), 100, 5, render_js);
             assert!(site.configuration.ignore_sitemap, "render_js={render_js}");
             assert_eq!(site.configuration.retry, 1, "render_js={render_js}");
         }
+    }
+
+    /// The route decides, not the URL text: an intranet name looks public, yet its redirects
+    /// may stay on private hosts.
+    #[test]
+    fn redirect_policy_follows_the_route_not_the_url_text() {
+        use crate::sources::origin::OriginRoute;
+        use spider::configuration::RedirectPolicy;
+
+        let origin = url::Url::parse("http://intra.test/docs/").expect("origin");
+        let scope = super::WebScope::new(&origin, &[], &[]).expect("scope");
+        let policy_for = |route: OriginRoute| {
+            let access = WebAccess {
+                route,
+                ..WebAccess::private()
+            };
+            super::configure_website(&origin, &scope, &access, 100, 5, false)
+                .configuration
+                .redirect_policy
+        };
+        assert!(matches!(
+            policy_for(OriginRoute::Private),
+            RedirectPolicy::Strict
+        ));
+        let addresses = vec!["93.184.216.34".parse().expect("ip")];
+        assert!(matches!(
+            policy_for(OriginRoute::Direct { addresses }),
+            RedirectPolicy::Loose
+        ));
     }
 
     /// Issue #23: when `sitemap.xml` is missing, spider's own sitemap pass reads the site root to
@@ -3140,7 +3225,7 @@ setTimeout(function () {{
 
         let origin = Url::parse("https://example.com/docs/").expect("url");
         let scope = WebScope::new(&origin, &[], &[]).expect("scope");
-        let mut website = configure_website(&origin, &scope, 5, 1, true);
+        let mut website = configure_website(&origin, &scope, &WebAccess::private(), 5, 1, true);
         website.with_chrome_connection(Some("http://127.0.0.1:9".to_string()));
 
         let err = ensure_render_browser(&website)
@@ -3335,7 +3420,7 @@ setTimeout(function () {{
         source: &crate::ingest::SourceRecord,
     ) -> (crate::error::Result<SyncPages>, super::WebSyncAccounting) {
         let (origin, scope) = super::web_origin_and_scope(source).expect("checked origin");
-        super::collect_with_accounting(source, false, &origin, &scope).await
+        super::collect_with_accounting(source, false, &origin, &scope, &WebAccess::private()).await
     }
 
     /// Write crawled pages the way a Sync does: through the Source lifecycle.

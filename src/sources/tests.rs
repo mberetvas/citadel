@@ -7,6 +7,7 @@ use axum::Router;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 
+use super::origin::{HostLookup, LookupFuture, MapLookup};
 use super::*;
 use crate::config::VaultConfig;
 use crate::error::VaultError;
@@ -17,6 +18,28 @@ fn synced(outcome: SyncOutcome) -> SyncSummary {
         SyncOutcome::Synced(summary) => summary,
         SyncOutcome::AlreadySyncing => panic!("expected Synced, got AlreadySyncing"),
     }
+}
+
+/// A lifecycle that resolves host names with `lookup` and uses no proxy.
+fn with_lookup(config: VaultConfig, lookup: impl HostLookup + 'static) -> SourceLifecycle {
+    let gate = origin::OriginGate {
+        allow_private_origins: config.allow_private_origins,
+        lookup: std::sync::Arc::new(lookup),
+        proxy: proxy::ProxySettings::default(),
+    };
+    SourceLifecycle::new(config).with_gate(gate)
+}
+
+/// A lifecycle for which no host name resolves, so registering a public Origin needs no network.
+fn offline(config: VaultConfig) -> SourceLifecycle {
+    with_lookup(config, MapLookup::new(&[]))
+}
+
+fn source_count(config: &VaultConfig) -> i64 {
+    crate::db::open_rw_db(&config.db_path())
+        .expect("open db")
+        .query_row("SELECT COUNT(*) FROM sources", [], |row| row.get(0))
+        .expect("count sources")
 }
 
 /// A one-page site whose page takes `delay` to respond, so a Sync holds its claim that long.
@@ -131,7 +154,7 @@ async fn add_web_then_sync_via_loopback_fixture() {
 #[tokio::test]
 async fn update_and_remove_roundtrip() {
     let vault_dir = tempdir().expect("vault tempdir");
-    let lifecycle = SourceLifecycle::new(VaultConfig::new(vault_dir.path()));
+    let lifecycle = offline(VaultConfig::new(vault_dir.path()));
 
     let added = lifecycle
         .add(
@@ -188,7 +211,7 @@ async fn update_and_remove_roundtrip() {
 #[tokio::test]
 async fn web_source_patterns_are_validated_on_add_and_update() {
     let vault_dir = tempdir().expect("vault tempdir");
-    let lifecycle = SourceLifecycle::new(VaultConfig::new(vault_dir.path()));
+    let lifecycle = offline(VaultConfig::new(vault_dir.path()));
     let web = |include: &str| AddSourceParams {
         origin: "https://example.com/docs".into(),
         include_patterns: vec![include.into()],
@@ -302,6 +325,101 @@ async fn sync_rejects_stored_private_origin_when_disabled() {
         .await
         .expect_err("stored private origin must be refused");
     assert!(matches!(err, VaultError::Validation(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn add_refuses_a_name_that_resolves_private() {
+    let vault_dir = tempdir().expect("vault tempdir");
+    let config = VaultConfig::new(vault_dir.path());
+    let lifecycle = with_lookup(
+        config.clone(),
+        MapLookup::new(&[("intra.test", &["10.0.0.5"])]),
+    );
+
+    let err = lifecycle
+        .add(web("http://intra.test/", None, false), false, HUMAN)
+        .await
+        .expect_err("a name resolving to a private address must be refused");
+    assert!(matches!(err, VaultError::Validation(_)), "{err:?}");
+    assert_eq!(source_count(&config), 0);
+}
+
+#[tokio::test]
+async fn add_registers_a_name_that_does_not_resolve() {
+    let vault_dir = tempdir().expect("vault tempdir");
+    let config = VaultConfig::new(vault_dir.path());
+
+    offline(config.clone())
+        .add(web("https://nowhere.test/", None, false), false, HUMAN)
+        .await
+        .expect("an unresolvable name is registered");
+    assert_eq!(source_count(&config), 1);
+}
+
+/// A vault from before the gate resolved names can hold such a Source: its Sync fails like any
+/// other, and nothing it stored is lost.
+#[tokio::test]
+async fn sync_error_for_an_intranet_name_names_the_env_var() {
+    let vault_dir = tempdir().expect("vault tempdir");
+    let config = VaultConfig::new(vault_dir.path());
+    let conn = crate::db::open_rw_db(&config.db_path()).expect("open db");
+    conn.execute_batch(
+        "INSERT INTO sources (id, name, kind, origin)
+         VALUES (1, 'intranet', 'web', 'http://intra.test/');
+         INSERT INTO pages (source_id, uri, title, content_md, content_hash, status)
+         VALUES (1, 'http://intra.test/a', 'A', 'Kept.', 'h', 'active');",
+    )
+    .expect("insert legacy intranet source");
+
+    let err = with_lookup(
+        config.clone(),
+        MapLookup::new(&[("intra.test", &["10.0.0.5"])]),
+    )
+    .sync("intranet", false)
+    .await
+    .expect_err("a stored name resolving to a private address must be refused");
+    assert!(matches!(err, VaultError::Validation(_)), "{err:?}");
+    assert!(
+        err.to_string().contains("CITADEL_ALLOW_PRIVATE_ORIGINS=1"),
+        "{err}"
+    );
+
+    assert_failure_recorded(&config, "intranet");
+    let (last_error, page): (String, String) = conn
+        .query_row(
+            "SELECT s.last_error, p.status || ':' || p.content_md
+             FROM sources s JOIN pages p ON p.source_id = s.id",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("the Source and its page remain");
+    assert!(
+        last_error.contains("CITADEL_ALLOW_PRIVATE_ORIGINS=1"),
+        "{last_error}"
+    );
+    assert_eq!(page, "active:Kept.");
+}
+
+#[tokio::test]
+async fn add_of_a_local_folder_skips_the_gate() {
+    #[derive(Debug)]
+    struct NeverCalled;
+    impl HostLookup for NeverCalled {
+        fn lookup<'a>(&'a self, host: &'a str) -> LookupFuture<'a> {
+            panic!("looked up '{host}' for a local folder")
+        }
+    }
+
+    let vault_dir = tempdir().expect("vault tempdir");
+    let docs_dir = tempdir().expect("docs tempdir");
+    with_lookup(VaultConfig::new(vault_dir.path()), NeverCalled)
+        .add(
+            web(&docs_dir.path().to_string_lossy(), None, false),
+            false,
+            HUMAN,
+        )
+        .await
+        .expect("add local source");
 }
 
 #[tokio::test]
@@ -1337,7 +1455,7 @@ fn web(origin: &str, level: Option<SafetyLevel>, render_js: bool) -> AddSourcePa
 
 fn web_vault() -> (tempfile::TempDir, SourceLifecycle) {
     let dir = tempdir().expect("vault tempdir");
-    let lifecycle = SourceLifecycle::new(VaultConfig::new(dir.path()));
+    let lifecycle = offline(VaultConfig::new(dir.path()));
     (dir, lifecycle)
 }
 

@@ -26,8 +26,6 @@ pub(crate) struct ProxySettings {
 impl ProxySettings {
     /// Read `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` from the environment;
     /// the upper-case name wins over the lower-case one.
-    // Used from Task 5 of the security-hardening plan, which removes this attribute.
-    #[allow(dead_code)]
     pub(crate) fn from_env() -> Self {
         Self::from_reader(|name| std::env::var(name).ok())
     }
@@ -72,8 +70,6 @@ impl ProxySettings {
     /// The proxy a request to `url` goes through, `None` when it connects directly.
     ///
     /// The returned URL keeps the proxy's credentials: never log it.
-    // Used from Task 5 of the security-hardening plan, which removes this attribute.
-    #[allow(dead_code)]
     pub(crate) fn proxy_for(&self, url: &Url) -> Option<Url> {
         let proxy = match url.scheme() {
             "http" => self.http.as_ref(),

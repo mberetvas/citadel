@@ -34,7 +34,7 @@ use claim::{ClaimEnv, ClaimGuard};
 pub(crate) use driver::FakeDriver;
 use driver::{OriginDriver, SyncDriver};
 
-use origin::{check_private_origin, classify_origin};
+use origin::{check_private_origin, classify_origin, OriginGate};
 pub use replay::{
     join_background_replay, resanitize_stored, spawn_background_replay, with_background_replay,
     REPLAY_STOP_TIMEOUT,
@@ -51,6 +51,8 @@ const MAX_ALLOWED_DEPTH: u32 = 20;
 pub struct SourceLifecycle {
     config: VaultConfig,
     claims: ClaimEnv,
+    /// The Private-origin rule, applied on `add` and by the driver before every web Sync.
+    gate: Arc<OriginGate>,
     /// How each Sync fetches its pages.
     driver: Arc<dyn SyncDriver>,
     probe: Probe,
@@ -168,15 +170,28 @@ impl SyncOutcome {
 
 impl SourceLifecycle {
     pub fn new(config: VaultConfig) -> Self {
+        let gate = Arc::new(OriginGate::from_config(&config));
         let driver = Arc::new(OriginDriver {
-            allow_private_origins: config.allow_private_origins,
+            gate: Arc::clone(&gate),
         });
         Self {
             config,
             claims: ClaimEnv::current(),
+            gate,
             driver,
             probe: Probe::default(),
         }
+    }
+
+    /// Check Origins with `gate`, on `add` and before every web Sync. Replaces the driver, so
+    /// call it before [`with_driver`](Self::with_driver).
+    #[cfg(test)]
+    pub(crate) fn with_gate(mut self, gate: OriginGate) -> Self {
+        self.gate = Arc::new(gate);
+        self.driver = Arc::new(OriginDriver {
+            gate: Arc::clone(&self.gate),
+        });
+        self
     }
 
     /// Fetch pages with `driver` instead of walking folders and crawling the web.
@@ -193,13 +208,15 @@ impl SourceLifecycle {
         self
     }
 
-    /// Register a new Source and optionally run its first Sync.
+    /// Register a new Source and optionally run its first Sync. A web Origin whose host name
+    /// does not resolve is registered; its Sync then fails.
     pub async fn add(
         &self,
         params: AddSourceParams,
         sync_now: bool,
         policy: MutationPolicy,
     ) -> Result<Added> {
+        self.gate.check_new(&params.origin).await?;
         let config = self.config.clone();
         let source = blocking(move || register_source_row(&config, params, policy)).await?;
         if !sync_now {
