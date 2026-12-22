@@ -51,8 +51,10 @@ website the user visits, or to a prompt-injected agent.
 - No new DNS dependency: resolve with the system resolver (`tokio::net::lookup_host`).
 - Citadel uses reqwest 0.12; spider 2.54.2 uses its own reqwest 0.13 (`spider::client`).
 - Existing tests crawl loopback fixture servers; they must keep working.
-- axum is built without its `http2` feature, so every request is HTTP/1.x and browsers
-  always send `Host`.
+- `axum::serve` accepts HTTP/1.x and also HTTP/2 cleartext: hyper-util is built with
+  `http2` through feature unification, although axum's own `http2` feature is off.
+  Browsers speak only HTTP/1.x to it and always send `Host`. An HTTP/2 request carries its
+  host as the request-URI authority (`:authority`), not as a `Host` header.
 
 ## Approaches
 
@@ -92,6 +94,9 @@ owner told.
 - Rules stay as they are: a present `Host` must be loopback (`localhost`, `127.0.0.0/8`,
   `::1`, any port); a present `Origin` must be `http(s)` and loopback; an absent header
   passes. Refusal stays `403` with the JSON error body and the security headers.
+- The same loopback rule applies to the request-URI authority when there is one (HTTP/2,
+  or an absolute-form HTTP/1.1 request line), and to every `Host` header when a request
+  carries more than one (corrected after the Task 3 review found the HTTP/2 path).
 
 ### 3. DNS-aware Private-origin rule
 
