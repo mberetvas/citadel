@@ -30,6 +30,18 @@ Code comments, READMEs and ADRs link to the docs they were written from. When su
 6. **Exit code.** 0, unless `--check` is given and at least one Page is affected: then 1, with the full report still on stdout.
 7. A missing vault is not created: every URL counts as not in the vault.
 
+## Choices where the text above was silent
+These are part of the contract; where one is more precise than the text above, it applies.
+
+- **PATH:** one that is neither a file nor a directory (pipe, socket, device) is an error. A file given as `PATH` and skipped as too large or binary is a warning. `--exclude` does not apply to a file given as `PATH`.
+- **URL end:** the first `)` or `]` the URL did not open ends it, wherever it is, so that `[url](url)` is two URLs.
+- **Comparison:** userinfo is ignored. Every trailing `/` and index name is stripped, not only one, so that `/a/index/`, `/a/index/index.html` and `/a` are one key. An empty query is no query. `urls` counts the distinct keys.
+- **Query fallback:** the Page without the query matches only when no Source has a Page with the query.
+- **Copies within one Source:** several stored URIs of one Source with the same key are one document and count once: a changed active Page, else an active one, else an Error page, else a Stale one.
+- **First content:** a revision whose previous hash is empty (first content after a failed first fetch) is not a change.
+- **Omitted diff:** a `changed` Page whose diff was omitted by a tightened safety policy has `null` line counts.
+- **Consistency:** Pages and diffs are read in one read transaction.
+
 ## Limits
 - Read-only: reads through `ingest::read`, never writes, never fetches, never runs `git`. No schema change, no new dependency, no new MCP tool.
 - The window is one duration for the whole run; it does not know when each file was written. The docs say so.
