@@ -901,12 +901,13 @@ fn atx_heading(line: &str) -> Option<String> {
 }
 
 /// What two headings must share to be the same one: the characters anyone sees, whatever
-/// their case. Folded one by one and by way of the capital, since `Σ` has two small letters.
+/// their case. Folded one by one, to the small letter and then to its capital: `σ` and `ς`
+/// share one, and `ẞ` is `SS` only by way of `ß`.
 fn heading_key(text: &str) -> String {
     text.chars()
         .filter(|&ch| !ch.is_whitespace() && !is_covert_candidate(ch))
-        .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
         .collect()
 }
 
@@ -1485,6 +1486,7 @@ mod tests {
         assert_eq!(deprecations("x\n", "  - deprecated  \n"), ["- deprecated"]);
         assert_eq!(headings("## Gone <i></i>\n\nx\n", "x\n"), ["Gone"]);
         assert_eq!(headings("## <i></i> Gone\n\nx\n", "x\n"), ["Gone"]);
+        assert_eq!(headings("## \u{3000}Gone\u{3000}\n", "x\n"), ["Gone"]);
         assert_eq!(headings("##\n\nx\n", "x\n"), NONE);
         assert_eq!(headings("# &nbsp;\n\nx\n", "x\n"), NONE);
     }
@@ -2348,6 +2350,7 @@ mod tests {
             ("ΟΡΟΣ API", "οροσ api"),
             ("Übersicht", "ÜBERSICHT"),
             ("Straße", "STRASSE"),
+            ("Straße", "STRA\u{1e9e}E"),
             ("Set up", "Setup"),
             ("Set\u{3000}up", "Set up"),
             ("Setup", "Set&#8203;up"),
@@ -2359,10 +2362,11 @@ mod tests {
                 assert_eq!(headings(&page(old), &page(new)), NONE, "{old:?} {new:?}");
             }
         }
-        assert_eq!(
-            headings("# Übersicht\n\nx\n", "# Ubersicht\n\nx\n").len(),
-            1
-        );
+        for other in ["Ubersicht", "U\u{308}bersicht"] {
+            let new = format!("# {other}\n\nx\n");
+            assert_eq!(headings("# Übersicht\n\nx\n", &new), ["Übersicht"]);
+        }
+        assert_eq!(headings("# İzmir\n\nx\n", "# izmir\n\nx\n"), ["İzmir"]);
         for empty in ["&#8203;", "\u{200b}", "&nbsp;", "&shy; &zwj;"] {
             assert_eq!(
                 headings(&format!("# {empty}\n\nx\n"), "x\n"),
@@ -2413,13 +2417,20 @@ mod tests {
         assert_eq!(block("old имя_поля x"), ["имя_поля"]);
         assert_eq!(block("old максСтраниц x"), ["максСтраниц"]);
         assert_eq!(block("old страниц x"), NONE);
-        // A combining mark belongs to the letter before it.
+        // A combining mark belongs to the letter before it, from the first to the last.
+        assert!(joins('\u{300}') && joins('\u{36f}') && !joins('\u{2ff}'));
         assert_eq!(block("old gro\u{308}ße_max x"), ["gro\u{308}ße_max"]);
         assert_eq!(code("`max_page`\n", "max_page\u{301}\n"), ["max_page"]);
         assert_eq!(code("`max_page`\n", "e\u{301}max_page\n"), ["max_page"]);
         // Only the ASCII parenthesis makes a call.
         assert_eq!(block("old load（x）"), NONE);
         assert_eq!(code("`\u{3000}verbose\u{a0}`\n", "x\n"), ["verbose"]);
+        assert_eq!(code("`max_page`\n", "e\u{301}-max_page\n"), ["max_page"]);
+        assert_eq!(code("`max_page`\n", "max_page-é\n"), ["max_page"]);
+        // Written with other characters it is another name.
+        let (one, two) = ("caf\u{e9}_max", "cafe\u{301}_max");
+        assert_eq!(code(&format!("`{one}`\n"), &format!("{two}\n")), [one]);
+        assert_eq!(code("`max_page`\n", "max\u{200b}_page\n"), ["max_page"]);
         for new in ["«max_page»\n", "max_page。\n", "max_page\u{a0}x\n"] {
             assert_eq!(code("`max_page`\n", new), NONE, "{new:?}");
         }
