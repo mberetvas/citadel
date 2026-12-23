@@ -139,6 +139,9 @@ src/
       html.rs        # (`lol_html`) and Stage B Markdown pass (`pulldown-cmark`)
       markdown.rs
       stamp.rs       # `SafetyStamp`: a Page's applied levels vs its Source (pending, replayable)
+  changes/
+    mod.rs           # `citadel changes`: batched vault read, ranking, text rendering
+    signals.rs       # Breaking signals from a stored diff and the current Page content
   cli/
     mod.rs           # clap commands and their output
     escape.rs        # Terminal escaping of remote text (controls, ESC, covert Unicode)
@@ -555,6 +558,8 @@ citadel
   list [--json] [--totals]        # sources table with SIZE column and a total line; --totals: total line only
   show <name> [--json]            # source details, size breakdown, sync history, stale/error pages
   sync [<name>] [--all] [--prune] # manual sync; --all reports every source, exits 1 if any failed
+  changes [--source <name>]... [--since <duration>] [--breaking] [--limit <n>] [--json]
+                                  # rank recorded Page changes; read-only, exits 0 with findings
   rm <name> [--yes]               # remove source and cascade stored pages
                                   # add/sync refuse Private origins (loopback, RFC1918,
                                   # link-local, localhost, or a name that resolves to one) unless
@@ -580,6 +585,16 @@ citadel
   update [--check] [--yes]        # check for or install latest GitHub Release binary
   doctor [--json]                 # read-only health report; exits 1 if any check fails
 ```
+
+### Ranked changes (`changes`)
+
+Reads each Page with a `page_revisions` row inside the `--since` window (any status; `--since` must be above 0) through `ingest::read`, 100 Pages per timed read, and analyses outside the read. It never writes or fetches, and a missing vault reads as no changes. An unknown `--source` is an error.
+
+- **`removed_code`:** an identifier from a code span or fenced code line of the removed lines that the current content no longer has as a whole token. Fenced lines are recognised only in a hunk that shows a fence line.
+- **`removed_heading`:** an ATX heading in the removed lines that the current content no longer has (Markdown, case and whitespace ignored).
+- **`deprecation`:** an added line with an English deprecation phrase (`deprecated`, `no longer supported`, `will be removed`, `sunset`, ...) that no removed line of the Page had.
+
+Each signal carries its total and at most 10 evidence items of 120 characters. A Page with any signal is `likely_breaking`, else `routine`; the order is rank, number of signal kinds, newest change, Source, URI. `--breaking` and `--limit` (default 50, minimum 1) narrow the list after ranking. The signals are a rule of thumb. Only the last change of a Page is stored, and a diff cut at 64 KB marks the Page `diff_truncated`. `--json` prints `{"changes": [{source, uri, title, page_status, changed_at, rank, lines_added, lines_removed, diff_truncated, signals: [{kind, total, evidence}]}], "summary": {likely_breaking, routine, omitted}}`.
 
 ### Safety on the command line
 - `list` has a `SAFETY` column (the level, `*` while pages are pending) and `list --json` carries `safety_level`, `pending_resync_pages` and `pages_with_strips`; `show` prints `Safety: <level> (<n> pending re-sanitization, <n> pages with strips)`. Sync summaries add the pages with strips and `new_safety_signals`; `edit` reports how many pages it re-sanitized offline.

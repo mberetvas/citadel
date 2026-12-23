@@ -104,3 +104,7 @@ _Avoid_: duplicate URL
 
 **Error page**:
 A Page whose latest fetch or parse failed, including a body that was cut off (truncated). It keeps its last good content.
+
+**Breaking signal**:
+A sign that a Page's last recorded change is likely to break something: a removed code name, a removed heading or a new deprecation notice. A rule of thumb, never proof.
+_Avoid_: breaking change (the thing itself, which Citadel cannot know)
