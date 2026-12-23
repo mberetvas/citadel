@@ -401,7 +401,7 @@ struct Answer {
     literal: Vec<(Range<usize>, ())>,
     /// The byte ranges of `text` that are tags, in order.
     tags: Vec<Range<usize>>,
-    /// Where each piece of `text` starts, and the source bytes it was read from.
+    /// Where each piece of `text` starts, and the bytes it was read from; none in HTML.
     sources: Vec<(usize, Range<usize>)>,
     /// Where a block, or a block quote, begins or ends: no quote mark pairs across.
     breaks: Vec<usize>,
@@ -555,8 +555,7 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
     // The tags of literal elements, and where they stand in the text.
     let mut literal_tags: Vec<(String, usize)> = Vec::new();
     walk(body, None, &mut |piece, at| {
-        if !at.is_empty() && !matches!(piece, Piece::Boundary | Piece::QuoteStart | Piece::QuoteEnd)
-        {
+        if !matches!(piece, Piece::Boundary | Piece::QuoteStart | Piece::QuoteEnd) {
             answer.sources.push((answer.text.len(), at.clone()));
         }
         match piece {
@@ -1304,6 +1303,7 @@ mod tests {
             ("> ```\n> > 5 then go\n> ```", "``` > 5 then go ```"),
             ("> a\n> > b\n> > > c", "a > b > > c"),
             ("> `a\n> b`", "`a b`"),
+            (" > a\n\t> b", "a > b"),
             ("- > a\n  > b\n\n  c", "a b"),
             ("1. x\n\n    > a\n   > b\n    >c\nd", "a b c d"),
             // An attribution goes with its lines.
@@ -1323,8 +1323,9 @@ mod tests {
             "> a\n     > b",
             "[^note]: > a\n\n        > b\n\nx[^note]",
             "-\t> a\n\t> b",
-            "> a <br>— Jane",
-            "> a\n>\n> <p>b<br>\n> — Jane</p>",
+            "> a\n> b <br>— Jane",
+            "> a\n>\n> <p>b<br>\n> — Jane</p>\n\nc",
+            "<blockquote>\n\n> a </blockquote> b",
             "<blockquote>a</blockquote>",
             "> <blockquote>a\n\nb</blockquote>",
         ] {
