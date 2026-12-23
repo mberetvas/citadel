@@ -1899,6 +1899,30 @@ mod tests {
     }
 
     #[test]
+    fn the_readme_sample_is_the_real_output() {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        let conn = crate::db::open_rw_db(&config.db_path()).expect("db");
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, kind, origin, max_pages)
+                 VALUES (1, 'docs', 'web', 'https://docs.example.org/guide', 2);
+             INSERT INTO pages (source_id, uri, content_md, content_hash) VALUES
+                 (1, 'https://docs.example.org/guide/start',
+                  '[ref](reference) [api](/api/client) [gh](https://github.com/x/y)', 'h'),
+                 (1, 'https://docs.example.org/guide/install', '[ref](reference)', 'h2');",
+        )
+        .expect("seed");
+        let (_, rest) = include_str!("../../README.md")
+            .split_once("```text\n$ citadel gaps docs\n")
+            .expect("sample");
+        let (sample, _) = rest.split_once("```").expect("end of sample");
+        assert_eq!(
+            run_args(dir.path(), &["gaps", "docs"]).expect("gaps"),
+            sample
+        );
+    }
+
+    #[test]
     fn gaps_json_carries_every_field() {
         let vault = vault_with_gaps();
         let text = run_args(vault.path(), &["gaps", "docs", "--json"]).expect("gaps");

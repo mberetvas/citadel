@@ -322,14 +322,14 @@ docs: 2 pages stored (max_pages 2)
     /api/  1 URL, linked from 1 page
   external (1 URL):
     github.com  1 URL, linked from 1 page
-  hint: The page budget is used up: `citadel edit docs --max-pages 100 --sync`. A new Source or --include patterns would cover the top out-of-scope group.
+  hint: The page budget is used up: `citadel edit docs --max-pages 100 --sync`. A new Source or --include patterns would cover the top out-of-scope group. --include patterns replace the path prefix, so list that too.
 ```
 
 - `missed`: the Source's scope would store it, but the vault does not have it. `out of scope`: same host and port (equal when both use their own scheme's default port, or both name the same other port), but the path prefix or a pattern keeps it out. `external`: another host or port.
 - `--include` patterns replace the Source's path prefix: list the prefix too, or the next complete Sync marks the Pages outside them stale (`--prune` deletes them).
 - A run during a Sync is not one snapshot; run it again when the Sync has ended.
 - `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
-- Only links in the stored text are seen. Converting a web page removes its `<nav>` and `<footer>`, so a page linked only from there can be missed.
+- Only links in the stored text are seen. Converting a web page removes navigation, footers, sidebars (`<aside>`, role complementary) and dialogs, so a page linked only from there can be missed.
 
 ### Update checks
 

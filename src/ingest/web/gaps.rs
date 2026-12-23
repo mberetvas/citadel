@@ -519,6 +519,13 @@ fn for_each_batch<T>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most rows one read of this thread returned, of URIs and of Page text.
+    static LARGEST_URI_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LARGEST_TEXT_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The ids and URIs of the next Pages after Page id `after`, of one Source or of all, at
 /// most `limit` of them.
 fn uris_after(
@@ -537,6 +544,8 @@ fn uris_after(
             Ok((row.get(0)?, row.get(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    #[cfg(test)]
+    LARGEST_URI_READ.set(LARGEST_URI_READ.get().max(rows.len()));
     Ok(rows)
 }
 
@@ -595,6 +604,8 @@ fn active_pages_after(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    #[cfg(test)]
+    LARGEST_TEXT_READ.set(LARGEST_TEXT_READ.get().max(rows.len()));
     Ok(rows)
 }
 
@@ -985,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn pages_are_read_in_bounded_batches_and_all_of_them() {
+    fn page_text_is_read_at_most_a_content_batch_at_a_time_and_all_of_it() {
         let (_dir, config, conn) = seeded_vault();
         let extra = CONTENT_BATCH * 2 + 1;
         for n in 0..extra {
@@ -1002,6 +1013,7 @@ mod tests {
         let report = coverage_gaps(&config, Some("docs"), 1).expect("gaps");
         // `gone` from the seed and one link per extra Page.
         assert_eq!(report.sources[0].totals.missed, extra as usize + 1);
+        assert_eq!(LARGEST_TEXT_READ.get(), CONTENT_BATCH as usize);
     }
 
     #[test]
@@ -1412,5 +1424,31 @@ mod tests {
         let gaps = check_source(&config, &source, &stored_before, 10).expect("gaps");
         assert_eq!(gaps.totals.missed, 0, "{:?}", gaps.missed);
         assert_eq!(gaps.pages, 4);
+    }
+
+    #[test]
+    fn page_urls_are_read_at_most_a_uri_batch_at_a_time() {
+        let (_dir, config, conn) = seeded_vault();
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= ?1)
+             INSERT INTO pages (source_id, uri, content_md, content_hash)
+             SELECT 1, 'https://ex.com/docs/n' || i, '', 'h' FROM n",
+            [URI_BATCH],
+        )
+        .expect("pages");
+        // Reads the keys twice: of the vault, then of `docs` again.
+        coverage_gaps(&config, Some("docs"), 1).expect("gaps");
+        assert_eq!(LARGEST_URI_READ.get(), URI_BATCH as usize);
+    }
+
+    #[test]
+    fn an_unreadable_stored_pattern_list_fails_the_run() {
+        let (_dir, config, conn) = seeded_vault();
+        conn.execute(
+            "UPDATE sources SET include_patterns = 'no' WHERE name = 'docs'",
+            [],
+        )
+        .expect("break the list");
+        coverage_gaps(&config, None, 10).expect_err("unreadable list");
     }
 }
