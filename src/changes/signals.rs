@@ -14,7 +14,7 @@ use crate::ingest::normalize::{
 };
 use crate::ingest::persist::DIFF_OMITTED;
 
-pub(crate) const DEPRECATION_PHRASES: [&str; 14] = [
+const DEPRECATION_PHRASES: [&str; 14] = [
     "deprecated",
     "deprecation",
     "no longer supported",
@@ -39,7 +39,7 @@ pub enum SignalKind {
     Deprecation,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Signal {
     pub kind: SignalKind,
     pub total: usize,
@@ -60,7 +60,7 @@ pub enum DiffState {
     Unmatched,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Analysis {
     pub lines_added: usize,
     pub lines_removed: usize,
@@ -111,6 +111,7 @@ pub(crate) fn analyze(diff: &str, current: &str) -> Analysis {
                     .map(|&i| (lines[i], new.plain_line(i))),
             );
             old_names = old.names;
+            old_names.extend(old.block_names);
             old_headings = old.headings;
             DiffState::Complete
         }
@@ -146,41 +147,58 @@ pub(crate) fn analyze(diff: &str, current: &str) -> Analysis {
     let headings: BTreeSet<String> = gone.into_values().collect();
 
     let old_phrases: HashSet<&str> = removed_plain.iter().flat_map(|l| phrases_in(l)).collect();
-    let deprecations: BTreeSet<String> = added
+    let deprecations = added
         .iter()
-        .filter(|(_, plain)| phrases_in(plain).any(|p| !old_phrases.contains(p)))
-        .map(|(line, _)| line.trim().to_string())
-        .collect();
+        .filter_map(|(line, plain)| {
+            let phrase = phrases_in(plain).find(|p| !old_phrases.contains(p))?;
+            Some((line.trim(), (plain, phrase)))
+        })
+        .collect::<BTreeMap<_, _>>();
 
     Analysis {
         lines_added: tagged(Tag::Added).count(),
         lines_removed: tagged(Tag::Removed).count(),
         diff: state,
         signals: [
-            (SignalKind::RemovedCode, code),
-            (SignalKind::RemovedHeading, headings),
-            (SignalKind::Deprecation, deprecations),
+            signal(
+                SignalKind::RemovedCode,
+                code.len(),
+                code.iter().map(|c| head(c)),
+            ),
+            signal(
+                SignalKind::RemovedHeading,
+                headings.len(),
+                headings.iter().map(|h| head(h)),
+            ),
+            signal(
+                SignalKind::Deprecation,
+                deprecations.len(),
+                deprecations
+                    .iter()
+                    .map(|(line, (plain, phrase))| excerpt(line, plain, phrase)),
+            ),
         ]
         .into_iter()
-        .filter_map(|(kind, found)| signal(kind, found))
+        .flatten()
         .collect(),
     }
 }
 
-fn signal(kind: SignalKind, found: BTreeSet<String>) -> Option<Signal> {
-    let total = found.len();
-    // Cutting sorted strings keeps them sorted, so equal cuts are neighbours.
-    let mut evidence: Vec<String> = found
-        .iter()
-        .map(|item| item.chars().take(MAX_EVIDENCE_CHARS).collect())
-        .collect();
-    evidence.dedup();
-    evidence.truncate(MAX_EVIDENCE);
+/// A signal over `total` distinct items, given as they are shown.
+fn signal(kind: SignalKind, total: usize, shown: impl Iterator<Item = String>) -> Option<Signal> {
+    // Sorted and without duplicates: two items can be cut to the same text.
+    let shown: BTreeSet<String> = shown.collect();
+    let evidence = shown.into_iter().take(MAX_EVIDENCE).collect();
     (total > 0).then_some(Signal {
         kind,
         total,
         evidence,
     })
+}
+
+/// The start of a name or heading that is too long to show whole.
+fn head(item: &str) -> String {
+    item.chars().take(MAX_EVIDENCE_CHARS).collect()
 }
 
 /// The diff without the 64 KB marker and the line it cut in half: half an identifier
@@ -335,6 +353,8 @@ struct Document {
     headings: Vec<String>,
     /// Candidates from code spans and code blocks.
     names: BTreeSet<String>,
+    /// The names of code blocks, kept apart: a line read alone tells no block.
+    block_names: BTreeSet<String>,
     /// Plain text by source line.
     plain: Vec<String>,
     /// Byte ranges of code, where every character is literal.
@@ -379,7 +399,7 @@ impl Document {
                 }
                 Event::End(TagEnd::CodeBlock) => {
                     if let Some(text) = block.take() {
-                        collect_names(&text, false, &mut doc.names);
+                        collect_names(&text, false, &mut doc.block_names);
                     }
                 }
                 Event::Start(MdTag::Emphasis) => doc.mark(range, 1),
@@ -471,49 +491,12 @@ impl Document {
     }
 }
 
-/// Elements that end a line or a cell, so the words around them are separate ones.
-const SEPARATING: &[&str] = &[
-    "address",
-    "article",
-    "aside",
-    "blockquote",
-    "br",
-    "caption",
-    "dd",
-    "details",
-    "dialog",
-    "div",
-    "dl",
-    "dt",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "header",
-    "hr",
-    "li",
-    "main",
-    "nav",
-    "ol",
-    "p",
-    "pre",
-    "section",
-    "summary",
-    "table",
-    "tbody",
-    "td",
-    "tfoot",
-    "th",
-    "thead",
-    "tr",
-    "ul",
+/// The elements that stand inside a word. Every other one, an unknown one too, separates
+/// the words around it.
+const INLINE: &[&str] = &[
+    "a", "abbr", "acronym", "b", "bdi", "bdo", "big", "cite", "code", "data", "del", "dfn", "em",
+    "font", "i", "ins", "kbd", "mark", "nobr", "q", "s", "samp", "small", "span", "strike",
+    "strong", "sub", "sup", "time", "tt", "u", "var", "wbr",
 ];
 
 /// The text of raw HTML, read best effort: comments, tags and what `<style>` and `<script>`
@@ -538,7 +521,8 @@ fn strip_markup(html: &str) -> String {
         match markup {
             Ok(len) => {
                 let name = tag_name(&rest[..len]);
-                if SEPARATING.contains(&name.as_str()) {
+                // `<!…>` is a comment or a declaration, no tag.
+                if !rest.starts_with("<!") && !INLINE.contains(&name.as_str()) {
                     out.push(' ');
                 }
                 let mut skipped = len;
@@ -591,9 +575,9 @@ fn tag_len(html: &str) -> std::result::Result<usize, usize> {
 /// The element a tag is for, lower case; empty for `<!…>`.
 fn tag_name(tag: &str) -> String {
     tag.trim_start_matches(['<', '/'])
-        .chars()
-        .take_while(char::is_ascii_alphanumeric)
-        .collect::<String>()
+        .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
+        .next()
+        .unwrap_or_default()
         .to_ascii_lowercase()
 }
 
@@ -602,10 +586,13 @@ fn is_name_char(ch: char) -> bool {
     joins(ch) || matches!(ch, '_' | '-' | '.' | ':' | '/' | '$')
 }
 
+/// Punctuation that starts no name: what `.listen` or `/users` hang on is not part of it.
+const LEADING: [char; 3] = ['.', ':', '/'];
+
 /// Sentence punctuation that ends a name.
 const TRAILING: [char; 4] = ['.', ':', '-', '/'];
 
-/// Each name in `text` with the text after it, sentence punctuation trimmed off.
+/// Each name in `text` with the text after it, punctuation trimmed off both ends.
 fn names(text: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut rest = text;
     std::iter::from_fn(move || loop {
@@ -614,11 +601,15 @@ fn names(text: &str) -> impl Iterator<Item = (&str, &str)> {
         let end = from.find(|c| !is_name_char(c)).unwrap_or(from.len());
         let (run, after) = from.split_at(end);
         rest = after;
-        let name = run.trim_end_matches(TRAILING);
+        let name = bare(run);
         if !name.is_empty() {
             return Some((name, after));
         }
     })
+}
+
+fn bare(run: &str) -> &str {
+    run.trim_start_matches(LEADING).trim_end_matches(TRAILING)
 }
 
 /// Add the candidates of a code span or a code block to `found`.
@@ -626,7 +617,7 @@ fn collect_names(code: &str, whole_span: bool, found: &mut BTreeSet<String>) {
     // What the span holds, as a name: asked once, not once per name in it.
     let span = whole_span.then(|| {
         // `name()` needs no care: a `(` already makes it a candidate.
-        code.trim().trim_end_matches(TRAILING)
+        bare(code.trim())
     });
     for (name, after) in names(code) {
         if name.chars().count() < 3 || !name.chars().any(char::is_alphabetic) {
@@ -763,10 +754,6 @@ fn unnamed(candidates: BTreeSet<String>, text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn is_word(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
-}
-
 /// The letters and digits of the scripts written without spaces: Han, Hiragana, Katakana,
 /// Hangul and Thai. From Unicode 17.0.0 `Scripts.txt`, with the characters that
 /// `ScriptExtensions.txt` gives to these scripts only; ranges without a letter or digit
@@ -831,13 +818,18 @@ fn joins(ch: char) -> bool {
     ch.is_alphanumeric() && !is_unspaced(ch)
 }
 
+/// What makes a name or a phrase part of a longer word when it stands right next to it.
+fn continues(ch: char) -> bool {
+    joins(ch) || ch == '_'
+}
+
 /// Whether a name may start after `before`: no letter, digit or `_` there, and no `x-`
 /// that makes it the tail of a longer flag or word.
 fn may_start(before: &str) -> bool {
     let mut back = before.chars().rev();
     match back.next() {
         Some('-') => !back.next().is_some_and(joins),
-        Some(ch) => !joins(ch) && ch != '_',
+        Some(ch) => !continues(ch),
         None => true,
     }
 }
@@ -848,7 +840,7 @@ fn may_end(after: &str) -> bool {
     let mut ahead = after.chars();
     match ahead.next() {
         Some('-' | '.' | ':') => !ahead.next().is_some_and(joins),
-        Some(ch) => !joins(ch) && ch != '_',
+        Some(ch) => !continues(ch),
         None => true,
     }
 }
@@ -867,18 +859,79 @@ fn heading_key(text: &str) -> String {
     text.split_whitespace().collect::<String>().to_lowercase()
 }
 
+/// A line as phrases are looked for in it: lower case, one space for each run of white
+/// space, and for each byte where its character starts in the line.
+struct Folded {
+    text: String,
+    from: Vec<usize>,
+}
+
+impl Folded {
+    fn new(line: &str) -> Self {
+        let mut text = String::with_capacity(line.len());
+        let mut from = Vec::with_capacity(line.len());
+        for (at, ch) in line.char_indices() {
+            if !ch.is_whitespace() {
+                text.extend(ch.to_lowercase());
+            } else if !text.ends_with(' ') {
+                text.push(' ');
+            }
+            from.resize(text.len(), at);
+        }
+        Self { text, from }
+    }
+
+    /// Where in the line `phrase` first stands as whole words.
+    fn find(&self, phrase: &str) -> Option<Range<usize>> {
+        let (at, _) = self.text.match_indices(phrase).find(|(at, _)| {
+            !self.text[..*at].ends_with(continues)
+                && !self.text[at + phrase.len()..].starts_with(continues)
+        })?;
+        // Phrases end in an ASCII letter, which is one byte in the line too.
+        Some(self.from[at]..self.from[at + phrase.len() - 1] + 1)
+    }
+}
+
 /// The deprecation phrases a line holds as whole words.
 fn phrases_in(line: &str) -> impl Iterator<Item = &'static str> {
-    let line = line
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    DEPRECATION_PHRASES.into_iter().filter(move |phrase| {
-        line.match_indices(phrase).any(|(at, _)| {
-            !line[..at].ends_with(is_word) && !line[at + phrase.len()..].starts_with(is_word)
-        })
-    })
+    let line = Folded::new(line);
+    DEPRECATION_PHRASES
+        .into_iter()
+        .filter(move |phrase| line.find(phrase).is_some())
+}
+
+/// A line as evidence of `phrase`: as it is when short enough, else the part of its plain
+/// text, spaces collapsed, around the phrase. In the line itself the first occurrence may
+/// stand in a comment or an address, and markup may split the one the line says.
+fn excerpt(line: &str, plain: &str, phrase: &str) -> String {
+    if line.chars().count() <= MAX_EVIDENCE_CHARS {
+        return line.to_string();
+    }
+    let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let range = Folded::new(&plain).find(phrase).unwrap_or_default();
+    window(&plain, range)
+}
+
+/// At most [`MAX_EVIDENCE_CHARS`] characters of `text` holding `range`, with `…`, counted,
+/// on each side that was cut.
+fn window(text: &str, range: Range<usize>) -> String {
+    let len = text.chars().count();
+    if len <= MAX_EVIDENCE_CHARS {
+        return text.to_string();
+    }
+    let before = text[..range.start].chars().count();
+    let held = text[range].chars().count();
+    let one_cut = MAX_EVIDENCE_CHARS - 1;
+    let part = |skip, take| text.chars().skip(skip).take(take).collect::<String>();
+    if before + held <= one_cut {
+        format!("{}…", part(0, one_cut))
+    } else if before >= len - one_cut {
+        format!("…{}", part(len - one_cut, one_cut))
+    } else {
+        let two_cuts = MAX_EVIDENCE_CHARS - 2;
+        let start = before - (two_cuts - held) / 2;
+        format!("…{}…", part(start, two_cuts))
+    }
 }
 
 #[cfg(test)]
@@ -1174,7 +1227,7 @@ mod tests {
     #[test]
     fn total_counts_distinct_items_before_the_cut() {
         let long = "é".repeat(130);
-        let new = format!("{long} a deprecated\n{long} b deprecated\n");
+        let new = format!("deprecated {long} a\ndeprecated {long} b\n");
         let out = analyze("x\n", &new);
         assert_eq!(out.signals[0].total, 2);
         assert_eq!(out.signals[0].evidence.len(), 1);
@@ -1724,9 +1777,9 @@ mod tests {
         for (html, text) in [
             ("a&amp;b&nbsp;c&lt;", "a&b c&lt;"),
             ("&amp;nbsp;", "&nbsp;"),
-            ("<style>\nx\n</style>y", "\n\ny"),
-            ("a</script>b", "ab"),
-            ("<STYLE>x</Style>y", "y"),
+            ("<style>\nx\n</style>y", " \n\n y"),
+            ("a</script>b", "a b"),
+            ("<STYLE>x</Style>y", "  y"),
         ] {
             assert_eq!(strip_markup(html), text, "{html:?}");
         }
@@ -1765,5 +1818,105 @@ mod tests {
         let out = super::analyze(&diff, "Other.\n");
         assert_eq!(out.diff, DiffState::Unmatched);
         assert_eq!(evidence(&out, SignalKind::RemovedHeading), NONE);
+    }
+
+    #[test]
+    fn leading_punctuation_is_no_part_of_a_name() {
+        let old = "Call `app(a).listen(80)`.\n";
+        assert_eq!(code(old, "Call `server.listen(80)`.\n"), ["app"]);
+        assert_eq!(code("`Vec::<T>::new()`\n", "`Vec::new()`\n"), NONE);
+        assert_eq!(code("`{base}/users`\n", "`https://x.io/users`\n"), NONE);
+        assert_eq!(code("Edit `.env`.\n", "Edit the env file.\n"), NONE);
+        assert_eq!(code("Edit `.env`.\n", "Edit it.\n"), ["env"]);
+        assert_eq!(code("Run `./run.sh`.\n", "Run it.\n"), ["run.sh"]);
+        assert_eq!(code("Run `./run.sh`.\n", "bash run.sh\n"), NONE);
+        assert_eq!(code("`../x`\n", "gone\n"), NONE);
+        assert_eq!(code("`@scope/pkg`\n", "gone\n"), ["scope/pkg"]);
+        assert_eq!(code("`@scope/pkg`\n", "@scope/pkg\n"), NONE);
+        assert_eq!(
+            code("`::sync_all` `--dry-run`\n", "gone\n"),
+            ["--dry-run", "sync_all"]
+        );
+    }
+
+    #[test]
+    fn only_the_known_inline_tags_join_words() {
+        for tag in "a abbr acronym b bdi bdo big cite code data del dfn em font i ins kbd mark \
+                    nobr q s samp small span strike strong sub sup time tt u var wbr"
+            .split_whitespace()
+        {
+            let html = format!("a<{}>b</{tag} >c", tag.to_uppercase());
+            assert_eq!(strip_markup(&html), "abc", "{tag}");
+        }
+        for tag in [
+            "br", "center", "legend", "menu", "hgroup", "search", "my-el", "a-x", "x:y", "div",
+        ] {
+            assert_eq!(strip_markup(&format!("a<{tag}>b")), "a b", "{tag}");
+        }
+        assert_eq!(strip_markup("a<br/>b<span\nclass=x>c"), "a b\nc");
+        assert_eq!(strip_markup("a<!-- <div> -->b"), "ab");
+        assert_eq!(deprecations("x\n", "was<center>removed\n").len(), 1);
+    }
+
+    #[test]
+    fn a_fallback_takes_no_name_from_a_code_block() {
+        let diff =
+            "@@ -1,4 +1,1 @@\n--     old_name\n->     quoted_name\n-1.     listed_name\n-`span_name`\n+x\n";
+        let out = read(diff, "zzz");
+        assert_eq!(out.diff, DiffState::Unmatched);
+        assert_eq!(evidence(&out, SignalKind::RemovedCode), ["span_name"]);
+    }
+
+    #[test]
+    fn a_long_line_is_cut_around_its_phrase() {
+        let one = |new: String| {
+            let mut found = deprecations("x\n", &format!("{new}\n"));
+            assert_eq!(found.len(), 1, "{new}");
+            let found = found.remove(0);
+            assert!(found.chars().count() <= 120, "{found}");
+            found
+        };
+        let (a, b) = ("é".repeat(200), "ü".repeat(200));
+
+        let end = one(format!("{a} was removed"));
+        assert_eq!(end, format!("…{} was removed", "é".repeat(107)));
+        let start = one(format!("was removed {a}"));
+        assert_eq!(start, format!("was removed {}…", "é".repeat(107)));
+        let middle = one(format!("{a} Was  Removed {b}"));
+        assert_eq!(middle.chars().count(), 120);
+        assert!(middle.starts_with('…') && middle.ends_with('…'), "{middle}");
+        assert!(middle.contains("é Was Removed ü"), "{middle}");
+        // Markup or a long run of spaces inside the phrase: the plain text is cut.
+        for inside in [
+            " <b>removed</b>".to_string(),
+            format!("{}removed", " ".repeat(150)),
+        ] {
+            let cut = one(format!("{a} was{inside}"));
+            assert_eq!(cut, format!("…{} was removed", "é".repeat(107)));
+        }
+        assert_eq!(one(format!("was{}removed", " ".repeat(150))), "was removed");
+        // Characters that grow when lower-cased move nothing.
+        let dotted = one(format!("{} sunset {b}", "İ".repeat(200)));
+        assert!(dotted.contains("İ sunset ü"), "{dotted}");
+        // A phrase in a comment or a link's address is not the one the line says.
+        let hidden = one(format!("<!-- sunset --> {a} sunset {b}"));
+        assert!(hidden.contains("é sunset ü"), "{hidden}");
+        // The occurrence that is a whole word, of the phrase that is news.
+        let old = "deprecated\n";
+        let line = format!("deprecated unsunset {a} sunset {b}");
+        let found = deprecations(old, &format!("{line}\n"));
+        assert!(found[0].contains("é sunset ü"), "{found:?}");
+        assert_eq!(
+            one("short <b>was</b> removed".into()),
+            "short <b>was</b> removed"
+        );
+    }
+
+    #[test]
+    fn unspaced_letters_do_not_make_a_phrase_part_of_a_longer_word() {
+        for new in ["该选项已deprecated。\n", "sunsetは\n", "ใช้deprecated\n"] {
+            assert_eq!(deprecations("x\n", new).len(), 1, "{new}");
+        }
+        assert_eq!(deprecations("x\n", "édeprecated 2sunset sunset_\n"), NONE);
     }
 }
