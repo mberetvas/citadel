@@ -644,8 +644,7 @@ fn hunks(diff: &str) -> Vec<Hunk<'_>> {
             let mut ranges = header.split([' ', '+']).filter_map(|range| {
                 let (start, length) = range.split_once(',').unwrap_or((range, "1"));
                 let (start, length): (usize, usize) = (start.parse().ok()?, length.parse().ok()?);
-                // An empty range is named by the line before it.
-                let start = start.saturating_sub(usize::from(length > 0));
+                let start = start.saturating_sub(1);
                 Some(start..start.checked_add(length)?)
             });
             let (Some(old_range), Some(new_range)) = (ranges.next(), ranges.next()) else {
