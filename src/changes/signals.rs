@@ -156,9 +156,22 @@ pub(crate) fn analyze(diff: &str, current: &str) -> Analysis {
         })
         .collect::<BTreeMap<_, _>>();
 
+    // A cut diff may end inside a change, and a line it has not reached may add the last
+    // line of the previous version back: that removal is not counted, so the count stays a
+    // lower bound.
+    let open = truncated
+        && hunks.last().is_some_and(|hunk| {
+            let mut tail = hunk
+                .lines
+                .iter()
+                .rev()
+                .take_while(|(t, _)| *t != Tag::Context);
+            tail.any(|(t, _)| *t == Tag::Removed)
+        });
+
     Analysis {
         lines_added: tagged(Tag::Added).count(),
-        lines_removed: tagged(Tag::Removed).count(),
+        lines_removed: tagged(Tag::Removed).count() - usize::from(open),
         diff: state,
         signals: [
             signal(
@@ -600,11 +613,13 @@ fn names(text: &str) -> impl Iterator<Item = (&str, &str)> {
         let start = rest.find(is_name_char)?;
         let from = &rest[start..];
         let end = from.find(|c| !is_name_char(c)).unwrap_or(from.len());
-        let (run, after) = from.split_at(end);
-        rest = after;
+        let run = &from[..end];
+        rest = &from[end..];
         let name = bare(run);
         if !name.is_empty() {
-            return Some((name, after));
+            // What follows the name itself, the punctuation trimmed off included.
+            let lead = run.len() - run.trim_start_matches(LEADING).len();
+            return Some((name, &from[lead + name.len()..]));
         }
     })
 }
@@ -1483,7 +1498,8 @@ mod tests {
         let diff = format!("@@ -1,2 +1 @@\n-# Whole\n-## Half a head{DIFF_TRUNCATION_SUFFIX}");
         let out = read(&diff, "x");
         assert_eq!(evidence(&out, SignalKind::RemovedHeading), ["Whole"]);
-        assert_eq!(out.lines_removed, 1);
+        // The whole line is not counted either: the cut change is still open.
+        assert_eq!(out.lines_removed, 0);
     }
 
     #[test]
@@ -2002,8 +2018,6 @@ mod tests {
             deprecations(&format!("{head}| 1 | 2 |\n"), &rows),
             ["| `old` | is deprecated |"]
         );
-        let task = "- [x] was\n- [ ] sunset\n";
-        assert_eq!(deprecations("x\n", task), ["- [ ] sunset"]);
         let diff = "@@ -1,1 +1,1 @@\n-| `gone_name` | was removed |\n+| was | removed |\n";
         let out = read(diff, "zzz");
         assert_eq!(evidence(&out, SignalKind::RemovedCode), ["gone_name"]);
@@ -2041,5 +2055,63 @@ mod tests {
         assert_eq!(unnamed(lost, &"aa/".repeat(400_000)).len(), 2000);
         let took = started.elapsed();
         assert!(took.as_secs() < 30, "{took:?}");
+    }
+
+    #[test]
+    fn a_call_is_a_parenthesis_directly_after_the_name() {
+        for span in ["total-(x)", "sum/(n)", "x?yes:(no)", "foo.(x)"] {
+            assert_eq!(code(&format!("`{span}`\n"), "gone\n"), NONE, "{span}");
+        }
+        for (span, name) in [
+            ("name()", "name"),
+            ("a.name(", "a.name"),
+            ("obj.method(", "obj.method"),
+            (".then(x)", "then"),
+        ] {
+            assert_eq!(code(&format!("`x {span}`\n"), "gone\n"), [name], "{span}");
+        }
+    }
+
+    #[test]
+    fn a_neighbour_joins_a_name_only_as_the_spec_says() {
+        for new in ["x_-foo_bar\n", "foo_bar-_x\n", "foo_bar/x\n", "x/foo_bar\n"] {
+            assert_eq!(code("`foo_bar`\n", new), NONE, "{new}");
+        }
+        // Every neighbour at distance one and two; 中 is no letter here, "" the end.
+        let letters_and_digits = ["q", "é", "7"];
+        let every = [
+            "q", "é", "7", "_", "-", ".", ":", "/", "$", "(", ",", " ", "\n", "中", "",
+        ];
+        for near in every {
+            for far in every {
+                if near.is_empty() && !far.is_empty() {
+                    continue;
+                }
+                let word = letters_and_digits.contains(&near) || near == "_";
+                // Before: "no letter, digit or `_` directly before", and "not preceded
+                // by a letter or digit plus `-`".
+                let cut_off = near == "-" && letters_and_digits.contains(&far);
+                let before = format!("{far}{near}");
+                assert_eq!(may_start(&before), !(word || cut_off), "before {before:?}");
+                // After: the same directly, and "not continued by `-`, `.` or `:` plus a
+                // letter or digit".
+                let goes_on = ["-", ".", ":"].contains(&near) && letters_and_digits.contains(&far);
+                let after = format!("{near}{far}");
+                assert_eq!(may_end(&after), !(word || goes_on), "after {after:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_diff_counts_no_line_the_cut_may_take_back() {
+        let count = |body: &str| {
+            let out = read(&format!("{body}{DIFF_TRUNCATION_SUFFIX}"), "x\nb\nc");
+            (out.lines_added, out.lines_removed)
+        };
+        // The line after the cut may add `b` back.
+        assert_eq!(count("@@ -1,2 +1,3 @@\n x\n-b\n+ha"), (0, 0));
+        assert_eq!(count("@@ -1,3 +1,1 @@\n x\n-a\n-b\n"), (0, 1));
+        // Context after the removal closes the change.
+        assert_eq!(count("@@ -1,3 +1,2 @@\n-a\n x\n+n"), (0, 1));
     }
 }

@@ -31,13 +31,15 @@ fn write_text<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
             esc(&change.source),
             esc(&change.uri)
         )?;
+        let counts = match (change.lines_added, change.lines_removed) {
+            (Some(added), Some(removed)) => format!(", +{added}/-{removed}"),
+            _ => String::new(),
+        };
         writeln!(
             out,
-            "  {} (changed {}, +{}/-{})",
+            "  {} (changed {}{counts})",
             esc(&change.title),
-            esc(&change.changed_at),
-            change.lines_added,
-            change.lines_removed
+            esc(&change.changed_at)
         )?;
         for signal in &change.signals {
             let items: Vec<String> = signal.evidence.iter().map(|e| esc(e)).collect();
@@ -55,12 +57,12 @@ fn write_text<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
         }
         let gap = match change.diff {
             DiffState::Complete => None,
-            DiffState::Truncated => Some("diff cut at 64 KB"),
-            DiffState::Omitted => Some("diff omitted by a safety policy change"),
-            DiffState::Unmatched => Some("diff does not match the stored page"),
+            DiffState::Truncated => Some("diff cut at 64 KB, counts and signals may be incomplete"),
+            DiffState::Omitted => Some("diff omitted by a safety policy change, may miss signals"),
+            DiffState::Unmatched => Some("diff does not match the stored page, may miss signals"),
         };
         if let Some(gap) = gap {
-            writeln!(out, "  {gap}, may miss signals")?;
+            writeln!(out, "  {gap}")?;
         }
     }
     let Summary {
@@ -102,8 +104,8 @@ mod tests {
             page_status: "active".into(),
             changed_at: "now\u{1b}".into(),
             rank: Rank::LikelyBreaking,
-            lines_added: 1,
-            lines_removed: 2,
+            lines_added: matches!(diff, DiffState::Complete | DiffState::Truncated).then_some(1),
+            lines_removed: matches!(diff, DiffState::Complete | DiffState::Truncated).then_some(2),
             diff,
             signals: Vec::new(),
         }
@@ -147,18 +149,20 @@ mod tests {
                 omitted: 7,
             },
         };
-        let head =
-            |rank: &str| format!("{rank}  s\\x1b  u\\x1b\n  t\\x1b (changed now\\x1b, +1/-2)\n");
+        let at = |rank: &str, counts: &str| {
+            format!("{rank}  s\\x1b  u\\x1b\n  t\\x1b (changed now\\x1b{counts})\n")
+        };
+        let head = |rank: &str| at(rank, ", +1/-2");
         let expected = [
             head("likely breaking"),
             "  removed code: a\\x1b, b\n".into(),
             "  removed heading: c | d (+3 more)\n".into(),
             "  deprecation: e | f (+1 more)\n".into(),
             head("routine"),
-            "  diff cut at 64 KB, may miss signals\n".into(),
-            head("likely breaking"),
+            "  diff cut at 64 KB, counts and signals may be incomplete\n".into(),
+            at("likely breaking", ""),
             "  diff omitted by a safety policy change, may miss signals\n".into(),
-            head("likely breaking"),
+            at("likely breaking", ""),
             "  diff does not match the stored page, may miss signals\n".into(),
             "3 likely breaking, 1 routine\n".into(),
             "3 with an incomplete diff, may miss signals\n".into(),

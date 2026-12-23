@@ -47,8 +47,10 @@ pub struct Change {
     pub page_status: String,
     pub changed_at: String,
     pub rank: Rank,
-    pub lines_added: usize,
-    pub lines_removed: usize,
+    /// Lines the recorded diff adds and removes: lower bounds when it is cut, `None` when
+    /// it was omitted or does not fit the content.
+    pub lines_added: Option<usize>,
+    pub lines_removed: Option<usize>,
     pub diff: DiffState,
     pub signals: Vec<Signal>,
 }
@@ -194,6 +196,7 @@ fn load_batch(
 
 fn judge(row: Row) -> Change {
     let analysis = analyze(&row.diff, &row.content);
+    let counted = matches!(analysis.diff, DiffState::Complete | DiffState::Truncated);
     Change {
         rank: if analysis.signals.is_empty() {
             Rank::Routine
@@ -205,8 +208,8 @@ fn judge(row: Row) -> Change {
         title: row.title,
         page_status: row.page_status,
         changed_at: row.changed_at,
-        lines_added: analysis.lines_added,
-        lines_removed: analysis.lines_removed,
+        lines_added: counted.then_some(analysis.lines_added),
+        lines_removed: counted.then_some(analysis.lines_removed),
         diff: analysis.diff,
         signals: analysis.signals,
     }
@@ -318,7 +321,7 @@ mod tests {
         assert_eq!(gone.rank, Rank::LikelyBreaking);
         assert_eq!(gone.source, "docs");
         assert_eq!(gone.title, "T");
-        assert_eq!((gone.lines_added, gone.lines_removed), (1, 1));
+        assert_eq!((gone.lines_added, gone.lines_removed), (Some(1), Some(1)));
         assert_eq!(gone.signals.len(), 1);
         assert_eq!(gone.signals[0].evidence, ["--full-refresh"]);
         assert_eq!(report.changes[1].rank, Rank::Routine);
@@ -497,6 +500,7 @@ mod tests {
         let report = report(&vault.config, &all()).unwrap();
 
         assert_eq!(report.changes[0].diff, DiffState::Truncated);
+        assert!(report.changes[0].lines_removed.unwrap() > 0);
     }
 
     #[tokio::test]
@@ -542,6 +546,10 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["changes"][0]["diff"], "unmatched");
         assert_eq!(json["changes"][1]["diff"], "omitted");
+        // Neither diff counts the lines of this Page's change.
+        for change in json["changes"].as_array().unwrap() {
+            assert!(change["lines_added"].is_null() && change["lines_removed"].is_null());
+        }
         assert_eq!(json["summary"]["incomplete"], 2);
     }
 
@@ -555,7 +563,10 @@ mod tests {
         let report = report(&vault.config, &all()).unwrap();
 
         let change = &report.changes[0];
-        assert_eq!((change.lines_added, change.lines_removed), (2, 1));
+        assert_eq!(
+            (change.lines_added, change.lines_removed),
+            (Some(2), Some(1))
+        );
     }
 
     #[test]
@@ -567,8 +578,8 @@ mod tests {
             page_status: "active".into(),
             changed_at: "2026-01-01T00:00:00Z".into(),
             rank: Rank::Routine,
-            lines_added: 0,
-            lines_removed: 0,
+            lines_added: Some(0),
+            lines_removed: Some(0),
             diff: DiffState::Complete,
             signals: Vec::new(),
         };
