@@ -3,7 +3,7 @@
 
 mod signals;
 
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use crate::clock::current_unix_secs;

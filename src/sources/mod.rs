@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -15,9 +15,9 @@ use crate::config::VaultConfig;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
 use crate::ingest::{
-    load_all_sources, load_source_by_id, load_source_by_name, local, show_source, web, SafetyLevel,
-    SafetyPosture, SourceKind, SourceRecord, SourceSummary, SyncSummary, DEFAULT_MAX_DEPTH,
-    DEFAULT_MAX_PAGES,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES, SafetyLevel, SafetyPosture, SourceKind, SourceRecord,
+    SourceSummary, SyncSummary, load_all_sources, load_source_by_id, load_source_by_name, local,
+    show_source, web,
 };
 
 mod claim;
@@ -34,10 +34,10 @@ use claim::{ClaimEnv, ClaimGuard};
 pub(crate) use driver::FakeDriver;
 use driver::{OriginDriver, SyncDriver};
 
-use origin::{check_private_origin, classify_origin, OriginGate};
+use origin::{OriginGate, check_private_origin, classify_origin};
 pub use replay::{
-    join_background_replay, resanitize_stored, spawn_background_replay, with_background_replay,
-    REPLAY_STOP_TIMEOUT,
+    REPLAY_STOP_TIMEOUT, join_background_replay, resanitize_stored, spawn_background_replay,
+    with_background_replay,
 };
 use sync::Target;
 pub use sync::{RunningSync, SyncHandle};

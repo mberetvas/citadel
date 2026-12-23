@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::error::{Result, VaultError};
 
 pub use readonly::{
-    execute_readonly_query, execute_readonly_query_with_options, QueryOptions, QueryResult,
     DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_QUERY_LIMIT, DEFAULT_QUERY_TIMEOUT_MS, MAX_QUERY_LIMIT,
+    QueryOptions, QueryResult, execute_readonly_query, execute_readonly_query_with_options,
 };
 
 /// Embedded SQLite DDL, FTS5 triggers, and views.
@@ -351,15 +351,17 @@ mod tests {
             );
         }
         // The migrated CHECK constraints hold too.
-        assert!(conn
-            .execute("UPDATE sources SET safety_level = 'max' WHERE id = 1", [])
-            .is_err());
-        assert!(conn
-            .execute(
+        assert!(
+            conn.execute("UPDATE sources SET safety_level = 'max' WHERE id = 1", [])
+                .is_err()
+        );
+        assert!(
+            conn.execute(
                 "UPDATE pages SET applied_html_level = 'max' WHERE id = 10",
                 []
             )
-            .is_err());
+            .is_err()
+        );
     }
 
     #[test]
@@ -394,7 +396,7 @@ mod tests {
 
     #[test]
     fn v_sources_pending_matches_the_safety_stamp() {
-        use crate::ingest::safety::stamp::tests::{all_stamps, KINDS, LEVELS};
+        use crate::ingest::safety::stamp::tests::{KINDS, LEVELS, all_stamps};
         let dir = tempdir().expect("tempdir");
         let conn = open_rw_db(&dir.path().join("vault.db")).expect("vault");
         let stamps = all_stamps();

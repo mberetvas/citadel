@@ -5,16 +5,16 @@ use std::io::{BufRead, Write};
 use std::str::FromStr;
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::VaultConfig;
-use crate::db::{execute_readonly_query_with_options, open_rw_db, QueryOptions};
-use crate::error::{policy_reason, Result, VaultError};
+use crate::db::{QueryOptions, execute_readonly_query_with_options, open_rw_db};
+use crate::error::{Result, VaultError, policy_reason};
 use crate::ingest::{SafetyLevel, SyncSummary};
 use crate::sources::{
-    join_background_replay, spawn_background_replay, AddSourceParams, MutationPolicy, Removal,
-    SourceLifecycle, SyncOutcome, UpdateOutcome, UpdateSourceParams,
+    AddSourceParams, MutationPolicy, Removal, SourceLifecycle, SyncOutcome, UpdateOutcome,
+    UpdateSourceParams, join_background_replay, spawn_background_replay,
 };
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -1138,7 +1138,7 @@ pub(crate) mod safety_tests {
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
 
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tempfile::tempdir;
 
     use super::*;

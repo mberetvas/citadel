@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
+use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::db::readonly::{execute_readonly_query, QueryResult};
+use crate::db::readonly::{QueryResult, execute_readonly_query};
 use crate::error::{Result, VaultError};
 use crate::ingest::{
     self, PageListItem, PageOrder, PageQuery, PageStatuses, SafetyLevel, SourceDetail,
@@ -21,7 +21,7 @@ use crate::sources::{
     UpdateSourceParams,
 };
 use crate::ui::UiState;
-use crate::update::check::{read_status_and_claim_refresh, spawn_background_refresh, UpdateStatus};
+use crate::update::check::{UpdateStatus, read_status_and_claim_refresh, spawn_background_refresh};
 
 /// HTTP error wrapper mapping [`VaultError`] variants to structured JSON responses.
 #[derive(Debug)]

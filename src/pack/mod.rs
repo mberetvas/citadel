@@ -18,9 +18,9 @@ use serde::Serialize;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::escape::{escape_json, format_terminal_escaped};
+use crate::fsutil::StagedFile;
 #[cfg(not(unix))]
 use crate::fsutil::resolves_to_same_path as same_file;
-use crate::fsutil::StagedFile;
 use check::Verdict;
 use format::ParsedPack;
 
@@ -282,7 +282,7 @@ fn writable_target(config: &VaultConfig, path: &Path) -> Result<PathBuf> {
     match std::fs::symlink_metadata(&target) {
         // A write through a symlink would replace a file the path does not name.
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(refuse("is a symlink; name the file itself"))
+            return Err(refuse("is a symlink; name the file itself"));
         }
         Ok(meta) if !meta.is_file() => return Err(refuse("is not a regular file")),
         Ok(_) => {}

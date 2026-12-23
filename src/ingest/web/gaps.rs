@@ -8,13 +8,13 @@ use rusqlite::Connection;
 use serde::Serialize;
 use url::Url;
 
-use super::{markdown_twin_urls, web_origin_and_scope, WebScope};
+use super::{WebScope, markdown_twin_urls, web_origin_and_scope};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::split_yaml_frontmatter;
 use crate::ingest::url_key::UrlKey;
 use crate::ingest::{
-    all_sources, find_source_by_name, read_vault, stored_count, SourceKind, SourceRecord,
+    SourceKind, SourceRecord, all_sources, find_source_by_name, read_vault, stored_count,
 };
 use crate::plural;
 use crate::sources::MAX_ALLOWED_PAGES;
@@ -738,7 +738,7 @@ fn check_source(
             return Ok(SourceGaps {
                 error: Some(err.to_string()),
                 ..unchecked(source, page_count(config, source.id)?)
-            })
+            });
         }
     };
     let mut uncovered = BTreeSet::new();
@@ -1875,7 +1875,7 @@ mod tests {
     }
 
     fn converted_links_at(page: &Url, href: &str, level: SafetyLevel) -> (String, Vec<Link>) {
-        use crate::ingest::safety::{sanitize_document, DocInput, DocKind};
+        use crate::ingest::safety::{DocInput, DocKind, sanitize_document};
         let body =
             format!(r#"<html><body><main><p><a href="{href}">t</a></p></main></body></html>"#);
         let input = DocInput {

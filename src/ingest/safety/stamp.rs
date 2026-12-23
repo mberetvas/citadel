@@ -8,7 +8,7 @@
 
 use rusqlite::Row;
 
-use super::{SafetyLevel, SANITIZER_VERSION};
+use super::{SANITIZER_VERSION, SafetyLevel};
 use crate::ingest::SourceKind;
 
 /// The levels each stage applied to a Page's stored text, and the sanitizer version, as

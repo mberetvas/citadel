@@ -1,0 +1,117 @@
+//! `citadel setup` and `citadel doctor` on Windows: skill links without the symlink
+//! privilege, and MCP commands named without their `.exe`.
+#![cfg(windows)]
+
+use std::path::{Path, PathBuf};
+
+use citadel::doctor::setup::{StdioResolution, resolve_stdio_command};
+use citadel::setup::agents::{ActionKind, PlannedAction, SetupPlan};
+use citadel::setup::apply_plan;
+use citadel::skill::{ROUTER_SKILL_MD, SkillTarget, install_skill_with_dirs};
+use tempfile::tempdir;
+
+fn assert_links_to_skill(link: &Path) {
+    let meta = std::fs::symlink_metadata(link).expect("link metadata");
+    assert!(meta.file_type().is_symlink(), "not a link: {link:?}");
+    assert_eq!(
+        std::fs::read_to_string(link.join("SKILL.md")).expect("read through link"),
+        ROUTER_SKILL_MD
+    );
+}
+
+/// Fails with os error 1314 without the fallback, unless run elevated or in Developer Mode.
+#[test]
+fn setup_links_the_skill_and_force_replaces_the_link() {
+    let home = tempdir().expect("home");
+    // Mixed separators, as `build_plan` produces them.
+    let canonical = home.path().join(".agents/skills/citadel");
+    let link = home.path().join(".claude/skills/citadel");
+    let action = |path: PathBuf, kind| PlannedAction { path, kind };
+    let plan = SetupPlan {
+        actions: vec![
+            action(canonical.join("SKILL.md"), ActionKind::WriteSkillFile),
+            action(
+                link.clone(),
+                ActionKind::CreateSkillSymlink {
+                    target: canonical.clone(),
+                },
+            ),
+        ],
+    };
+    apply_plan(&plan, false).expect("setup");
+    assert_links_to_skill(&link);
+
+    // Point the link elsewhere: --force must replace the link, not touch what it leads to.
+    let other = home.path().join("other");
+    std::fs::rename(&canonical, &other).expect("move skill");
+    std::fs::write(other.join("keep.md"), "keep").expect("write keep");
+    apply_plan(&plan, true).expect("forced setup over a dangling link");
+    assert_links_to_skill(&link);
+    assert!(other.join("keep.md").is_file());
+}
+
+#[test]
+fn global_skill_install_links_and_reinstalls_with_force() {
+    let home = tempdir().expect("home");
+    let install = |force| {
+        install_skill_with_dirs(
+            home.path(),
+            Some(home.path()),
+            None,
+            true,
+            SkillTarget::Claude,
+            force,
+        )
+    };
+    let link = install(false).expect("install").symlinks.remove(0);
+    assert_links_to_skill(&link);
+    std::fs::remove_dir_all(home.path().join(".agents")).expect("remove skill");
+    install(true).expect("forced install over a dangling link");
+    assert_links_to_skill(&link);
+}
+
+#[test]
+fn doctor_finds_commands_named_without_their_extension() {
+    let bin = tempdir().expect("bin");
+    let exe = bin.path().join("citadel.exe");
+    std::fs::write(&exe, "x").expect("write exe");
+    let path = Some(bin.path().as_os_str());
+    let absolute = bin.path().join("citadel");
+    for command in ["citadel", "citadel.exe", absolute.to_str().expect("utf-8")] {
+        assert_eq!(
+            resolve_stdio_command(command, path, &exe),
+            StdioResolution::SameAsDoctor,
+            "{command}"
+        );
+    }
+
+    let other = bin.path().join("doctor.exe");
+    std::fs::write(&other, "x").expect("write other");
+    // Not a runnable program, so its version is unknown, but it is recognised as Citadel.
+    assert_eq!(
+        resolve_stdio_command("citadel", path, &other),
+        StdioResolution::Citadel {
+            path: std::fs::canonicalize(&exe).expect("canonical"),
+            version: None
+        }
+    );
+
+    std::fs::write(bin.path().join("docker.cmd"), "").expect("write cmd");
+    assert!(matches!(
+        resolve_stdio_command("docker", path, &exe),
+        StdioResolution::NotChecked { .. }
+    ));
+
+    // A script named `citadel` is never run, and a file without an extension is no program.
+    std::fs::remove_file(&exe).expect("remove exe");
+    std::fs::write(bin.path().join("citadel"), "x").expect("write bare file");
+    assert_eq!(
+        resolve_stdio_command("citadel", path, &other),
+        StdioResolution::NotFound
+    );
+    std::fs::write(bin.path().join("citadel.cmd"), "").expect("write cmd");
+    assert!(matches!(
+        resolve_stdio_command("citadel", path, &other),
+        StdioResolution::NotChecked { .. }
+    ));
+}

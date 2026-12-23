@@ -14,15 +14,14 @@ use std::time::Duration;
 use spider::website::Website;
 use url::Url;
 
-use super::{WebAccess, SEED_FETCH_TIMEOUT_SECS, USER_AGENT};
+use super::{SEED_FETCH_TIMEOUT_SECS, USER_AGENT, WebAccess};
 use crate::config::ALLOW_PRIVATE_ORIGINS_ENV;
 use crate::error::{Result, VaultError};
-use crate::sources::origin::{is_private_host, is_private_ip, HostLookup, OriginRoute};
+use crate::sources::origin::{HostLookup, OriginRoute, is_private_host, is_private_ip};
 
 /// The Sync warning for an Origin behind a proxy. It never names the proxy, whose URL can hold
 /// credentials.
-pub(crate) const PROXIED_WARNING: &str =
-    "origin is reached through an HTTP proxy, which resolves names itself: Citadel cannot check \
+pub(crate) const PROXIED_WARNING: &str = "origin is reached through an HTTP proxy, which resolves names itself: Citadel cannot check \
      them against the Private-origin rule";
 
 /// Redirects Citadel's own client follows for one request.
@@ -287,10 +286,10 @@ mod tests {
     use tokio::net::TcpListener;
     use url::Url;
 
-    use super::super::{configure_website, WebAccess, WebScope};
+    use super::super::{WebAccess, WebScope, configure_website};
     use super::{
-        check_proxy_scheme, crawler_client, refuses_redirect_to, resolve_public, seed_client,
-        Refusal, Refusals, MAX_SEED_REDIRECTS, REDIRECT_REFUSED,
+        MAX_SEED_REDIRECTS, REDIRECT_REFUSED, Refusal, Refusals, check_proxy_scheme,
+        crawler_client, refuses_redirect_to, resolve_public, seed_client,
     };
     use crate::sources::origin::{HostLookup, LookupFuture, MapLookup, OriginRoute};
 
@@ -432,9 +431,11 @@ mod tests {
 
         let private = WebAccess::private();
         assert!(lists_proxies(&seed_client(&private).unwrap()));
-        assert!(crawler_client(&website(&private), &private)
-            .unwrap()
-            .is_none());
+        assert!(
+            crawler_client(&website(&private), &private)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -533,12 +534,14 @@ mod tests {
         }];
 
         let by_seed = direct();
-        assert!(seed_client(&by_seed)
-            .unwrap()
-            .get(&url)
-            .send()
-            .await
-            .is_err());
+        assert!(
+            seed_client(&by_seed)
+                .unwrap()
+                .get(&url)
+                .send()
+                .await
+                .is_err()
+        );
         assert_eq!(by_seed.refusals.list(), refused);
 
         let by_crawler = direct();

@@ -224,7 +224,7 @@ pub(crate) fn create_dir_symlink(target: &Path, link: &Path) -> Result<()> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
 
@@ -433,10 +433,12 @@ mod tests {
         let absolute_link = dir.path().join("config.toml");
         symlink(&absolute_target, &absolute_link).expect("absolute symlink");
         write_file_atomic(&absolute_link, "x = 1\n").expect("write through dangling link");
-        assert!(std::fs::symlink_metadata(&absolute_link)
-            .expect("link meta")
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&absolute_link)
+                .expect("link meta")
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(
             std::fs::read_to_string(&absolute_target).expect("read target"),
             "x = 1\n"
@@ -446,10 +448,12 @@ mod tests {
         let relative_link = dir.path().join("mcp_config.json");
         symlink("dotfiles/mcp_config.json", &relative_link).expect("relative symlink");
         write_file_atomic(&relative_link, "{}\n").expect("write through relative link");
-        assert!(std::fs::symlink_metadata(&relative_link)
-            .expect("link meta")
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&relative_link)
+                .expect("link meta")
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(
             std::fs::read_to_string(dotfiles.join("mcp_config.json")).expect("read target"),
             "{}\n"

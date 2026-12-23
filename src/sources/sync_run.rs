@@ -5,7 +5,7 @@
 //! writes the pages, or [`SyncRun::fail`]. Only crash recovery (`claim::reset_interrupted_sync`) writes runs
 //! otherwise.
 
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{Connection, Transaction, params};
 
 use crate::error::Result;
 use crate::ingest::SyncSummary;

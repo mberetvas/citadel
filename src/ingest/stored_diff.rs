@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use similar::{capture_diff_slices, Algorithm, ChangeTag, TextDiff};
+use similar::{Algorithm, ChangeTag, TextDiff, capture_diff_slices};
 
 /// Maximum byte size retained for stored unified diffs (64 KB).
 pub const MAX_DIFF_BYTES: usize = 64 * 1024;

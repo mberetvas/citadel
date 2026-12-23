@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use super::safety::markdown::strip_html_markup;
 use super::safety::{
-    sanitize_covert_chars, sanitize_markdown_body, SafetyLevel, SafetyPolicy, SafetyReport,
+    SafetyLevel, SafetyPolicy, SafetyReport, sanitize_covert_chars, sanitize_markdown_body,
 };
 
 const VOLATILE_FRONTMATTER_KEYS: [&str; 6] = [
@@ -482,9 +482,10 @@ updated: 2026-11-21
         let norm = normalize_markdown(with_quoted_title, "ch01-kimball");
         assert_eq!(norm.title, "Kimball's Dimensional Modeling");
         assert!(norm.content_md.contains("created_by: Alice"));
-        assert!(norm
-            .content_md
-            .contains("title: \"Kimball's Dimensional Modeling\""));
+        assert!(
+            norm.content_md
+                .contains("title: \"Kimball's Dimensional Modeling\"")
+        );
         assert!(!norm.content_md.contains("updated:"));
 
         let with_single_quoted_title = "---\ntitle: 'Single Quoted Title'\n---\n\nBody";

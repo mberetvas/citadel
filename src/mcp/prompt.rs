@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The untrusted-data paragraph closing [`QUERY_DESCRIPTION`] (kept under 600 bytes).
 macro_rules! untrusted_data_guidance {
