@@ -376,9 +376,9 @@ fn write_pack(
             shown(path)
         ))
     };
+    let staged = StagedFile::new(target, text).map_err(|e| cannot("write", path, &e))?;
     #[cfg(test)]
     testing::reached("write");
-    let staged = StagedFile::new(target, text).map_err(|e| cannot("write", path, &e))?;
     if writable_target(config, path)? != target {
         return Err(changed());
     }

@@ -7,6 +7,9 @@ use crate::error::{Result, VaultError};
 /// Most symlinks followed when resolving where a write lands (Linux's own ELOOP limit).
 const MAX_SYMLINK_HOPS: usize = 40;
 
+/// How many temp file names are tried before a write gives up.
+const TEMP_TRIES: usize = 16;
+
 /// Replace `path` with `contents` through a sibling temp file and a rename.
 ///
 /// Agents such as Claude Code rewrite their config files while running, so a reader
@@ -28,9 +31,22 @@ pub(crate) struct StagedFile {
 impl StagedFile {
     /// Write `contents` to a temp file with the mode `target` has, if it exists.
     pub(crate) fn new(target: &Path, contents: &str) -> Result<Self> {
-        use std::io::Write as _;
         use std::sync::atomic::{AtomicU64, Ordering};
         static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        Self::named_by(target, contents, || {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            format!(".citadel.{}.{n}.tmp", std::process::id())
+        })
+    }
+
+    /// [`StagedFile::new`] with temp names taken from `next_name`.
+    fn named_by(
+        target: &Path,
+        contents: &str,
+        mut next_name: impl FnMut() -> String,
+    ) -> Result<Self> {
+        use std::io::Write as _;
 
         let parent = target.parent().ok_or_else(|| {
             VaultError::Config(format!(
@@ -38,16 +54,6 @@ impl StagedFile {
                 target.display()
             ))
         })?;
-        // Not named after the target: its name may already be as long as a name can be.
-        let staged = Self {
-            temp: parent.join(format!(
-                ".citadel.{}.{}.tmp",
-                std::process::id(),
-                TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-            )),
-            target: target.to_path_buf(),
-        };
-
         let existing_permissions = std::fs::metadata(target)
             .ok()
             .map(|meta| meta.permissions());
@@ -59,13 +65,34 @@ impl StagedFile {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&staged.temp)?;
-        if let Some(permissions) = existing_permissions {
-            file.set_permissions(permissions)?;
+        for _ in 0..TEMP_TRIES {
+            // Not named after the target: its name may already be as long as a name can be.
+            let temp = parent.join(next_name());
+            let mut file = match options.open(&temp) {
+                Ok(file) => file,
+                // Another process with this pid, or a killed run, left it: not ours.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            };
+            // Only now is the file ours to remove.
+            let staged = Self {
+                temp,
+                target: target.to_path_buf(),
+            };
+            if let Some(permissions) = existing_permissions {
+                file.set_permissions(permissions)?;
+            }
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            return Ok(staged);
         }
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        Ok(staged)
+        Err(VaultError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "no free temp file name in {}; remove its .citadel.*.tmp files",
+                parent.display()
+            ),
+        )))
     }
 
     /// Put the file in place of whatever is at the target. A symlink there is replaced,
@@ -239,6 +266,39 @@ mod tests {
         second.replace().expect("put b");
         assert_eq!(std::fs::read_to_string(&a).expect("read"), "a");
         assert_eq!(std::fs::read_to_string(&b).expect("read"), "b");
+    }
+
+    /// A temp file of another process, or one a killed run left, is not ours to remove.
+    #[test]
+    fn a_taken_temp_name_is_passed_over_and_left_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("pack.md");
+        let theirs = dir.path().join("taken");
+        std::fs::write(&theirs, "theirs").expect("seed");
+
+        let mut names = ["taken", "free"].into_iter();
+        let staged = StagedFile::named_by(&target, "mine", || {
+            names.next().expect("a name").to_string()
+        })
+        .expect("stage under the next name");
+        staged.replace().expect("put");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "mine");
+        assert_eq!(std::fs::read_to_string(&theirs).expect("kept"), "theirs");
+
+        let mut tries = 0;
+        let err = StagedFile::named_by(&target, "mine", || {
+            tries += 1;
+            "taken".to_string()
+        })
+        .map(|_| ())
+        .expect_err("every name is taken");
+        assert_eq!(tries, TEMP_TRIES);
+        assert!(
+            err.to_string().contains("no free temp file name in"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&theirs).expect("kept"), "theirs");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "mine");
     }
 
     #[test]

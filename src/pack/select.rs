@@ -68,9 +68,9 @@ pub fn select_sections(
         )));
     }
     if max_words == 0 {
-        return Err(VaultError::Validation(
-            "the word budget must be at least 1".to_string(),
-        ));
+        return Err(VaultError::Validation(format!(
+            "the word budget must be at least 1; raise {budget}"
+        )));
     }
     let candidates = read_vault(
         config,

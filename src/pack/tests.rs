@@ -1111,3 +1111,22 @@ fn stored_text_reaches_standard_output_as_it_is() {
     let printed = ok(&vault, &["pack", "build", "merge"]);
     assert!(printed.contains("merge\u{1b}\ttext"), "{printed:?}");
 }
+
+#[test]
+fn a_budget_of_0_is_advised_like_any_other() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    let none = read(&file).replacen("\"max_words\":3000", "\"max_words\":0", 1);
+    std::fs::write(&file, none).expect("edit");
+    let err = fails(&vault, &["pack", "refresh", &file, "--force"]);
+    assert!(
+        err.ends_with(
+            "at least 1; raise the budget with \
+             `citadel pack build ... --max-words N --output <file> --force`"
+        ),
+        "{err}"
+    );
+    let err = fails(&vault, &["pack", "build", "merge", "--max-words", "0"]);
+    assert!(err.ends_with("at least 1; raise --max-words"), "{err}");
+}
