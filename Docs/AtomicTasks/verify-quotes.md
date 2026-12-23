@@ -52,7 +52,7 @@ An agent answers "the docs say '…'". Nothing checks that the docs say it. The 
 - Matching is literal, so a true paraphrase in quote marks is reported `missing`. The docs say so.
 - `removed` sees only the last recorded change of a Page, whose diff is capped at 64 KB. Deleted lines of a hunk that cannot be applied (cut by the cap, or the content changed since the diff was recorded) are searched one run at a time, without the Page around them: a quote that needs that context (a reference link, a table header, the unchanged half of a sentence) is `missing`.
 
-- A Page is read as CommonMark. A quote with inline syntax in it can therefore be `missing` where an MDX site shows something else: text indented by four spaces after a blank line is code; a component tag that CommonMark does not know (a dot in its name, a JSX expression with quotes or spaces) is text, and hides the words that touch it; a footnote mark in an HTML block stays a mark. Text in a tag's attributes (`title="…"`) is not searched.
+- A Page is read as CommonMark. A quote with inline syntax in it can therefore be `missing` where an MDX site shows something else: text indented by four spaces after a blank line is code; a component tag that CommonMark does not know (a dot in its name, a JSX expression with quotes or spaces) is text, and hides the words that touch it; a footnote mark in an HTML block stays a mark. Text in a tag's attributes is searched only as written, where `title="Quick` is one word.
 
 ## Tasks (one Conventional Commit each)
 1. Quote extraction and text normalization, with unit tests.
