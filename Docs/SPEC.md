@@ -588,13 +588,15 @@ citadel
 
 ### Ranked changes (`changes`)
 
-Reads each Page with a `page_revisions` row inside the `--since` window (any status; `--since` must be above 0) through `ingest::read`, 100 Pages per timed read, and analyses outside the read. It never writes or fetches, and a missing vault reads as no changes. An unknown `--source` is an error.
+Reads each Page with a `page_revisions` row inside the `--since` window (any status; `--since` must be above 0) through `ingest::read`, each timed read covering at most 100 revisions, and analyses outside the read. It never writes or fetches, and a missing vault reads as no changes. An unknown `--source` is an error.
 
-- **`removed_code`:** an identifier from a code span or fenced code line of the removed lines that the current content no longer has as a whole token. Fenced lines are recognised only in a hunk that shows a fence line.
-- **`removed_heading`:** an ATX heading in the removed lines that the current content no longer has (Markdown, case and whitespace ignored).
-- **`deprecation`:** an added line with an English deprecation phrase (`deprecated`, `no longer supported`, `will be removed`, `sunset`, ...) that no removed line of the Page had.
+The Page's previous version is rebuilt by applying the stored diff in reverse to the current content, and both versions are read as whole Markdown documents:
 
-Each signal carries its total and at most 10 evidence items of 120 characters. A Page with any signal is `likely_breaking`, else `routine`; the order is rank, number of signal kinds, newest change, Source, URI. `--breaking` and `--limit` (default 50, minimum 1) narrow the list after ranking. The signals are a rule of thumb. Only the last change of a Page is stored, and a diff cut at 64 KB marks the Page `diff_truncated`. `--json` prints `{"changes": [{source, uri, title, page_status, changed_at, rank, lines_added, lines_removed, diff_truncated, signals: [{kind, total, evidence}]}], "summary": {likely_breaking, routine, omitted}}`.
+- **`removed_code`:** an identifier from a code span or code block of the previous version that the current content no longer names. A name is still there when it occurs with no letter, digit or `_` directly before or after it and is not part of a longer `-`, `.` or `:` name.
+- **`removed_heading`:** an ATX or setext heading of the previous version whose plain text the current content has no heading for (case, whitespace and level ignored).
+- **`deprecation`:** an added line whose plain text holds an English deprecation phrase (`deprecated`, `no longer supported`, `will be removed`, `sunset`, ...) that no removed line of the Page had.
+
+Each signal carries its count of distinct items and at most 10 evidence items of 120 characters. A Page with any signal is `likely_breaking`, else `routine`; the order is rank, number of signal kinds, newest change, Source, URI. `--breaking` and `--limit` (default 50, minimum 1) narrow the list after ranking. The signals are a rule of thumb. Only the last change of a Page is stored. `diff` is `complete`, `truncated` (cut at 64 KB), `omitted` (replaced by a safety policy change) or `unmatched` (it does not fit the current content); in every state but `complete`, signals may be missed, and `incomplete` counts such Pages. A truncated or unmatched diff gives only the code spans and ATX headings of its complete removed lines. `--json` prints `{"changes": [{source, uri, title, page_status, changed_at, rank, lines_added, lines_removed, diff, signals: [{kind, total, evidence}]}], "summary": {likely_breaking, routine, incomplete, omitted}}`.
 
 ### Safety on the command line
 - `list` has a `SAFETY` column (the level, `*` while pages are pending) and `list --json` carries `safety_level`, `pending_resync_pages` and `pages_with_strips`; `show` prints `Safety: <level> (<n> pending re-sanitization, <n> pages with strips)`. Sync summaries add the pages with strips and `new_safety_signals`; `edit` reports how many pages it re-sanitized offline.

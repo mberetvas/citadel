@@ -326,7 +326,7 @@ routine  demo  intro.md
 1 likely breaking, 1 routine
 ```
 
-The signals are a rule of thumb, so read "likely" as that. Citadel keeps one diff per Page, so only the last recorded change of a Page is seen. A diff cut at 64 KB can hide signals, and the output says so. The deprecation phrases are English.
+The signals are a rule of thumb, so read "likely" as that. Citadel keeps one diff per Page, so only the last recorded change of a Page is seen. A diff that is cut at 64 KB, omitted by a safety level change or no longer fitting the Page can hide signals, and the output says so. The deprecation phrases are English.
 
 ### Update checks
 
