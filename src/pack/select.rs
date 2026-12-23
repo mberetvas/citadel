@@ -274,10 +274,16 @@ mod tests {
         let vault = Vault::new();
         vault.source("docs", &[("a.md", "# A\n\nincremental \"models\" OR\n")]);
         assert_eq!(pick(&vault, "increm*", &[], 100).expect("prefix").len(), 1);
-        for literal in ["\"models\" OR", "models\0OR"] {
+        // A term is one phrase: its tokens must be neighbours.
+        for literal in ["\"models\" OR", "models\0OR", "incremental.models"] {
             assert_eq!(pick(&vault, literal, &[], 100).expect(literal).len(), 1);
         }
-        for none in ["increm", "models NOT", "content_md:models"] {
+        for none in [
+            "increm",
+            "models NOT",
+            "content_md:models",
+            "incremental.OR",
+        ] {
             let err = pick(&vault, none, &[], 100).expect_err(none).to_string();
             assert!(err.contains("no Section"), "{none}: {err}");
         }
@@ -494,6 +500,20 @@ mod tests {
             .collect();
         vault.source("docs", &[("a.md", body.as_str())]);
         assert_eq!(pick(&vault, "word", &[], 10_000).expect("all").len(), 200);
+    }
+
+    #[test]
+    fn repeats_count_among_the_200_candidates() {
+        let vault = Vault::new();
+        let same: String = (0..200)
+            .map(|i| format!("# H{i}\n\nword same\n\n"))
+            .collect();
+        let other = format!("# Other\n\nword {}\n", "filler ".repeat(100));
+        vault.source("docs", &[("a.md", same.as_str()), ("b.md", &other)]);
+        assert_eq!(
+            pick(&vault, "word", &[], 10_000).expect("select"),
+            ["docs/a.md#H0"]
+        );
     }
 
     #[test]

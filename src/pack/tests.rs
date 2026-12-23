@@ -277,12 +277,17 @@ fn a_bad_or_hostile_file_is_a_clear_error_and_prints_no_raw_control_characters()
             "unsupported pack version",
         ),
         (b"<!-- citadel-pack v1\n{\n-->\n", "invalid pack manifest"),
+        (
+            b"<!-- citadel-pack v\x1b\n{}\n-->\n",
+            "unsupported pack version 'v\\x1b'",
+        ),
     ] {
         std::fs::write(&file, text).expect("write");
         for command in ["check", "refresh"] {
             let err = fails(&vault, &["pack", command, &file]);
             assert!(err.contains(expected), "{err}");
             assert!(err.contains(&file), "{err}");
+            assert!(!err.contains('\u{1b}'), "{err:?}");
         }
     }
     let err = fails(&vault, &["pack", "check", &path(&vault, "vault")]);
@@ -1033,4 +1038,76 @@ fn build_reads_the_vault_as_it_was_when_it_began() {
     });
     assert_eq!(ok(&vault, &["pack", "build", "merge"]), whole);
     assert!(testing::ran());
+}
+
+/// The longest name a file system takes is a name a pack can have.
+#[test]
+fn a_pack_may_have_the_longest_file_name() {
+    let vault = two_sources();
+    let file = path(&vault, &format!("{}.md", "a".repeat(252)));
+    ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    vault.write("notes", "n.md", "# Note\n\nmerge rewritten\n");
+    ok(&vault, &["sync", "notes"]);
+    ok(&vault, &["pack", "refresh", &file]);
+    ok(&vault, &["pack", "check", &file]);
+}
+
+#[test]
+fn the_term_limits_hold_for_what_a_manifest_records() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    let built = read(&file);
+    for (terms, limit) in [
+        ("merge ".repeat(65), "at most 64 words"),
+        ("m".repeat(4097), "at most 4 KiB"),
+    ] {
+        let edited = built.replacen("\"terms\":\"merge\"", &format!("\"terms\":\"{terms}\""), 1);
+        std::fs::write(&file, edited).expect("edit");
+        let err = fails(&vault, &["pack", "refresh", &file, "--force"]);
+        assert!(err.contains(limit), "{err}");
+    }
+}
+
+/// A Page that is gone while its Source stays is missing, and a manifest string is only
+/// ever a value.
+#[test]
+fn a_page_that_is_gone_is_missing_and_a_quote_in_a_manifest_is_only_text() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    vault.sql("DELETE FROM pages WHERE uri = 'n.md'");
+    let (report, _) = vault.run(&["pack", "check", &file]);
+    assert!(
+        report.contains("missing  notes | Note | n.md\n"),
+        "{report}"
+    );
+
+    let quoted = read(&file).replace("\"uri\":\"guide.md\"", "\"uri\":\"x' OR '1'='1\"");
+    std::fs::write(&file, quoted).expect("edit");
+    let (report, _) = vault.run(&["pack", "check", &file]);
+    assert!(
+        report.contains("0 current, 0 changed, 0 stale, 3 missing."),
+        "{report}"
+    );
+}
+
+#[test]
+fn check_does_not_look_for_better_matches() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    vault.write("notes", "best.md", "# Merge\n\nmerge merge merge\n");
+    ok(&vault, &["sync", "notes"]);
+    let report = ok(&vault, &["pack", "check", &file]);
+    assert!(report.contains("3 current"), "{report}");
+}
+
+/// Standard output is the file's bytes: stored text is not escaped on the way there.
+#[test]
+fn stored_text_reaches_standard_output_as_it_is() {
+    let vault = two_sources();
+    vault.sql("UPDATE sections SET content_md = 'merge' || char(27) || char(9) || 'text'");
+    let printed = ok(&vault, &["pack", "build", "merge"]);
+    assert!(printed.contains("merge\u{1b}\ttext"), "{printed:?}");
 }

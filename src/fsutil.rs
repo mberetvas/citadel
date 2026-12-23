@@ -38,13 +38,10 @@ impl StagedFile {
                 target.display()
             ))
         })?;
-        let file_name = target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config");
+        // Not named after the target: its name may already be as long as a name can be.
         let staged = Self {
             temp: parent.join(format!(
-                ".{file_name}.citadel.{}.{}.tmp",
+                ".citadel.{}.{}.tmp",
                 std::process::id(),
                 TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
             )),
@@ -213,6 +210,7 @@ mod tests {
             let target = dir.path().join("pack.md");
 
             let staged = StagedFile::new(&target, "one").expect("stage");
+            assert_eq!(left(), 1, "the temp file is beside the target");
             staged.create_by(link).expect("create");
             assert_eq!(std::fs::read_to_string(&target).expect("read"), "one");
             assert_eq!(left(), 1, "no temp file");
@@ -228,6 +226,28 @@ mod tests {
             assert!(!dir.path().join("gone").exists());
             assert_eq!(left(), 2, "no temp file");
         }
+    }
+
+    /// The temp names do not come from the targets, so they must differ by themselves.
+    #[test]
+    fn two_files_can_be_staged_in_one_folder_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (a, b) = (dir.path().join("a.md"), dir.path().join("b.md"));
+        let first = StagedFile::new(&a, "a").expect("stage a");
+        let second = StagedFile::new(&b, "b").expect("stage b");
+        first.replace().expect("put a");
+        second.replace().expect("put b");
+        assert_eq!(std::fs::read_to_string(&a).expect("read"), "a");
+        assert_eq!(std::fs::read_to_string(&b).expect("read"), "b");
+    }
+
+    #[test]
+    fn a_255_byte_file_name_can_be_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("n".repeat(255));
+        write_file_atomic(&target, "new").expect("create");
+        write_file_atomic(&target, "newer").expect("replace");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "newer");
     }
 
     #[test]
