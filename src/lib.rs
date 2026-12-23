@@ -1,5 +1,6 @@
 pub mod changes;
 pub mod cli;
+pub(crate) mod clock;
 pub mod config;
 pub mod daemon;
 pub mod db;

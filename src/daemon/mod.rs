@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use crate::clock::current_unix_secs;
 use crate::config::VaultConfig;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
@@ -407,11 +408,7 @@ fn sync_warning_lines(summary: &SyncSummary) -> Vec<String> {
 }
 
 fn load_due_web_sources(config: &VaultConfig) -> Result<Vec<SourceRecord>> {
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0);
-    ingest::due_web_sources(config, now_secs)
+    ingest::due_web_sources(config, current_unix_secs())
 }
 
 fn compute_jitter(max_jitter_secs: u64, source_id: i64) -> Duration {

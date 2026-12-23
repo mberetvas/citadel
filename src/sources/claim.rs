@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::clock::current_unix_secs;
 use crate::db::open_rw_db;
 use crate::error::Result;
 
@@ -65,7 +66,7 @@ impl ClaimEnv {
         Self {
             pid: i64::from(std::process::id()),
             token: instance_token().to_string(),
-            now: Arc::new(unix_now),
+            now: Arc::new(current_unix_secs),
             pid_alive: Arc::new(pid_is_running),
             on_late_release: Arc::new(|_| {}),
             live: process_live_guards(),
@@ -93,13 +94,6 @@ fn instance_token() -> &'static str {
         );
         format!("{:016x}", hasher.finish())
     })
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 /// Whether `pid` names a running process on this host (any owner).

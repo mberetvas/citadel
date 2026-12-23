@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::clock::{current_unix_secs, format_iso8601_utc};
 use crate::error::{Result, VaultError};
-use crate::update::check::{current_unix_secs, format_iso8601_utc};
 
 /// Facts about a running daemon process, recorded next to `daemon.pid`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

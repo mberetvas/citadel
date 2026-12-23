@@ -97,6 +97,7 @@ Resolved via `CITADEL_HOME` env var, `--data-dir` flag, or OS defaults (`directo
 ```text
 src/
   main.rs            # CLI entrypoint & command dispatch
+  clock.rs           # Current Unix seconds and their ISO-8601 UTC text
   config.rs          # Paths, env overrides, defaults
   escape.rs          # Terminal and JSON escaping of remote text (controls, ESC, covert Unicode)
   serve.rs           # `citadel serve`: scheduler, watcher, Web UI, REST API and `/mcp` in one process

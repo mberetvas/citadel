@@ -6,14 +6,15 @@ use std::time::Duration;
 
 use flate2::read::GzDecoder;
 
+use crate::clock::current_unix_secs;
 use crate::config::VaultConfig;
 use crate::daemon::supervision::{Restart, Started, Supervision};
 use crate::daemon::DaemonStatus;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::sha256_hex;
 use crate::update::check::{
-    current_unix_secs, fetch_release, is_newer_version, normalize_version_str, read_cached_status,
-    write_cache_atomic, UpdateCheckCache,
+    fetch_release, is_newer_version, normalize_version_str, read_cached_status, write_cache_atomic,
+    UpdateCheckCache,
 };
 
 /// Options for [`run_update`].

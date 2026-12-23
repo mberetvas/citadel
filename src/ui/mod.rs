@@ -40,7 +40,7 @@ impl UiState {
     pub fn new(config: VaultConfig) -> Self {
         Self {
             config,
-            clock: crate::update::check::current_unix_secs,
+            clock: crate::clock::current_unix_secs,
         }
     }
 }
@@ -1657,7 +1657,7 @@ mod tests {
 
     fn seed_cache(config: &VaultConfig, checked_at: i64, latest_version: &str) {
         let cache = crate::update::check::UpdateCheckCache {
-            checked_at: crate::update::check::format_iso8601_utc(checked_at),
+            checked_at: crate::clock::format_iso8601_utc(checked_at),
             latest_version: latest_version.to_string(),
             release_url: format!(
                 "https://github.com/mberetvas/citadel/releases/tag/{latest_version}"
