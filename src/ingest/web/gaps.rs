@@ -1,7 +1,7 @@
 //! Coverage gaps: the URLs a web Source's Pages link to that the vault has no Page for.
 //! Read-only and offline: it reads stored Markdown and never fetches.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use rusqlite::Connection;
@@ -85,7 +85,7 @@ fn page_links(page_uri: &str, markdown: &str) -> Vec<Link> {
 
 /// The coverage keys of every Page that would cover `link`: one at any of its readings, or,
 /// for a reading with a query, at that URL without it.
-fn covering_keys(link: &Link) -> HashSet<String> {
+fn covering_keys(link: &Link) -> BTreeSet<String> {
     std::iter::once(&link.url)
         .chain(&link.twin_readings)
         .flat_map(|url| {
@@ -154,7 +154,7 @@ fn normalize_escapes(text: &str) -> String {
 }
 
 /// Why a linked URL has no Page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
 enum GapKind {
     /// The Source's scope would store it. The vault does not say why it is not there.
     Missed,
@@ -189,14 +189,50 @@ fn classify(scope: &WebScope, link: &Url) -> Option<(GapKind, Url)> {
     Some((kind, url))
 }
 
+/// A link of one Page that no Page covered at the first read of the keys. These are held
+/// until the second read, so a run's memory grows with the uncovered links, not with the
+/// text of the vault.
+#[derive(PartialEq, Eq, Hash)]
+struct Uncovered {
+    page_id: i64,
+    kind: GapKind,
+    url: Url,
+    /// The keys of the Pages that would cover it.
+    keys: BTreeSet<String>,
+}
+
+/// Add to `uncovered` the links of one Page that no key in `stored` covers, identical ones
+/// once.
+fn collect_uncovered(
+    scope: &WebScope,
+    stored: &HashSet<String>,
+    page_id: i64,
+    links: Vec<Link>,
+    uncovered: &mut HashSet<Uncovered>,
+) {
+    for link in links {
+        let keys = covering_keys(&link);
+        if keys.iter().any(|key| stored.contains(key)) {
+            continue;
+        }
+        let Some((kind, url)) = classify(scope, &link.url) else {
+            continue;
+        };
+        uncovered.insert(Uncovered {
+            page_id,
+            kind,
+            url,
+            keys,
+        });
+    }
+}
+
 /// One uncovered URL of a Source.
 struct Gap {
     kind: GapKind,
     url: Url,
     /// Whether an exclude pattern matches every linked spelling.
     excluded: bool,
-    /// The keys of the Pages that would cover every link counted here.
-    covering: HashSet<String>,
     linking_pages: HashSet<i64>,
 }
 
@@ -205,49 +241,38 @@ struct Gap {
 struct Tally(HashMap<String, Gap>);
 
 impl Tally {
-    /// Forget the gaps that a Page with one of these coverage keys covers.
-    fn drop_covered(&mut self, stored: &HashSet<String>) {
-        self.0.retain(|_, gap| gap.covering.is_disjoint(stored));
+    /// Count the links that no key in `stored`, read after the Pages' text, covers either.
+    fn of(scope: &WebScope, stored: &HashSet<String>, uncovered: HashSet<Uncovered>) -> Self {
+        let mut tally = Self::default();
+        for link in uncovered {
+            if !link.keys.iter().any(|key| stored.contains(key)) {
+                tally.add(scope, link);
+            }
+        }
+        tally
     }
 
-    /// Count the uncovered links of one Page. `stored` holds the coverage key of every Page
-    /// of the vault that is at a URL.
-    fn add_page(
-        &mut self,
-        scope: &WebScope,
-        stored: &HashSet<String>,
-        page_id: i64,
-        links: Vec<Link>,
-    ) {
-        for link in links {
-            let covering = covering_keys(&link);
-            if !covering.is_disjoint(stored) {
-                continue;
-            }
-            let Some((kind, url)) = classify(scope, &link.url) else {
-                continue;
-            };
-            let gap = self.0.entry(coverage_key(&url)).or_insert_with(|| Gap {
-                kind,
-                url: url.clone(),
-                excluded: true,
-                covering: covering.clone(),
-                linking_pages: HashSet::new(),
-            });
-            gap.covering.retain(|key| covering.contains(key));
-            // Assets never get this far, so a URL the scope denies is an excluded one.
-            gap.excluded &= scope.deny_set.is_match(url.as_str());
-            // Of the spellings of one Page, keep the one a Sync would store, then the
-            // shortest, then the first by text, so the result does not depend on the order
-            // Pages are read in.
-            if (kind, url.as_str().len(), url.as_str())
-                < (gap.kind, gap.url.as_str().len(), gap.url.as_str())
-            {
-                gap.kind = kind;
-                gap.url = url;
-            }
-            gap.linking_pages.insert(page_id);
+    fn add(&mut self, scope: &WebScope, link: Uncovered) {
+        let Uncovered {
+            page_id, kind, url, ..
+        } = link;
+        let gap = self.0.entry(coverage_key(&url)).or_insert_with(|| Gap {
+            kind,
+            url: url.clone(),
+            excluded: true,
+            linking_pages: HashSet::new(),
+        });
+        // Assets are never collected, so a URL the scope denies is an excluded one.
+        gap.excluded &= scope.deny_set.is_match(url.as_str());
+        // Of the spellings of one Page, keep the one a Sync would store, then the shortest,
+        // then the first by text, so the result does not depend on the order of the links.
+        if (kind, url.as_str().len(), url.as_str())
+            < (gap.kind, gap.url.as_str().len(), gap.url.as_str())
+        {
+            gap.kind = kind;
+            gap.url = url;
         }
+        gap.linking_pages.insert(page_id);
     }
 }
 
@@ -670,7 +695,7 @@ fn check_source(
             })
         }
     };
-    let mut tally = Tally::default();
+    let mut uncovered = HashSet::new();
     for_each_batch(
         |after| {
             read_vault(
@@ -684,13 +709,14 @@ fn check_source(
         |batch| {
             for page in &batch {
                 let links = page_links(&page.uri, &page.markdown);
-                tally.add_page(&scope, stored, page.id, links);
+                collect_uncovered(&scope, stored, page.id, links, &mut uncovered);
             }
         },
     )?;
     // A Sync of this Source may have committed since `stored` was read: a Page it added
     // is not missing.
-    tally.drop_covered(&stored_keys(config, Some(source.id), URI_BATCH)?);
+    let now = stored_keys(config, Some(source.id), URI_BATCH)?;
+    let tally = Tally::of(&scope, &now, uncovered);
     let pages = page_count(config, source.id)?;
     Ok(source_gaps(source, pages, tally, limit))
 }
@@ -861,11 +887,12 @@ mod tests {
     ) -> SourceGaps {
         let scope = scope_of(source);
         let stored = stored.iter().map(|url| key(url)).collect();
-        let mut tally = Tally::default();
+        let mut uncovered = HashSet::new();
         for (id, md) in pages {
             let links = page_links("https://ex.com/docs/p", md);
-            tally.add_page(&scope, &stored, *id, links);
+            collect_uncovered(&scope, &stored, *id, links, &mut uncovered);
         }
+        let tally = Tally::of(&scope, &stored, uncovered);
         source_gaps(source, stored_pages, tally, limit)
     }
 
@@ -1519,9 +1546,10 @@ mod tests {
         // The site's `<base href="/docs/">` made `other` mean `/docs/other`.
         let scope = scope_of(&web_source(500, &[], &[]));
         let stored = HashSet::from([key("https://ex.com/docs/other")]);
-        let mut tally = Tally::default();
+        let mut uncovered = HashSet::new();
         let links = page_links("https://ex.com/docs/deep/page", "[o](other)");
-        tally.add_page(&scope, &stored, 1, links);
+        collect_uncovered(&scope, &stored, 1, links, &mut uncovered);
+        let tally = Tally::of(&scope, &stored, uncovered);
         let gaps = source_gaps(&web_source(500, &[], &[]), 1, tally, 10);
         assert_eq!(gaps.missed[0].url, "https://ex.com/docs/deep/other");
         let hint = gaps.hint.expect("hint");
@@ -1529,7 +1557,7 @@ mod tests {
     }
 
     #[test]
-    fn a_later_page_drops_a_gap_only_if_it_covers_every_link_to_it() {
+    fn a_new_page_covers_the_links_that_can_mean_it_and_no_others() {
         let (_dir, config, conn) = seeded_vault();
         let stored_before = stored_keys(&config, None, URI_BATCH).expect("keys");
         // Page `a` also links to `deep`, which `a/index.md` would read as `a/deep`.
@@ -1600,9 +1628,83 @@ mod tests {
         // At `/docs/p/` the Page's URI reads `x` as `/docs/p/x`, and `p.md` as `/docs/x`.
         let scope = scope_of(&web_source(500, &[], &[]));
         let stored = HashSet::from([key("https://ex.com/docs/x")]);
-        let mut tally = Tally::default();
+        let mut uncovered = HashSet::new();
         let links = page_links("https://ex.com/docs/p/", "[x](x)");
-        tally.add_page(&scope, &stored, 1, links);
-        assert!(tally.0.is_empty());
+        collect_uncovered(&scope, &stored, 1, links, &mut uncovered);
+        assert!(uncovered.is_empty());
+    }
+
+    /// The `docs` gaps when the Pages `pages` are stored from the start and the Pages at
+    /// `later` are stored by a Sync after the first read of the keys.
+    fn gaps_after_a_sync(pages: &[(&str, &str)], later: &[&str], exclude: &[&str]) -> SourceGaps {
+        let (_dir, config, conn) = seeded_vault();
+        conn.execute("UPDATE pages SET content_md = ''", [])
+            .expect("no other links");
+        let insert = |uri: &str, markdown: &str| {
+            conn.execute(
+                "INSERT INTO pages (source_id, uri, content_md, content_hash)
+                 VALUES (1, ?1, ?2, 'h')",
+                [uri, markdown],
+            )
+            .expect("insert a Page");
+        };
+        for (uri, markdown) in pages {
+            insert(uri, markdown);
+        }
+        let stored_before = stored_keys(&config, None, URI_BATCH).expect("keys");
+        for uri in later {
+            insert(uri, "");
+        }
+        let mut source = find_source_by_name(&config, "docs").expect("source");
+        source.exclude_patterns = exclude.iter().map(ToString::to_string).collect();
+        check_source(&config, &source, &stored_before, 10).expect("gaps")
+    }
+
+    #[test]
+    fn links_covered_by_different_new_pages_are_all_forgotten() {
+        let pages = [
+            ("https://ex.com/docs/p", "[x](x)"),
+            ("https://ex.com/docs/q", "[x](x)"),
+        ];
+        let later = ["https://ex.com/docs/p/x", "https://ex.com/docs/q/x"];
+        let gaps = gaps_after_a_sync(&pages, &later, &[]);
+        assert_eq!(gaps.totals.missed, 0, "{:?}", gaps.missed);
+    }
+
+    #[test]
+    fn a_page_whose_link_a_new_page_covers_is_no_longer_counted() {
+        let pages = [
+            ("https://ex.com/docs/p", "[x](x)"),
+            ("https://ex.com/docs/q", "[x](x)"),
+        ];
+        let gaps = gaps_after_a_sync(&pages, &["https://ex.com/docs/p/x"], &[]);
+        assert_eq!(gaps.missed.len(), 1, "{:?}", gaps.missed);
+        assert_eq!(gaps.missed[0].url, "https://ex.com/docs/x");
+        assert_eq!(gaps.missed[0].linked_from, 1);
+    }
+
+    #[test]
+    fn a_covered_link_lends_a_gap_neither_its_spelling_nor_its_scope() {
+        // `x` of Page `p` is shorter and in scope; `/docs/x.md` of Page `q` is excluded.
+        let pages = [
+            ("https://ex.com/docs/p", "[x](x)"),
+            ("https://ex.com/docs/q", "[x](/docs/x.md)"),
+        ];
+        let gaps = gaps_after_a_sync(&pages, &["https://ex.com/docs/p/x"], &["x.md"]);
+        assert_eq!(gaps.totals.missed, 0, "{:?}", gaps.missed);
+        assert_eq!(gaps.out_of_scope.len(), 1, "{:?}", gaps.out_of_scope);
+        assert_eq!(gaps.out_of_scope[0].linked_from, 1);
+        let hint = gaps.hint.expect("hint");
+        assert!(hint.contains("--exclude pattern keeps"), "{hint}");
+    }
+
+    #[test]
+    fn identical_links_of_one_page_are_held_once() {
+        let scope = scope_of(&web_source(500, &[], &[]));
+        let mut uncovered = HashSet::new();
+        let links = page_links("https://ex.com/docs/p", "[a](a) [b](a#part) [c](/docs/a)");
+        collect_uncovered(&scope, &HashSet::new(), 1, links, &mut uncovered);
+        // The rooted link has one reading, the relative one has more.
+        assert_eq!(uncovered.len(), 2);
     }
 }
