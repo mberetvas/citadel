@@ -1089,6 +1089,13 @@ mod tests {
                 assert_hint_commands_parse(&hint);
             }
         }
+        let mut source = web_source(1, &[], &[]);
+        source.name = "-docs".to_string();
+        let hint = report(&source, &[], 1, md, 10).hint.expect("hint");
+        assert!(
+            hint.contains("`citadel edit --max-pages 100 --sync -- -docs`"),
+            "{hint}"
+        );
     }
 
     #[test]
