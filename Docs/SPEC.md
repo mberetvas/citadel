@@ -140,10 +140,11 @@ src/
       markdown.rs
       stamp.rs       # `SafetyStamp`: a Page's applied levels vs its Source (pending, replayable)
   verify/
-    mod.rs           # `citadel verify`: batched Page reads, quote verdicts and the report
+    mod.rs           # `citadel verify`: batched Page reads and quote verdicts
     text.rs          # Quote extraction and Markdown-to-plain-text normalization
   cli/
     mod.rs           # clap commands and their output
+    verify.rs        # The text report of `citadel verify`
     escape.rs        # Terminal escaping of remote text (controls, ESC, covert Unicode)
   mcp/
     mod.rs           # stdio JSON-RPC server + `query` and `manage` tool handlers

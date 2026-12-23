@@ -1,4 +1,5 @@
 pub mod escape;
+mod verify;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,6 @@ use crate::sources::{
     AddSourceParams, MutationPolicy, Removal, SourceLifecycle, SourceSyncResult, SyncOutcome,
     UpdateOutcome, UpdateSourceParams,
 };
-use crate::verify;
 use escape::format_terminal_escaped;
 
 /// Local knowledge vault & MCP server for documentation sites and Markdown folders.
@@ -621,15 +621,15 @@ fn dispatch_command<W: Write>(
             json,
         } => {
             let document = if input == "-" {
-                verify::read_document(std::io::stdin().lock())?
+                crate::verify::read_document(std::io::stdin().lock())?
             } else {
                 // One message with the path, not an error chain that says it twice.
                 std::fs::File::open(&input)
                     .map_err(VaultError::from)
-                    .and_then(verify::read_document)
+                    .and_then(crate::verify::read_document)
                     .map_err(|err| anyhow::anyhow!("cannot read '{input}': {err}"))?
             };
-            let report = verify::verify(&config, &document, &sources, min_words as usize)?;
+            let report = crate::verify::verify(&config, &document, &sources, min_words as usize)?;
             if json {
                 serde_json::to_writer_pretty(&mut *out, &report)?;
                 writeln!(out)?;

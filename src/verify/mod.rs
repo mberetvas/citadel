@@ -2,14 +2,14 @@
 
 pub mod text;
 
-use std::io::{Read, Write};
+use std::cell::LazyCell;
+use std::io::Read;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::Serialize;
 
-use self::text::{extract_quotes, is_unspaced, normalize, plain_text, Normalized};
-use crate::cli::escape::format_terminal_escaped;
+use self::text::{extract_quotes, is_unspaced, normalize, plain_text, Normalized, Quote};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
@@ -27,17 +27,6 @@ pub enum Verdict {
     Outdated,
     Removed,
     Missing,
-}
-
-impl Verdict {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Verified => "verified",
-            Self::Outdated => "outdated",
-            Self::Removed => "removed",
-            Self::Missing => "missing",
-        }
-    }
 }
 
 /// One checked quote; the location fields are `None` when it is `missing`.
@@ -71,9 +60,6 @@ pub struct Report {
 /// Most bytes of an answer that are read.
 const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
 
-/// How much of a quote one report line shows.
-const SHOWN_QUOTE_CHARS: usize = 60;
-
 /// The answer to check. A stream that holds more than 1 MiB is refused after one byte past
 /// the limit; bytes that are not UTF-8 are replaced.
 pub fn read_document<R: Read>(reader: R) -> Result<String> {
@@ -89,48 +75,6 @@ pub fn read_document<R: Read>(reader: R) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// One line per quote and a summary line. Quote and Page text is remote: all of it is escaped.
-pub fn write_report<W: Write>(out: &mut W, report: &Report) -> std::io::Result<()> {
-    for quote in &report.quotes {
-        let mut shown: String = quote.text.chars().take(SHOWN_QUOTE_CHARS).collect();
-        if shown.len() < quote.text.len() {
-            shown.truncate(shown.trim_end().len());
-            shown.push('…');
-        }
-        write!(
-            out,
-            "{:<8}  \"{}\"",
-            quote.verdict.as_str(),
-            format_terminal_escaped(&shown)
-        )?;
-        if let (Some(source), Some(uri), Some(status), Some(changed_at), Some(pages)) = (
-            &quote.source,
-            &quote.uri,
-            &quote.page_status,
-            &quote.changed_at,
-            quote.matching_pages,
-        ) {
-            write!(
-                out,
-                "  {} {} ({status}, changed {changed_at}",
-                format_terminal_escaped(source),
-                format_terminal_escaped(uri)
-            )?;
-            if pages > 1 {
-                write!(out, "; {pages} pages match")?;
-            }
-            write!(out, ")")?;
-        }
-        writeln!(out)?;
-    }
-    let tally = &report.summary;
-    writeln!(
-        out,
-        "{} checked: {} verified, {} outdated, {} removed, {} missing; {} skipped",
-        tally.checked, tally.verified, tally.outdated, tally.removed, tally.missing, tally.skipped
-    )
-}
-
 /// Check every quote of `markdown` with at least `min_words` words against the Pages of
 /// `sources` (every Source when empty). Reads only; a missing vault is not created.
 pub fn verify(
@@ -142,15 +86,18 @@ pub fn verify(
     let scope = source_scope(config, sources)?;
     let mut report = Report::default();
     let mut quotes = Vec::new();
-    for text in extract_quotes(markdown) {
-        let fragments = fragments(&text);
-        let words: usize = fragments.iter().map(|f| word_count(f)).sum();
+    for Quote { text, source } in extract_quotes(markdown) {
+        let words = words_of(&text);
         if words < min_words.max(1) {
             report.summary.skipped += 1;
         } else {
             quotes.push(Search {
+                fragments: fragments(&text),
+                // A source that lost words would match too easily.
+                source_fragments: source
+                    .filter(|source| words_of(source) >= words)
+                    .map(|source| fragments(&source)),
                 text,
-                fragments,
                 active: None,
                 inactive: None,
                 removed: None,
@@ -159,9 +106,9 @@ pub fn verify(
     }
     if !quotes.is_empty() {
         for_each_stored(config, PAGES_SQL, scope.as_deref(), |page| {
-            let body = normalize(&plain_text(&page.body));
+            let body = Readings::of(&page.body);
             for quote in &mut quotes {
-                if contains(&body, &quote.fragments) {
+                if quote.found_in(&body) {
                     let slot = if page.status == "active" {
                         &mut quote.active
                     } else {
@@ -175,12 +122,10 @@ pub fn verify(
     // The previous version only matters for a quote that no stored content has.
     if quotes.iter().any(Search::unstored) {
         for_each_stored(config, REVISIONS_SQL, scope.as_deref(), |revision| {
-            let previous: Vec<Normalized> = previous_texts(&revision.current, &revision.body)
-                .iter()
-                .map(|text| normalize(&plain_text(text)))
-                .collect();
+            let texts = previous_texts(&revision.current, &revision.body);
+            let previous: Vec<Readings<'_>> = texts.iter().map(|text| Readings::of(text)).collect();
             for quote in quotes.iter_mut().filter(|q| q.unstored()) {
-                if previous.iter().any(|text| contains(text, &quote.fragments)) {
+                if previous.iter().any(|text| quote.found_in(text)) {
                     Found::add(&mut quote.removed, revision);
                 }
             }
@@ -332,16 +277,44 @@ impl Found {
     }
 }
 
+/// Stored Markdown as it is compared: without its syntax, and as written.
+struct Readings<'a> {
+    plain: Normalized,
+    /// Only a quote that its words alone did not find needs this.
+    source: LazyCell<Normalized, Box<dyn FnOnce() -> Normalized + 'a>>,
+}
+
+impl<'a> Readings<'a> {
+    fn of(markdown: &'a str) -> Self {
+        Self {
+            plain: normalize(&plain_text(markdown)),
+            source: LazyCell::new(Box::new(move || normalize(markdown))),
+        }
+    }
+}
+
 /// A quote being looked for.
 struct Search {
     text: String,
+    /// The quote's words.
     fragments: Vec<String>,
+    /// The quote's Markdown: syntax that needs the rest of its Page (a footnote mark, a
+    /// table row without its header) reads the same only as written.
+    source_fragments: Option<Vec<String>>,
     active: Option<Found>,
     inactive: Option<Found>,
     removed: Option<Found>,
 }
 
 impl Search {
+    fn found_in(&self, stored: &Readings<'_>) -> bool {
+        contains(&stored.plain, &self.fragments)
+            || self
+                .source_fragments
+                .as_ref()
+                .is_some_and(|fragments| contains(&stored.source, fragments))
+    }
+
     fn unstored(&self) -> bool {
         self.active.is_none() && self.inactive.is_none()
     }
@@ -373,32 +346,75 @@ impl Search {
     }
 }
 
-/// The quote as the pieces to find in order: split at `...`, `…`, `[...]` and `[…]`, with the
-/// punctuation at each end dropped.
-fn fragments(quote: &str) -> Vec<String> {
+/// The quote split at `...`, `…`, `[...]` and `[…]`, with the punctuation at each end
+/// dropped; an en or em dash still differs from a hyphen here.
+fn pieces(quote: &str) -> Vec<String> {
     quote
+        // The other hyphens and the minus sign, which would else be trimmed as punctuation.
+        .replace(['\u{2010}', '\u{2011}', '\u{2212}'], "-")
         .replace("[...]", "...")
         .replace("[…]", "...")
         .replace('…', "...")
         .split("...")
-        // Trimmed before `normalize`, while an em dash still differs from a hyphen.
-        .map(|fragment| normalize(trim_punctuation(fragment)).text)
+        .map(|piece| trim_punctuation(piece).to_string())
+        .collect()
+}
+
+/// The quote as the texts to find in order.
+fn fragments(quote: &str) -> Vec<String> {
+    pieces(quote)
+        .iter()
+        .map(|piece| normalize(piece).text)
         .filter(|fragment| !fragment.is_empty())
         .collect()
 }
 
-/// Signs that change a value (`-1`, `--force`, `c++`, `c#`, `50%`) stay; every other
-/// Unicode punctuation at an end goes.
+/// A sign that changes what a value next to it says: `-1`, `c++`, `50%`, `$HOME`.
+fn is_sign(c: char) -> bool {
+    matches!(
+        c,
+        '-' | '+'
+            | '%'
+            | '#'
+            | '@'
+            | '&'
+            | '*'
+            | '/'
+            | '\\'
+            | '$'
+            | '€'
+            | '£'
+            | '¥'
+            | '<'
+            | '>'
+            | '='
+            | '~'
+            | '^'
+            | '|'
+            | '°'
+            | '‰'
+    )
+}
+
+/// Every sign stays; so does the point of `.5`; other punctuation at an end goes.
 fn trim_punctuation(mut text: &str) -> &str {
+    let drop = |c: char| c.is_whitespace() || (!is_sign(c) && is_punctuation(c));
     loop {
-        let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || is_punctuation(c));
+        let start = text
+            .char_indices()
+            .find(|&(at, c)| {
+                let decimal_point =
+                    c == '.' && text[at + 1..].starts_with(|next: char| next.is_ascii_digit());
+                decimal_point || !drop(c)
+            })
+            .map_or(text.len(), |(at, _)| at);
+        let trimmed = &text[start..];
         // A free-standing hyphen is punctuation; an attached one is part of `-1` or `--force`.
         let trimmed = match trimmed.strip_prefix('-') {
             Some(rest) if rest.is_empty() || rest.starts_with(' ') => rest,
             _ => trimmed,
         };
-        let trimmed =
-            trimmed.trim_end_matches(|c: char| c.is_whitespace() || c == '-' || is_punctuation(c));
+        let trimmed = trimmed.trim_end_matches(|c: char| c == '-' || drop(c));
         if trimmed == text {
             return text;
         }
@@ -406,20 +422,21 @@ fn trim_punctuation(mut text: &str) -> &str {
     }
 }
 
-/// Unicode punctuation, other than `-` and the signs that change a value.
+/// Unicode punctuation, `_` aside: that one is part of a name.
 fn is_punctuation(c: char) -> bool {
     static PUNCTUATION: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\p{P}$").ok());
-    !matches!(c, '-' | '%' | '#' | '@' | '&' | '*' | '/' | '\\' | '_')
+    c != '_'
         && PUNCTUATION
             .as_ref()
             .is_some_and(|punctuation| punctuation.is_match(c.encode_utf8(&mut [0; 4])))
 }
 
-/// Words in a fragment: runs between spaces that hold a letter or digit, and each character
-/// of a script written without spaces.
-fn word_count(fragment: &str) -> usize {
-    fragment
-        .split(' ')
+/// How many words the quote holds: runs between spaces and dashes that hold a letter or
+/// digit, and each character of a script written without spaces.
+fn words_of(quote: &str) -> usize {
+    pieces(quote)
+        .iter()
+        .flat_map(|piece| piece.split(|c: char| c.is_whitespace() || matches!(c, '–' | '—')))
         .map(|token| {
             let unspaced = token
                 .chars()
@@ -438,23 +455,61 @@ fn word_count(fragment: &str) -> usize {
 fn contains(body: &Normalized, fragments: &[String]) -> bool {
     let mut from = 0;
     !fragments.is_empty()
-        && fragments.iter().all(|fragment| {
-            while let Some(at) = body.text[from..].find(fragment.as_str()) {
-                let start = from + at;
-                let end = start + fragment.len();
-                if is_boundary(body, start) && is_boundary(body, end) {
+        && fragments
+            .iter()
+            .all(|fragment| match find_whole(body, fragment, from) {
+                Some(end) => {
                     from = end;
-                    return true;
+                    true
                 }
-                from = start + body.text[start..].chars().next().map_or(1, char::len_utf8);
-            }
-            false
-        })
+                None => false,
+            })
 }
 
-/// Whether the byte offset `at` does not cut a word. An apostrophe or a typed hyphen between
-/// letters joins them (`can't`, `read-only`), as `.` and `,` join digits (`1.5`): a quote
-/// that stops there would say something else than the Page.
+/// Where the first occurrence of `needle` at or after `from` that cuts no word ends.
+fn find_whole(body: &Normalized, needle: &str, from: usize) -> Option<usize> {
+    let haystack = &body.text[from..];
+    let whole = |start: usize| {
+        let end = start + needle.len();
+        (is_boundary(body, start) && is_boundary(body, end)).then_some(end)
+    };
+    let first = haystack.find(needle)?;
+    if let Some(end) = whole(from + first) {
+        return Some(end);
+    }
+    // The first one cut a word. Searching again from one byte later each time would be
+    // quadratic on repetitive text, so walk every occurrence, overlaps included, in one
+    // pass (Knuth-Morris-Pratt).
+    let needle = needle.as_bytes();
+    let mut fallback = vec![0; needle.len()];
+    let mut matched = 0;
+    for at in 1..needle.len() {
+        while matched > 0 && needle[at] != needle[matched] {
+            matched = fallback[matched - 1];
+        }
+        matched += usize::from(needle[at] == needle[matched]);
+        fallback[at] = matched;
+    }
+    matched = 0;
+    for (at, &byte) in haystack.as_bytes().iter().enumerate().skip(first) {
+        while matched > 0 && byte != needle[matched] {
+            matched = fallback[matched - 1];
+        }
+        matched += usize::from(byte == needle[matched]);
+        if matched == needle.len() {
+            if let Some(end) = whole(from + at + 1 - needle.len()) {
+                return Some(end);
+            }
+            matched = fallback[matched - 1];
+        }
+    }
+    None
+}
+
+/// Whether the byte offset `at` does not cut a word or a value. A sign belongs to what it
+/// touches (`-1`, `50%`, `read-only`), an apostrophe or `.` between letters joins them
+/// (`can't`, `file.rs`), and `,` joins digits (`1,000`): a quote that stops there would say
+/// something else than the Page.
 fn is_boundary(body: &Normalized, at: usize) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let mut before = body.text[..at].char_indices().rev();
@@ -462,24 +517,33 @@ fn is_boundary(body: &Normalized, at: usize) -> bool {
     let (Some((prev_at, prev)), Some((_, next))) = (before.next(), after.next()) else {
         return true;
     };
+    let before_prev = before.next().map(|(_, c)| c);
+    // A dash that stands for an en or em dash separates words; it is no sign.
+    let sign = |at: usize, c: char| is_sign(c) && body.dashes.binary_search(&at).is_err();
+    let (sign_before, sign_after) = (sign(prev_at, prev), sign(at, next));
+    if (sign_before || sign_after) && (sign_before || word(prev)) && (sign_after || word(next)) {
+        return false;
+    }
+    // `.5`
+    if prev == '.' && next.is_ascii_digit() && before_prev.is_none_or(char::is_whitespace) {
+        return false;
+    }
     if is_unspaced(prev) || is_unspaced(next) {
         return true;
     }
     if word(prev) && word(next) {
         return false;
     }
-    let joins = |mark_at: usize, mark: char, left: char, right: char| match mark {
+    let joins = |mark: char, left: char, right: char| match mark {
         '\'' => word(left) && word(right),
-        '-' => word(left) && word(right) && body.dashes.binary_search(&mark_at).is_err(),
-        '.' | ',' => left.is_ascii_digit() && right.is_ascii_digit(),
+        '.' => word(left) && word(right) && !is_unspaced(left) && !is_unspaced(right),
+        ',' => left.is_ascii_digit() && right.is_ascii_digit(),
         _ => false,
     };
-    let cut_after_mark = before
-        .next()
-        .is_some_and(|(_, left)| joins(prev_at, prev, left, next));
+    let cut_after_mark = before_prev.is_some_and(|left| joins(prev, left, next));
     let cut_before_mark = after
         .next()
-        .is_some_and(|(_, right)| joins(at, next, prev, right));
+        .is_some_and(|(_, right)| joins(next, prev, right));
     !cut_after_mark && !cut_before_mark
 }
 
@@ -1073,5 +1137,106 @@ mod tests {
             one(&config, "only the third page says this"),
             Verdict::Verified
         );
+    }
+
+    #[test]
+    fn a_sign_next_to_the_match_on_the_page_changes_the_value() {
+        let (_dir, config) = vault(&[(
+            "alpha",
+            "u",
+            "active",
+            "Costs are -1 by default for all users. The limit is 50% of memory. Fast code in \
+             c++ is fun. Use --force to overwrite the files. Set $HOME to the right place. \
+             Fixes are in issue #23 and nowhere else. It takes .5 seconds to start up. \
+             Always open the file.rs before lunch. The offset is \u{2212}4 bytes from here.",
+        )]);
+        for absent in [
+            "1 by default for all users",
+            "The limit is 50",
+            "Fast code in c",
+            "-force to overwrite the files",
+            "force to overwrite the files",
+            "HOME to the right place",
+            "23 and nowhere else",
+            "5 seconds to start up",
+            "Always open the file",
+            "4 bytes from here",
+        ] {
+            assert_eq!(one(&config, absent), Verdict::Missing, "{absent}");
+        }
+        for present in [
+            "-1 by default for all users",
+            "The limit is 50%",
+            "Fast code in c++",
+            "--force to overwrite the files",
+            "Set $HOME to the right place.",
+            "It takes .5 seconds to start",
+            "The offset is -4 bytes",
+        ] {
+            assert_eq!(one(&config, present), Verdict::Verified, "{present}");
+        }
+    }
+
+    #[test]
+    fn a_dash_separates_words_and_a_hyphen_joins_them() {
+        let (_dir, config) = vault(&[]);
+        assert_eq!(
+            check(&config, "\"stop\u{2014}go now please\"")
+                .summary
+                .checked,
+            1
+        );
+        assert_eq!(check(&config, "\"stop-go now please\"").summary.skipped, 1);
+    }
+
+    #[test]
+    fn markdown_copied_from_a_page_matches_its_source() {
+        let page = "The port is fixed[^1] for every user.\n\n| key | value |\n|---|---|\n\
+                    | retries | three attempts only |\n\nRead [the guide][g] before you go.\n\n\
+                    [^1]: a note\n[g]: https://e.example/g\n";
+        let (_dir, config) = vault(&[("alpha", "u", "active", page)]);
+        for answer in [
+            "> The port is fixed[^1] for every user.",
+            "> | retries | three attempts only |",
+            "> Read [the guide][g] before you go.",
+            "It says \"The port is fixed[^1] for every user\".",
+            "It says \u{201c}| retries | three attempts only |\u{201d}.",
+        ] {
+            let report = check(&config, answer);
+            assert_eq!(report.summary.verified, 1, "{answer}: {report:?}");
+        }
+    }
+
+    #[test]
+    fn markdown_copied_from_a_previous_version_is_removed_not_missing() {
+        let filler = "\n\nkeep\n\nkeep\n\nkeep\n\nkeep\n\n";
+        let (_dir, config) = changed(
+            &format!("The port is fixed[^1] for every user.{filler}[^1]: a note\n"),
+            &format!("Changed.{filler}[^1]: a note\n"),
+        );
+        assert_eq!(
+            one(&config, "The port is fixed[^1] for every user."),
+            Verdict::Removed
+        );
+    }
+
+    #[test]
+    fn adversarial_pages_and_answers_stay_fast() {
+        let unclosed = format!("<div>\n{}", "<a <!-- <! <a x=\" & ".repeat(20_000));
+        let repeated = "-a ".repeat(300_000);
+        let marked = "`x` \" y \" ".repeat(20_000);
+        let (_dir, config) = vault(&[
+            ("alpha", "a", "active", &unclosed),
+            ("alpha", "b", "active", &repeated),
+        ]);
+        let answer = format!(
+            "> {}\n\n> {}\n\n{marked}\n\n{unclosed}\n</div>",
+            "a -a ".repeat(20_000),
+            "word ".repeat(5),
+        );
+        // Linear work takes seconds even unoptimized; quadratic work takes many minutes.
+        let started = std::time::Instant::now();
+        check(&config, &answer);
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
     }
 }
