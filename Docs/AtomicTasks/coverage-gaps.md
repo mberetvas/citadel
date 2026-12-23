@@ -35,7 +35,7 @@ A Source says "500 pages, ok". Nobody can see that the API reference was cut off
 
 ## Limits
 - The converter's decoding loses information, so a real gap can be hidden (`/docs/h` when only `/docs/h%23z` is stored). The docs say so.
-- A missing URL is shown decoded, so it may differ from the address on the site. The docs say so.
+- Links converted from HTML are stored percent-decoded, so a missing URL can differ from the address on the site. The docs say so.
 - A link whose URL or text has unusual characters can be changed or lost when a page is converted to Markdown; its page may then be reported although stored, or a gap not reported (for example an unbalanced parenthesis in the URL, an unbalanced `]` in the link text, or `%2F` in a page-relative link). The docs say so.
 - Read-only: reads through `ingest::read`, never writes, never fetches. No schema change, no new dependency, no new MCP tool, no change to what a Sync crawls or stores.
 - It sees only links that survived extraction: converting a web page removes navigation, footers, sidebars (`<aside>`, role complementary) and dialogs, so a page linked only from there can be missed. The docs say so.
