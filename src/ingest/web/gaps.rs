@@ -650,6 +650,7 @@ mod tests {
             "https://ex.com/a/b/index",
             "https://ex.com/a/b.md",
             "https://ex.com/a/b/index.md",
+            "https://ex.com/a/b.md/",
             "https://ex.com/a/b#frag",
         ] {
             assert_eq!(key(same), base, "{same}");
@@ -1130,6 +1131,23 @@ mod tests {
         let all = stored_keys(&config, URI_BATCH).expect("keys");
         assert_eq!(all.len(), 4, "the local Page has no URL");
         assert_eq!(stored_keys(&config, 1).expect("keys"), all);
+    }
+
+    #[test]
+    fn a_default_port_of_the_other_scheme_is_not_the_origins() {
+        assert_eq!(
+            kind_of(&web_source(500, &[], &[]), "http://ex.com:443/docs/a"),
+            Some(GapKind::External)
+        );
+    }
+
+    #[test]
+    fn spellings_of_equal_length_show_the_same_one_in_any_order() {
+        for md in ["[1](a%2fb) [2](a%2Fb)", "[1](a%2Fb) [2](a%2fb)"] {
+            let gaps = report(&web_source(500, &[], &[]), &[], 1, &[(1, md)], 10);
+            assert_eq!(gaps.totals.missed, 1, "{md}");
+            assert_eq!(gaps.missed[0].url, "https://ex.com/docs/a%2Fb", "{md}");
+        }
     }
 
     #[test]
