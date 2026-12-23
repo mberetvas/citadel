@@ -81,7 +81,7 @@ pub(crate) fn analyze(diff: &str, current: &str) -> Analysis {
     }
     let (body, truncated) = complete_lines(diff);
     let hunks = hunks(body);
-    let lines: Vec<&str> = current.split_terminator('\n').collect();
+    let lines: Vec<&str> = current.lines().collect();
     let versions = (!truncated && (diff.is_empty() || !hunks.is_empty()))
         .then(|| Versions::rebuild(&lines, &hunks))
         .flatten();
@@ -206,7 +206,7 @@ struct Hunk<'a> {
 /// after it a line's first character is its tag, so `---x` is the removed line `--x`.
 fn hunks(diff: &str) -> Vec<Hunk<'_>> {
     let mut hunks: Vec<Hunk<'_>> = Vec::new();
-    for line in diff.split_terminator('\n') {
+    for line in diff.lines() {
         if let Some(header) = line.strip_prefix("@@ ") {
             hunks.push(Hunk {
                 new_start: new_start(header),
@@ -277,19 +277,14 @@ fn settle<'a>(lines: &[(Tag, &'a str)]) -> Vec<(Tag, &'a str)> {
     settled
 }
 
-/// The zero-based new-side line of a `-a,b +c,d @@` header. An empty range names the
-/// line before it, so its index needs no adjustment.
+/// The zero-based new-side line a `-a,b +c,d @@` header starts at. An empty range names
+/// line 0 here: with its context, only an empty Page leaves a hunk nothing on the new side.
 fn new_start(header: &str) -> usize {
-    let Some(range) = header.split(' ').find_map(|part| part.strip_prefix('+')) else {
-        return 0;
-    };
-    let (start, len) = range.split_once(',').unwrap_or((range, "1"));
-    let start: usize = start.parse().unwrap_or(0);
-    if len == "0" {
-        start
-    } else {
-        start.saturating_sub(1)
-    }
+    header
+        .split(' ')
+        .find_map(|part| part.strip_prefix('+'))
+        .and_then(|range| range.split(',').next()?.parse::<usize>().ok())
+        .map_or(0, |start| start.saturating_sub(1))
 }
 
 /// The previous version of a Page and which lines the change touched.
@@ -357,11 +352,9 @@ impl Document {
     fn parse(content: &str) -> Self {
         let body_start = split_yaml_frontmatter(content).map_or(0, |fm| fm.body_start);
         let body = &content[body_start..];
-        let line_starts: Vec<usize> = std::iter::once(0)
-            .chain(content.match_indices('\n').map(|(at, _)| at + 1))
-            .collect();
+        let newlines: Vec<usize> = content.match_indices('\n').map(|(at, _)| at).collect();
         let mut doc = Self {
-            plain: vec![String::new(); line_starts.len()],
+            plain: vec![String::new(); newlines.len() + 1],
             ..Self::default()
         };
         // Frontmatter is not Markdown: its plain text is its lines.
@@ -369,15 +362,15 @@ impl Document {
             line.push_str(raw);
         }
 
-        // Without these a table is one run of text and a footnote a link definition.
-        let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
+        // Without it a footnote's text reads as a link definition's address.
+        let options = Options::ENABLE_FOOTNOTES;
         let mut heading: Option<String> = None;
         let mut block: Option<String> = None;
         // An HTML block and its first line: a tag or comment may span its lines.
         let mut html: Option<(usize, String)> = None;
         for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
             let range = range.start + body_start..range.end + body_start;
-            let line = line_starts.partition_point(|&start| start <= range.start) - 1;
+            let line = newlines.partition_point(|&newline| newline < range.start);
             match &event {
                 Event::Start(MdTag::Heading { .. }) => heading = Some(String::new()),
                 Event::End(TagEnd::Heading(_)) => {
@@ -396,8 +389,6 @@ impl Document {
                 }
                 Event::Start(MdTag::Emphasis) => doc.mark(range, 1),
                 Event::Start(MdTag::Strong) => doc.mark(range, 2),
-                // Cells would otherwise run into one word.
-                Event::Start(MdTag::TableCell) => doc.plain[line].push(' '),
                 Event::Code(text) => {
                     doc.code.push(range);
                     collect_names(text, true, &mut doc.names);
@@ -546,7 +537,7 @@ fn strip_markup(html: &str) -> String {
         };
         match markup {
             Ok(len) => {
-                if comment.is_none() && separates(&rest[..len]) {
+                if separates(&rest[..len]) {
                     out.push(' ');
                 }
                 out.extend(rest[..len].matches('\n'));
@@ -625,10 +616,8 @@ fn names(text: &str) -> impl Iterator<Item = (&str, &str)> {
 fn collect_names(code: &str, whole_span: bool, found: &mut BTreeSet<String>) {
     // What the span holds, as a name: asked once, not once per name in it.
     let span = whole_span.then(|| {
-        let span = code.trim();
-        span.strip_suffix("()")
-            .unwrap_or(span)
-            .trim_end_matches(TRAILING)
+        // `name()` needs no care: a `(` already makes it a candidate.
+        code.trim().trim_end_matches(TRAILING)
     });
     for (name, after) in names(code) {
         if name.chars().count() < 3 || !name.chars().any(char::is_alphabetic) {
@@ -951,7 +940,23 @@ mod tests {
 
     #[test]
     fn an_added_line_that_says_so_is_a_deprecation() {
-        for phrase in DEPRECATION_PHRASES {
+        // Spelled out again, so that a phrase lost from the list is noticed.
+        for phrase in [
+            "deprecated",
+            "deprecation",
+            "no longer supported",
+            "no longer available",
+            "breaking change",
+            "breaking changes",
+            "end of life",
+            "end-of-life",
+            "has been removed",
+            "have been removed",
+            "was removed",
+            "were removed",
+            "will be removed",
+            "sunset",
+        ] {
             let new = format!("Note.\nThis is {}.\n", phrase.to_uppercase());
             assert_eq!(deprecations("Note.\n", &new).len(), 1, "{phrase}");
         }
@@ -1284,6 +1289,7 @@ mod tests {
         let old = "a\nOld API is deprecated.";
         let out = analyze(old, "a\nOld API is deprecated.\nNew one is deprecated too.");
         assert_eq!((out.lines_added, out.lines_removed), (1, 0));
+        assert_eq!(out.diff, DiffState::Complete);
         assert_eq!(
             evidence(&out, SignalKind::Deprecation),
             ["New one is deprecated too."]
@@ -1308,5 +1314,207 @@ mod tests {
             evidence(&out, SignalKind::RemovedCode),
             ["in_item", "indented"]
         );
+    }
+
+    fn read(diff: &str, current: &str) -> Analysis {
+        super::analyze(diff, current)
+    }
+
+    #[test]
+    fn a_fallback_reads_the_phrase_of_an_added_line() {
+        let out = read("@@ -1 +1 @@\n-a\n+It is deprecated.\n", "Other.");
+        assert_eq!(out.diff, DiffState::Unmatched);
+        assert_eq!(
+            evidence(&out, SignalKind::Deprecation),
+            ["It is deprecated."]
+        );
+    }
+
+    #[test]
+    fn evidence_lines_and_headings_are_trimmed() {
+        assert_eq!(deprecations("x\n", "  - deprecated\n"), ["- deprecated"]);
+        assert_eq!(headings("## Gone <i></i>\n\nx\n", "x\n"), ["Gone"]);
+        assert_eq!(headings("##\n\nx\n", "x\n"), NONE);
+    }
+
+    #[test]
+    fn the_line_a_cut_diff_ends_in_is_not_read() {
+        let diff = format!("@@ -1,2 +1 @@\n-# Whole\n-## Half a head{DIFF_TRUNCATION_SUFFIX}");
+        let out = read(&diff, "x");
+        assert_eq!(evidence(&out, SignalKind::RemovedHeading), ["Whole"]);
+        assert_eq!(out.lines_removed, 1);
+    }
+
+    #[test]
+    fn a_block_that_repeats_lines_settles_each_once() {
+        let out = read("@@ -1,2 +1 @@\n-same\n-same\n+same\n", "same");
+        assert_eq!((out.lines_added, out.lines_removed), (0, 1));
+        assert_eq!(out.diff, DiffState::Complete);
+        let out = read("@@ -1 +1,2 @@\n-same\n+same\n+same\n", "same\nsame");
+        assert_eq!((out.lines_added, out.lines_removed), (1, 0));
+        assert_eq!(out.diff, DiffState::Complete);
+    }
+
+    #[test]
+    fn a_second_hunk_is_placed_by_its_current_line() {
+        let gap = "text\n".repeat(10);
+        let old = format!("a\n{gap}`old_name`\n");
+        let new = format!("a\nmore\nmore\n{gap}gone\n");
+        let out = analyze(&old, &new);
+        assert_eq!(out.diff, DiffState::Complete);
+        assert_eq!(evidence(&out, SignalKind::RemovedCode), ["old_name"]);
+    }
+
+    #[test]
+    fn hunks_that_overlap_do_not_fit() {
+        let diff = "@@ -1,2 +1 @@\n a\n-b\n@@ -1,2 +1 @@\n a\n-c\n";
+        assert_eq!(read(diff, "a\nz").diff, DiffState::Unmatched);
+    }
+
+    #[test]
+    fn the_unchanged_end_of_a_page_is_part_of_the_previous_version() {
+        // The link definition far below the change is what makes the heading "Sync".
+        let filler = "text\n\n".repeat(6);
+        let old = format!("## [Sync][1]\n\n{filler}[1]: https://x.io\n");
+        let new = format!("## Sync\n\n{filler}[1]: https://x.io\n");
+        assert_eq!(headings(&old, &new), NONE);
+    }
+
+    #[test]
+    fn a_word_in_a_code_block_is_not_a_name_by_itself() {
+        assert_eq!(code("```\nverbose\n```\n", "x\n"), NONE);
+    }
+
+    #[test]
+    fn a_phrase_counts_in_code_and_on_the_line_that_holds_it() {
+        assert_eq!(deprecations("x\n", "`deprecated`\n"), ["`deprecated`"]);
+        for new in [
+            "<div>\ndeprecated\n</div>\n",
+            "```\nfine\ndeprecated\n```\n",
+        ] {
+            assert_eq!(deprecations("x\n", new), ["deprecated"], "{new:?}");
+        }
+    }
+
+    #[test]
+    fn each_line_and_cell_tag_separates_words() {
+        for name in [
+            "address",
+            "article",
+            "aside",
+            "blockquote",
+            "br",
+            "caption",
+            "dd",
+            "details",
+            "dialog",
+            "div",
+            "dl",
+            "dt",
+            "fieldset",
+            "figcaption",
+            "figure",
+            "footer",
+            "form",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "header",
+            "hr",
+            "li",
+            "main",
+            "nav",
+            "ol",
+            "p",
+            "pre",
+            "section",
+            "summary",
+            "table",
+            "tbody",
+            "td",
+            "tfoot",
+            "th",
+            "thead",
+            "tr",
+            "ul",
+        ] {
+            for new in [
+                format!("word<{name}>deprecated\n"),
+                format!("word</{name}>deprecated\n"),
+            ] {
+                assert_eq!(deprecations("x\n", &new).len(), 1, "{new:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_markup_scanner_keeps_lines_and_text() {
+        for (html, text) in [
+            ("a<!-- c -->b", "ab"),
+            ("a<!-- open <b>", "a<!-- open <b>"),
+            ("<!-- br -->a<br>b", "a b"),
+            ("a<!br>b", "ab"),
+            ("a<b>c</b>d", "acd"),
+            ("a<b\nx=1>\n<!--\n-->b", "a\n\n\nb"),
+            ("a < b > c", "a < b > c"),
+            ("a<=b> c", "a<=b> c"),
+            ("<i x=\"a'>b\">c", "c"),
+            ("<i x='a\">b'>c", "c"),
+            ("<i x=a\"b>c", "c"),
+            ("<i x= \"a>b\">c", "c"),
+            ("</i>c<!x>d", "cd"),
+            ("tail <i", "tail <i"),
+        ] {
+            assert_eq!(strip_markup(html), text, "{html:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_kept_at_the_end_of_a_block_stays_before_what_follows() {
+        let out = read(
+            "@@ -1,3 +1,3 @@\n-old\n-same\n+new\n+same\n keep\n",
+            "new\nsame\nkeep",
+        );
+        assert_eq!(out.diff, DiffState::Complete);
+        assert_eq!((out.lines_added, out.lines_removed), (1, 1));
+    }
+
+    #[test]
+    fn every_joiner_makes_a_name_and_sentence_punctuation_ends_it() {
+        assert_eq!(
+            code("```\nrun conf.toml $path größe_max\n```\n", "x\n"),
+            ["$path", "conf.toml", "größe_max"]
+        );
+        assert_eq!(
+            code("`opt_x.` `opt_y-` `opt_z/` `  verbose  `\n", "x\n"),
+            ["opt_x", "opt_y", "opt_z", "verbose"]
+        );
+        assert_eq!(code("`éx` `123` `1.2.3`\n", "x\n"), NONE);
+        assert_eq!(code("```\nThen Also\n```\n", "x\n"), NONE);
+    }
+
+    #[test]
+    fn a_shorter_name_is_found_through_one_that_is_not_a_candidate() {
+        let old = "`xx/yy/zz_a` `yy/zz_a_more` `zz_a`\n";
+        assert_eq!(code(old, "xx/yy/zz_a\n"), ["yy/zz_a_more"]);
+    }
+
+    #[test]
+    fn one_good_occurrence_names_it_wherever_it_stands() {
+        let old = "`max_pages`\n";
+        assert_eq!(code(old, "max_pages xmax_pages\n"), NONE);
+        assert_eq!(code(old, "xmax_pages max_pages"), NONE);
+        assert_eq!(code(old, "see max_pages"), NONE);
+        assert_eq!(code(old, "max_pages_x"), ["max_pages"]);
+    }
+
+    #[test]
+    fn a_cut_diff_reads_only_atx_headings_of_little_indent() {
+        let diff = "@@ -1,4 +1 @@\n-   # Three\n-\t# Tab\n-- # Item\n-> # Quote\n+x\n";
+        let out = read(diff, "y");
+        assert_eq!(evidence(&out, SignalKind::RemovedHeading), ["Three"]);
     }
 }

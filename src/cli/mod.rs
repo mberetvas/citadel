@@ -2294,6 +2294,27 @@ mod changes_cli_tests {
     }
 
     #[test]
+    fn changes_passes_breaking_and_limit_on() {
+        let vault = tempdir().expect("vault tempdir");
+        let docs = tempdir().expect("docs tempdir");
+        let write = |name: &str, text: &str| {
+            std::fs::write(docs.path().join(name), text).expect("write");
+        };
+        write("a.md", "Use `--old-flag`.\n");
+        write("b.md", "one\n");
+        let docs_path = docs.path().to_string_lossy().into_owned();
+        run_args(vault.path(), &["add", &docs_path, "--name", "notes"]).expect("add");
+        write("a.md", "Use it.\n");
+        write("b.md", "two\n");
+        run_args(vault.path(), &["sync", "notes"]).expect("sync");
+
+        let out = run_args(vault.path(), &["changes", "--breaking"]).expect("breaking");
+        assert!(out.contains("a.md") && !out.contains("b.md"), "{out}");
+        let out = run_args(vault.path(), &["changes", "--limit", "1"]).expect("limit");
+        assert!(out.ends_with("1 left out by --limit\n"), "{out}");
+    }
+
+    #[test]
     fn changes_prints_fifty_unless_told_otherwise() {
         let cli = Cli::try_parse_from(["citadel", "changes"]).expect("parse");
         assert!(matches!(cli.command, Commands::Changes { limit: 50, .. }));

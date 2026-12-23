@@ -100,7 +100,7 @@ mod tests {
             uri: "u\u{1b}".into(),
             title: "t\u{1b}".into(),
             page_status: "active".into(),
-            changed_at: "2026-01-01T00:00:00Z".into(),
+            changed_at: "now\u{1b}".into(),
             rank: Rank::LikelyBreaking,
             lines_added: 1,
             lines_removed: 2,
@@ -129,7 +129,7 @@ mod tests {
         first.signals = vec![
             signal(SignalKind::RemovedCode, &["a\u{1b}", "b"], 2),
             signal(SignalKind::RemovedHeading, &["c", "d"], 5),
-            signal(SignalKind::Deprecation, &["e", "f"], 2),
+            signal(SignalKind::Deprecation, &["e", "f"], 3),
         ];
         let mut second = change(DiffState::Truncated);
         second.rank = Rank::Routine;
@@ -147,14 +147,13 @@ mod tests {
                 omitted: 7,
             },
         };
-        let head = |rank: &str| {
-            format!("{rank}  s\\x1b  u\\x1b\n  t\\x1b (changed 2026-01-01T00:00:00Z, +1/-2)\n")
-        };
+        let head =
+            |rank: &str| format!("{rank}  s\\x1b  u\\x1b\n  t\\x1b (changed now\\x1b, +1/-2)\n");
         let expected = [
             head("likely breaking"),
             "  removed code: a\\x1b, b\n".into(),
             "  removed heading: c | d (+3 more)\n".into(),
-            "  deprecation: e | f\n".into(),
+            "  deprecation: e | f (+1 more)\n".into(),
             head("routine"),
             "  diff cut at 64 KB, may miss signals\n".into(),
             head("likely breaking"),

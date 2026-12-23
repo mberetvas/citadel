@@ -112,9 +112,10 @@ pub fn report(config: &VaultConfig, query: &ChangesQuery) -> Result<Report> {
 /// Sort by rank and drop what is past `limit`; returns how many were dropped.
 fn rank_and_cut(changes: &mut Vec<Change>, limit: usize) -> usize {
     changes.sort_by(|a, b| {
-        (a.rank != Rank::LikelyBreaking)
-            .cmp(&(b.rank != Rank::LikelyBreaking))
-            .then_with(|| b.signals.len().cmp(&a.signals.len()))
+        // Signals are what make a change likely breaking, so this puts those first too.
+        b.signals
+            .len()
+            .cmp(&a.signals.len())
             .then_with(|| b.changed_at.cmp(&a.changed_at))
             .then_with(|| a.source.cmp(&b.source))
             .then_with(|| a.uri.cmp(&b.uri))
@@ -165,8 +166,7 @@ fn load_batch(
          JOIN sources s ON s.id = p.source_id
          WHERE r.page_id > ?1 AND r.page_id <= ?4
            AND (?2 IS NULL OR unixepoch(r.changed_at) >= ?2)
-           AND (?3 IS NULL OR s.name IN (SELECT value FROM json_each(?3)))
-         ORDER BY r.page_id",
+           AND (?3 IS NULL OR s.name IN (SELECT value FROM json_each(?3)))",
     )?;
     let rows = stmt
         .query_map(params![after, since, names, upto], |row| {
@@ -399,6 +399,15 @@ mod tests {
             ..all()
         });
         assert_eq!(uris(&breaking), ["a.md"]);
+        assert_eq!(
+            breaking.summary,
+            Summary {
+                likely_breaking: 2,
+                routine: 1,
+                incomplete: 0,
+                omitted: 1
+            }
+        );
     }
 
     #[tokio::test]
@@ -504,6 +513,44 @@ mod tests {
         assert_eq!(json["changes"][0]["diff"], "unmatched");
         assert_eq!(json["changes"][1]["diff"], "omitted");
         assert_eq!(json["summary"]["incomplete"], 2);
+    }
+
+    #[tokio::test]
+    async fn lines_added_and_removed_are_not_swapped() {
+        let vault = Vault::new();
+        vault
+            .source("docs", &[("a.md", "one\n", "two\nthree\n")])
+            .await;
+
+        let report = report(&vault.config, &all()).unwrap();
+
+        let change = &report.changes[0];
+        assert_eq!((change.lines_added, change.lines_removed), (2, 1));
+    }
+
+    #[test]
+    fn changes_equal_in_all_else_are_ordered_by_source_then_uri() {
+        let change = |source: &str, uri: &str| Change {
+            source: source.into(),
+            uri: uri.into(),
+            title: String::new(),
+            page_status: "active".into(),
+            changed_at: "2026-01-01T00:00:00Z".into(),
+            rank: Rank::Routine,
+            lines_added: 0,
+            lines_removed: 0,
+            diff: DiffState::Complete,
+            signals: Vec::new(),
+        };
+        let mut changes = vec![change("b", "a"), change("a", "z"), change("a", "y")];
+
+        assert_eq!(rank_and_cut(&mut changes, 9), 0);
+
+        let order: Vec<_> = changes
+            .iter()
+            .map(|c| (c.source.as_str(), c.uri.as_str()))
+            .collect();
+        assert_eq!(order, [("a", "y"), ("a", "z"), ("b", "a")]);
     }
 
     #[tokio::test]
