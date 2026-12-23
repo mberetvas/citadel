@@ -103,7 +103,7 @@ Another URL of a collected document: a redirect source, or a `/` or `/index` var
 _Avoid_: duplicate URL
 
 **Coverage gap**:
-A URL that an active Page of a web Source links to and no Page of the vault is at. It is missed (the Source's scope would store it), out of scope (same host, not stored) or external (another host).
+A URL that an active Page of a web Source links to and no Page of the vault is at. It is missed (the Source's scope would store it), out of scope (same host and port, not stored) or external (another host or port).
 _Avoid_: broken link, dead link
 
 **Error page**:

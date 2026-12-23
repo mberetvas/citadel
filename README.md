@@ -315,15 +315,17 @@ All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the 
 
 ```text
 $ citadel gaps docs
-docs: 500 pages stored (max_pages 500)
+docs: 2 pages stored (max_pages 2)
   missed (1 URL; linking pages, URL):
-      12  https://example.com/docs/api/reference
+       2  https://docs.example.org/guide/reference
   out of scope (1 URL):
-    /api/  1 URL, linked from 3 pages
-  hint: The page budget is used up: `citadel edit docs --max-pages 600 --sync`. A new Source or --include patterns would cover the top out-of-scope group.
+    /api/  1 URL, linked from 1 page
+  external (1 URL):
+    github.com  1 URL, linked from 1 page
+  hint: The page budget is used up: `citadel edit docs --max-pages 100 --sync`. A new Source or --include patterns would cover the top out-of-scope group.
 ```
 
-- `missed`: the Source's scope would store it, but the vault does not have it. `out of scope`: same host, but the path prefix or a pattern keeps it out. `external`: another host.
+- `missed`: the Source's scope would store it, but the vault does not have it. `out of scope`: same host, but the path prefix or a pattern keeps it out. `external`: another host or port.
 - `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
 - Only links that survived extraction are seen. Navigation menus are stripped before storage, so a page linked only from a menu is not found.
 
