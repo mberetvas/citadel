@@ -7,7 +7,7 @@ use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use serde::Serialize;
 use url::Url;
 
-use super::{web_origin_and_scope, WebScope};
+use super::{trim_index, web_origin_and_scope, WebScope};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::split_yaml_frontmatter;
@@ -17,8 +17,8 @@ use crate::sources::MAX_ALLOWED_PAGES;
 /// The host an older version of the converter resolved relative links against.
 const PLACEHOLDER_HOST: &str = "example.net";
 
-/// The http(s) URLs a Page's Markdown links to, without fragments. pulldown-cmark reads no
-/// link inside code, and an image is not a link.
+/// The http(s) URLs a Page's Markdown links to, without fragments or credentials.
+/// pulldown-cmark reads no link inside code, and an image is not a link.
 fn page_links(page_uri: &str, markdown: &str) -> Vec<Url> {
     let Ok(page) = Url::parse(page_uri) else {
         return Vec::new();
@@ -68,13 +68,9 @@ fn coverage_key(url: &Url) -> String {
 /// `.md` of a Markdown twin, and with its percent-escapes normalized.
 fn page_path(url: &Url) -> String {
     let path = normalize_escapes(url.path());
+    // Slashes go first, so that `X.md/` is a twin too.
     let path = path.trim_end_matches('/');
-    let path = path.strip_suffix(".md").unwrap_or(path);
-    ["/index.html", "/index.htm", "/index"]
-        .iter()
-        .find_map(|suffix| path.strip_suffix(suffix))
-        .unwrap_or(path)
-        .to_string()
+    trim_index(path.strip_suffix(".md").unwrap_or(path)).to_string()
 }
 
 /// `text` with the hex digits of its percent-escapes in upper case and the escapes of
@@ -110,9 +106,9 @@ fn normalize_escapes(text: &str) -> String {
 enum GapKind {
     /// The Source's scope would store it. The vault does not say why it is not there.
     Missed,
-    /// The Origin's host, but outside what the Source stores.
+    /// The Origin's host and port, but outside what the Source stores.
     OutOfScope,
-    /// Another host.
+    /// Another host or port.
     External,
 }
 
@@ -217,9 +213,10 @@ pub struct SourceGaps {
     pub external: Vec<HostGap>,
     pub totals: GapTotals,
     pub hint: Option<String>,
-    /// Groups before the limit.
+    /// Out-of-scope groups before the limit.
     #[serde(skip)]
     pub out_of_scope_groups: usize,
+    /// External groups before the limit.
     #[serde(skip)]
     pub external_groups: usize,
 }
@@ -231,7 +228,7 @@ pub struct MissedUrl {
     pub linked_from: usize,
 }
 
-/// Uncovered URLs under one first path segment of the Origin's host.
+/// Uncovered URLs under one first path segment of the Origin's host and port.
 #[derive(Debug, Serialize)]
 pub struct PrefixGap {
     pub prefix: String,
@@ -239,7 +236,8 @@ pub struct PrefixGap {
     pub linked_from: usize,
 }
 
-/// Uncovered URLs on another host.
+/// Uncovered URLs on another host or port. `host` carries the port when it is not the
+/// scheme's default.
 #[derive(Debug, Serialize)]
 pub struct HostGap {
     pub host: String,
@@ -978,6 +976,10 @@ mod tests {
         assert_eq!(key("https://ex.com/caf%c3%a9"), key("https://ex.com/café"));
         assert_eq!(key("https://ex.com/%7Eme/%61"), key("https://ex.com/~me/a"));
         assert_eq!(key("https://ex.com/a?"), key("https://ex.com/a"));
+        assert_eq!(
+            key("https://ex.com/a?q=%7e%2f"),
+            key("https://ex.com/a?q=~%2F")
+        );
         // An escaped reserved character is not the character itself.
         assert_ne!(key("https://ex.com/a%2Fb"), key("https://ex.com/a/b"));
         assert_ne!(key("https://ex.com/a%3Fb"), key("https://ex.com/a?b"));
@@ -1074,7 +1076,8 @@ mod tests {
 
     #[test]
     fn groups_linked_from_equally_often_sort_by_name() {
-        let md = "[1](/d/1) [2](/b/1) [3](/c/1) [4](/a/1) [5](https://z.io/) [6](https://m.io/)                   [7](https://y.io/) [8](https://n.io/)";
+        let md = "[1](/d/1) [2](/b/1) [3](/c/1) [4](/a/1) [5](https://z.io/) [6](https://m.io/) \
+                  [7](https://y.io/) [8](https://n.io/)";
         let gaps = report(&web_source(500, &[], &[]), &[], 1, &[(1, md)], 10);
         let prefixes: Vec<&str> = gaps
             .out_of_scope
@@ -1154,5 +1157,17 @@ mod tests {
         ];
         let hint = report(&source, &[], 1, top, 10).hint.expect("hint");
         assert!(hint.contains("--exclude pattern keeps"), "{hint}");
+    }
+
+    #[test]
+    fn an_external_group_is_a_host_and_its_port() {
+        let md = "[1](https://ex.com:8443/x) [2](https://ex.com:9000/y) [3](https://ex.com:9000/z)";
+        let gaps = report(&web_source(500, &[], &[]), &[], 1, &[(1, md)], 10);
+        let hosts: Vec<(&str, usize)> = gaps
+            .external
+            .iter()
+            .map(|g| (g.host.as_str(), g.urls))
+            .collect();
+        assert_eq!(hosts, [("ex.com:8443", 1), ("ex.com:9000", 2)]);
     }
 }

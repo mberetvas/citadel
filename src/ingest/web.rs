@@ -1767,7 +1767,12 @@ fn document_key(url: &Url) -> String {
 
 /// `url`'s path without a trailing slash or `/index`, `/index.html` or `/index.htm` segment.
 fn document_path(url: &Url) -> &str {
-    let path = url.path().trim_end_matches('/');
+    trim_index(url.path())
+}
+
+/// `path` without a trailing slash or `/index`, `/index.html` or `/index.htm` segment.
+fn trim_index(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
     ["/index.html", "/index.htm", "/index"]
         .iter()
         .find_map(|suffix| path.strip_suffix(suffix))

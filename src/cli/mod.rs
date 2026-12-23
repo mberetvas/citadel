@@ -1939,24 +1939,13 @@ mod tests {
         assert!(text.contains("No web Sources"), "{text}");
         assert!(!dir.path().join("vault.db").exists());
 
-        let report = GapReport {
-            sources: vec![crate::ingest::web::gaps::SourceGaps {
-                name: "docs".into(),
-                pages: 0,
-                max_pages: 1,
-                error: Some("bad\u{1b}[31m\u{202e}".into()),
-                missed: Vec::new(),
-                out_of_scope: Vec::new(),
-                external: Vec::new(),
-                totals: Default::default(),
-                hint: None,
-                out_of_scope_groups: 0,
-                external_groups: 0,
-            }],
-        };
-        let mut out = Vec::new();
-        write_gaps(&mut out, &report).expect("write");
-        let text = String::from_utf8(out).expect("utf8");
+        let mut report = gap_report("a", 1);
+        let source = &mut report.sources[0];
+        source.error = Some("bad\u{1b}[31m\u{202e}".into());
+        source.missed.clear();
+        source.out_of_scope.clear();
+        source.external.clear();
+        let text = gap_text(&report);
         assert!(
             !text.contains('\u{1b}') && !text.contains('\u{202e}'),
             "{text:?}"
