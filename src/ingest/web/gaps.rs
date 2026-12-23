@@ -9,6 +9,7 @@ use serde::Serialize;
 use url::Url;
 
 use super::{markdown_twin_urls, trim_index, web_origin_and_scope, WebScope};
+use crate::cli::plural;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::split_yaml_frontmatter;
@@ -106,10 +107,7 @@ fn page_keys(uri: &str) -> Vec<String> {
     let parsed = Url::parse(&decoded).map(String::from).unwrap_or_default();
     let linked = [decoded, parsed].into_iter().flat_map(|destination| {
         // As fast_html2md chooses between the two forms of a destination.
-        let written = if destination
-            .bytes()
-            .any(|b| b.is_ascii_control() || b == b' ')
-        {
+        let written = if destination.contains(' ') {
             format!("[](<{destination}>)")
         } else {
             format!("[]({destination})")
@@ -205,7 +203,7 @@ fn normalize_escapes(text: &str) -> String {
 }
 
 /// Why a linked URL has no Page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum GapKind {
     /// The Source's scope would store it. The vault does not say why it is not there.
     Missed,
@@ -243,7 +241,8 @@ fn classify(scope: &WebScope, link: &Url) -> Option<(GapKind, Url)> {
 /// A link of one Page that no Page covered at the first read of the keys. These are held
 /// until the second read, so a run's memory grows with the uncovered links, not with the
 /// text of the vault.
-#[derive(PartialEq, Eq, Hash)]
+/// Ordered, so the tally does not depend on a hasher.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Uncovered {
     page_id: i64,
     kind: GapKind,
@@ -259,7 +258,7 @@ fn collect_uncovered(
     stored: &HashSet<String>,
     page_id: i64,
     links: Vec<Link>,
-    uncovered: &mut HashSet<Uncovered>,
+    uncovered: &mut BTreeSet<Uncovered>,
 ) {
     for link in links {
         let keys = covering_keys(&link);
@@ -293,7 +292,7 @@ struct Tally(HashMap<String, Gap>);
 
 impl Tally {
     /// Count the links that no key in `stored`, read after the Pages' text, covers either.
-    fn of(scope: &WebScope, stored: &HashSet<String>, uncovered: HashSet<Uncovered>) -> Self {
+    fn of(scope: &WebScope, stored: &HashSet<String>, uncovered: BTreeSet<Uncovered>) -> Self {
         let mut tally = Self::default();
         for link in uncovered {
             if !link.keys.iter().any(|key| stored.contains(key)) {
@@ -316,7 +315,7 @@ impl Tally {
         // Assets are never collected, so a URL the scope denies is an excluded one.
         gap.excluded &= scope.deny_set.is_match(url.as_str());
         // Of the spellings of one Page, keep the one a Sync would store, then the shortest,
-        // then the first by text, so the result does not depend on the order of the links.
+        // then the first by text.
         if (kind, url.as_str().len(), url.as_str())
             < (gap.kind, gap.url.as_str().len(), gap.url.as_str())
         {
@@ -561,8 +560,9 @@ fn hint(
             )
         } else {
             let used = format!(
-                "The page budget is probably used up ({pages} pages stored, max_pages \
-                 {max_pages})"
+                "The page budget is probably used up ({pages} page{} stored, max_pages \
+                 {max_pages})",
+                plural(usize::try_from(pages).unwrap_or(usize::MAX))
             );
             if at_maximum {
                 format!(
@@ -756,7 +756,7 @@ fn check_source(
             })
         }
     };
-    let mut uncovered = HashSet::new();
+    let mut uncovered = BTreeSet::new();
     for_each_batch(
         |after| {
             read_vault(
@@ -948,7 +948,7 @@ mod tests {
     ) -> SourceGaps {
         let scope = scope_of(source);
         let stored = stored.iter().map(|url| key(url)).collect();
-        let mut uncovered = HashSet::new();
+        let mut uncovered = BTreeSet::new();
         for (id, md) in pages {
             let links = page_links("https://ex.com/docs/p", md);
             collect_uncovered(&scope, &stored, *id, links, &mut uncovered);
@@ -1381,10 +1381,18 @@ mod tests {
 
     #[test]
     fn spellings_of_equal_length_show_the_same_one_in_any_order() {
-        for md in ["[1](a%2fb) [2](a%2Fb)", "[1](a%2Fb) [2](a%2fb)"] {
-            let gaps = report(&web_source(500, &[], &[]), &[], 1, &[(1, md)], 10);
-            assert_eq!(gaps.totals.missed, 1, "{md}");
-            assert_eq!(gaps.missed[0].url, "https://ex.com/docs/a%2Fb", "{md}");
+        // Links are tallied by Page id first, so these are the two orders.
+        for [first, second] in [["a%2fb", "a%2Fb"], ["a%2Fb", "a%2fb"]] {
+            let pages = [
+                (1, &*format!("[1]({first})")),
+                (2, &*format!("[2]({second})")),
+            ];
+            let gaps = report(&web_source(500, &[], &[]), &[], 1, &pages, 10);
+            assert_eq!(gaps.totals.missed, 1, "{first} first");
+            assert_eq!(
+                gaps.missed[0].url, "https://ex.com/docs/a%2Fb",
+                "{first} first"
+            );
         }
     }
 
@@ -1537,11 +1545,16 @@ mod tests {
     #[test]
     fn one_spelling_no_exclude_matches_keeps_the_include_remark() {
         let source = web_source(500, &[], &["/api/b"]);
-        for md in ["[1](/api/b) [2](/api/b.md)", "[1](/api/b.md) [2](/api/b)"] {
-            let hint = report(&source, &[], 1, &[(1, md)], 10).hint.expect("hint");
+        // Links are tallied by Page id first, so these are the two orders.
+        for [first, second] in [["/api/b", "/api/b.md"], ["/api/b.md", "/api/b"]] {
+            let pages = [
+                (1, &*format!("[1]({first})")),
+                (2, &*format!("[2]({second})")),
+            ];
+            let hint = report(&source, &[], 1, &pages, 10).hint.expect("hint");
             assert!(
                 hint.contains("(an --exclude pattern still applies)"),
-                "{md}: {hint}"
+                "{first} first: {hint}"
             );
         }
     }
@@ -1634,7 +1647,7 @@ mod tests {
         // The site's `<base href="/docs/">` made `other` mean `/docs/other`.
         let scope = scope_of(&web_source(500, &[], &[]));
         let stored = HashSet::from([key("https://ex.com/docs/other")]);
-        let mut uncovered = HashSet::new();
+        let mut uncovered = BTreeSet::new();
         let links = page_links("https://ex.com/docs/deep/page", "[o](other)");
         collect_uncovered(&scope, &stored, 1, links, &mut uncovered);
         let tally = Tally::of(&scope, &stored, uncovered);
@@ -1716,7 +1729,7 @@ mod tests {
         // At `/docs/p/` the Page's URI reads `x` as `/docs/p/x`, and `p.md` as `/docs/x`.
         let scope = scope_of(&web_source(500, &[], &[]));
         let stored = HashSet::from([key("https://ex.com/docs/x")]);
-        let mut uncovered = HashSet::new();
+        let mut uncovered = BTreeSet::new();
         let links = page_links("https://ex.com/docs/p/", "[x](x)");
         collect_uncovered(&scope, &stored, 1, links, &mut uncovered);
         assert!(uncovered.is_empty());
@@ -1789,7 +1802,7 @@ mod tests {
     #[test]
     fn identical_links_of_one_page_are_held_once() {
         let scope = scope_of(&web_source(500, &[], &[]));
-        let mut uncovered = HashSet::new();
+        let mut uncovered = BTreeSet::new();
         let links = page_links("https://ex.com/docs/p", "[a](a) [b](a#part) [c](/docs/a)");
         collect_uncovered(&scope, &HashSet::new(), 1, links, &mut uncovered);
         // The rooted link has one reading, the relative one has more.
@@ -1904,7 +1917,7 @@ mod tests {
         let plain = web_source(500, &[], &[]);
         // The documented limit: `h%23z` reads as `h` with a fragment.
         let stored = stored_keys_of("https://ex.com/docs/h%23z");
-        let mut uncovered = HashSet::new();
+        let mut uncovered = BTreeSet::new();
         let links = page_links("https://ex.com/docs/p", "[h](h) [n](n/o)");
         collect_uncovered(&scope_of(&plain), &stored, 1, links, &mut uncovered);
         let gaps = source_gaps(
@@ -1965,5 +1978,13 @@ mod tests {
             decode_once("a%zz%4%%41%C3%A9%FF%2541%"),
             "a%zz%4%Aé\u{FFFD}%41%"
         );
+    }
+
+    #[test]
+    fn the_budget_hint_counts_one_page_in_the_singular() {
+        let hint = report(&web_source(1, &[], &[]), &[], 1, &[(1, "[a](a)")], 10)
+            .hint
+            .expect("hint");
+        assert!(hint.contains("(1 page stored, max_pages 1)"), "{hint}");
     }
 }

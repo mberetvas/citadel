@@ -1003,7 +1003,7 @@ fn write_sync_summary<W: Write>(out: &mut W, sum: &SyncSummary) -> std::io::Resu
     Ok(())
 }
 
-fn plural(count: usize) -> &'static str {
+pub(crate) fn plural(count: usize) -> &'static str {
     if count == 1 {
         ""
     } else {
