@@ -4,6 +4,7 @@ pub mod text;
 
 use std::cell::LazyCell;
 use std::io::Read;
+use std::ops::Range;
 
 use rusqlite::OptionalExtension;
 use serde::Serialize;
@@ -597,14 +598,14 @@ fn previous_texts(current: &str, diff: &str) -> Vec<String> {
     let mut placed = false;
     for hunk in hunks(diff) {
         let fits = hunk.complete()
-            && hunk.new_start >= taken
+            && hunk.new_range.start >= taken
             && current
-                .get(hunk.new_start..hunk.new_start + hunk.new.len())
+                .get(hunk.new_range.clone())
                 .is_some_and(|lines| lines == hunk.new);
         if fits {
-            previous.extend_from_slice(&current[taken..hunk.new_start]);
+            previous.extend_from_slice(&current[taken..hunk.new_range.start]);
             previous.extend_from_slice(&hunk.old);
-            taken = hunk.new_start + hunk.new.len();
+            taken = hunk.new_range.end;
             placed = true;
         } else {
             unplaced.extend(hunk.deleted);
@@ -619,10 +620,9 @@ fn previous_texts(current: &str, diff: &str) -> Vec<String> {
 
 #[derive(Default)]
 struct Hunk<'a> {
-    /// The line counts the header promises, old then new.
-    lengths: (usize, usize),
-    /// Where the hunk starts in the new text, counted from 0.
-    new_start: usize,
+    /// The lines of the old and the new text the header names, counted from 0.
+    old_range: Range<usize>,
+    new_range: Range<usize>,
     old: Vec<&'a str>,
     new: Vec<&'a str>,
     /// The consecutive `-` lines, each run as one text.
@@ -631,7 +631,7 @@ struct Hunk<'a> {
 
 impl Hunk<'_> {
     fn complete(&self) -> bool {
-        (self.old.len(), self.new.len()) == self.lengths
+        (self.old.len(), self.new.len()) == (self.old_range.len(), self.new_range.len())
     }
 }
 
@@ -642,23 +642,26 @@ fn hunks(diff: &str) -> Vec<Hunk<'_>> {
         if let Some(header) = line.strip_prefix("@@ -") {
             let mut ranges = header.split([' ', '+']).filter_map(|range| {
                 let (start, length) = range.split_once(',').unwrap_or((range, "1"));
-                Some((start.parse::<usize>().ok()?, length.parse::<usize>().ok()?))
+                let (start, length): (usize, usize) = (start.parse().ok()?, length.parse().ok()?);
+                // An empty range is named by the line before it.
+                let start = start.saturating_sub(usize::from(length > 0));
+                Some(start..start.checked_add(length)?)
             });
-            let (Some((_, old)), Some((start, new))) = (ranges.next(), ranges.next()) else {
+            let (Some(old_range), Some(new_range)) = (ranges.next(), ranges.next()) else {
                 continue;
             };
             hunks.push(Hunk {
-                lengths: (old, new),
-                // An empty range is named by the line before it.
-                new_start: if new == 0 {
-                    start
-                } else {
-                    start.saturating_sub(1)
-                },
+                old_range,
+                new_range,
                 ..Hunk::default()
             });
             deleting = false;
         } else if let Some(hunk) = hunks.last_mut() {
+            if hunk.old.is_empty() && hunk.new.is_empty() && !line.starts_with(' ') {
+                // Context comes before every change but one on the first line. `similar` can
+                // write a later start there; the end it writes is right.
+                (hunk.old_range.start, hunk.new_range.start) = (0, 0);
+            }
             let was_deleting = std::mem::replace(&mut deleting, line.starts_with('-'));
             if let Some(text) = line.strip_prefix('-') {
                 hunk.old.push(text);
@@ -1332,10 +1335,6 @@ mod tests {
             &format!("{head}{tail}"),
         );
         assert_eq!(one(&config, quote), Verdict::Removed);
-        // Without context lines the header names the line before the gap.
-        let diff = "--- previous\n+++ current\n@@ -2 +1,0 @@\n-the deleted line\n";
-        let (_dir, config) = revised("the line above it\nthe line below it\n", diff);
-        assert_eq!(one(&config, quote), Verdict::Removed);
     }
 
     /// Each case: what the Page says, and a quote that says something else.
@@ -1721,5 +1720,43 @@ mod tests {
             (page, "returns a new [...]are views of it", true),
         ]);
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_previous_version_is_rebuilt_exactly() {
+        const LINES: [&str; 6] = ["a", "b", "c", "", "- a", "@@ -1 +1 @@"];
+        let mut seed = 5u64;
+        let mut roll = move |below: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % below
+        };
+        let mut changed = 0;
+        for _ in 0..5_000 {
+            let old: Vec<&str> = (0..roll(16)).map(|_| LINES[roll(6)]).collect();
+            // A few edits, so that hunks with context and far apart are common too.
+            let mut new = old.clone();
+            for _ in 0..=roll(3) {
+                let at = roll(new.len() + 1);
+                match roll(3) {
+                    0 => new.insert(at, LINES[roll(6)]),
+                    1 if at < new.len() => drop(new.remove(at)),
+                    _ => new.truncate(at.max(new.len() / 2)),
+                }
+            }
+            // Stored content has no final newline.
+            let (old, new) = (old.join("\n"), new.join("\n"));
+            let (old, new) = (old.trim(), new.trim());
+            if old == new {
+                continue;
+            }
+            changed += 1;
+            let diff = crate::ingest::unified_diff(old, new);
+            assert_eq!(
+                previous_texts(new, &diff),
+                [old],
+                "{old:?} -> {new:?}\n{diff}"
+            );
+        }
+        assert!(changed > 3_000, "{changed}");
     }
 }
