@@ -2,17 +2,11 @@ use std::fmt::Write as _;
 
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 use sha2::{Digest, Sha256};
-use similar::TextDiff;
 
 use super::safety::markdown::strip_html_markup;
 use super::safety::{
     sanitize_covert_chars, sanitize_markdown_body, SafetyLevel, SafetyPolicy, SafetyReport,
 };
-
-/// Maximum byte size retained for stored unified diffs (64 KB).
-pub const MAX_DIFF_BYTES: usize = 64 * 1024;
-
-pub(crate) const DIFF_TRUNCATION_SUFFIX: &str = "\n... [truncated at 64 KB]";
 
 const VOLATILE_FRONTMATTER_KEYS: [&str; 6] = [
     "created",
@@ -218,34 +212,6 @@ pub fn sha256_hex(input: impl AsRef<[u8]>) -> String {
 /// Count whitespace-delimited words in `text`.
 pub fn count_words(text: &str) -> usize {
     text.split_whitespace().count()
-}
-
-/// Generate a line-based unified diff capped at [`MAX_DIFF_BYTES`] on a valid UTF-8 boundary.
-pub fn unified_diff(old_md: &str, new_md: &str) -> String {
-    if old_md == new_md {
-        return String::new();
-    }
-
-    let diff = TextDiff::from_lines(old_md, new_md)
-        .unified_diff()
-        .header("previous", "current")
-        .missing_newline_hint(false)
-        .to_string();
-
-    if diff.len() <= MAX_DIFF_BYTES {
-        return diff;
-    }
-
-    let budget = MAX_DIFF_BYTES.saturating_sub(DIFF_TRUNCATION_SUFFIX.len());
-    let mut cut = budget.min(diff.len());
-    while cut > 0 && !diff.is_char_boundary(cut) {
-        cut -= 1;
-    }
-
-    let mut truncated = String::with_capacity(cut + DIFF_TRUNCATION_SUFFIX.len());
-    truncated.push_str(&diff[..cut]);
-    truncated.push_str(DIFF_TRUNCATION_SUFFIX);
-    truncated
 }
 
 pub(crate) fn split_yaml_frontmatter(md: &str) -> Option<YamlFrontmatter<'_>> {
@@ -647,35 +613,5 @@ Body text.
             report.count(super::super::safety::RuleId::MdFrontmatterStripped),
             1
         );
-    }
-
-    #[test]
-    fn generates_unified_diff_capped_at_64kb() {
-        assert_eq!(unified_diff("same\nline\n", "same\nline\n"), "");
-
-        let small_diff = unified_diff("alpha\nbeta\n", "alpha\ngamma\n");
-        assert!(small_diff.contains("--- previous"));
-        assert!(small_diff.contains("+++ current"));
-        assert!(small_diff.contains("-beta"));
-        assert!(small_diff.contains("+gamma"));
-
-        // Large ASCII + multi-byte UTF-8 diff exceeding 64 KB.
-        let mut old_large = String::new();
-        let mut new_large = String::new();
-        for i in 0..2500 {
-            old_large.push_str(&format!("line {i:04} — 日本語テキスト🦀 old value\n"));
-            new_large.push_str(&format!("line {i:04} — 日本語テキスト🦀 new value\n"));
-        }
-
-        let capped = unified_diff(&old_large, &new_large);
-        assert!(!capped.is_empty());
-        assert!(
-            capped.len() <= MAX_DIFF_BYTES,
-            "diff byte length {} exceeded MAX_DIFF_BYTES {}",
-            capped.len(),
-            MAX_DIFF_BYTES
-        );
-        assert!(capped.contains("truncated"));
-        assert!(std::str::from_utf8(capped.as_bytes()).is_ok());
     }
 }

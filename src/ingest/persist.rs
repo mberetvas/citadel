@@ -11,12 +11,13 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
-use crate::ingest::normalize::{normalize_and_sanitize, unified_diff, NormalizedDocument};
+use crate::ingest::normalize::{normalize_and_sanitize, NormalizedDocument};
 use crate::ingest::safety::{
     diff_contains_disallowed_content, sanitize_covert_chars, SafetyLevel, SafetyPolicy,
     SafetyReport, SafetyStamp,
 };
 use crate::ingest::sections::{split_sections, SectionChunk};
+use crate::ingest::stored_diff::{unified_diff, DIFF_OMITTED};
 use crate::ingest::SourceKind;
 
 /// Summary metrics produced by syncing a single source.
@@ -159,9 +160,6 @@ fn rule_counts_json(report: &SafetyReport) -> Result<Option<String>> {
         .map(Some)
         .map_err(|err| VaultError::Other(format!("could not encode safety rule counts: {err}")))
 }
-
-/// What replaces a stored diff that would show content the current policy strips.
-pub(crate) const DIFF_OMITTED: &str = "[diff omitted: safety policy tightened]";
 
 fn sql_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)

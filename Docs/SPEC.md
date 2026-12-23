@@ -139,7 +139,9 @@ src/
     web/gaps.rs      # `citadel gaps`: links of active Pages that the vault has no Page for, classified
                      # by the Source's `WebScope`; reads through `read.rs`, never fetches
     local.rs         # Folder-walk driver: Local Markdown walker + frontmatter stripping
-    normalize.rs     # Noise stripping, SHA-256 hashing, unified diff generation
+    normalize.rs     # Noise stripping, SHA-256 hashing
+    stored_diff.rs   # The diff kept of a Page's last change: `unified_diff` writes it, `StoredDiff`
+                     # reads it for `changes`, `verify` and `impact`
     sections.rs      # pulldown-cmark heading splitter (H1-H3 breadcrumbs)
     safety/          # Content safety (section 4.5): `SafetyLevel` -> `SafetyPolicy`,
       mod.rs         # `sanitize_document` (the one seam for crawls, local Syncs, replay and
@@ -404,7 +406,7 @@ Accepted limits:
 5. **Symlinks stay inside the root** (`target_inside_root`, `src/ingest/local.rs`): every symlink, to a file or a directory, is resolved, and followed only when its target lies inside the canonical root. One that leaves the root is skipped with a `warn` line naming the Source and the link, never the target. A broken link is judged by the path it points to: outside the root it counts as leaving it, inside the root it is a failed page.
 6. **Pages stored through a link that leaves the root** (`PageIngestOutcome::Escaped`) are deleted on the next Sync, with or without `--prune`, with their sections, search rows and diff: the page at the link's own URI and every page under it, under every name the folder is reached by (up to 100,000 name steps, then a warning), also when the outside target no longer exists. The link must still be there. If you already removed it, run the Sync with `--prune`: without the link its pages are missing pages, which only become `stale`. Until a Sync runs, the content stays, so run `citadel sync --all` after upgrading from a version before 0.10.0.
 
-### 4.3 Normalization & Meaningful Diffing (`src/ingest/normalize.rs`)
+### 4.3 Normalization & Meaningful Diffing (`src/ingest/normalize.rs`, `src/ingest/stored_diff.rs`)
 To eliminate false-positive diffs (such as volatile `created:` / `updated:` / `crawled_at:` frontmatter timestamps):
 1. Strip YAML frontmatter volatile keys (`created`, `updated`, `date`, `crawled_at`, `fetched_at`, `last_modified`) before hashing.
 2. Normalize line endings (`\r\n` -> `\n`), trim trailing whitespace per line, and collapse 3+ blank lines to 2.

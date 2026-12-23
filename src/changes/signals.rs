@@ -7,14 +7,11 @@ use std::ops::Range;
 
 use pulldown_cmark::{Event, Parser, Tag as MdTag, TagEnd};
 use serde::Serialize;
-use similar::{capture_diff_slices, Algorithm, ChangeTag};
 
-use crate::ingest::normalize::{
-    append_heading_text, split_yaml_frontmatter, DIFF_TRUNCATION_SUFFIX,
-};
-use crate::ingest::persist::DIFF_OMITTED;
+use crate::ingest::normalize::{append_heading_text, split_yaml_frontmatter};
 use crate::ingest::safety::covert::is_covert_candidate;
 use crate::ingest::safety::PARSER_OPTIONS;
+use crate::ingest::stored_diff::{Extent, StoredDiff};
 
 const DEPRECATION_PHRASES: [&str; 14] = [
     "deprecated",
@@ -76,38 +73,28 @@ const MAX_EVIDENCE_CHARS: usize = 120;
 
 /// Read one stored diff against the current content of its Page.
 pub(crate) fn analyze(diff: &str, current: &str) -> Analysis {
-    if diff == DIFF_OMITTED {
+    let diff = StoredDiff::parse(diff);
+    if diff.extent() == Extent::Omitted {
         return Analysis {
             diff: DiffState::Omitted,
             ..Analysis::default()
         };
     }
-    let (body, truncated) = complete_lines(diff);
-    let hunks = hunks(body);
+    let change = diff.against(current);
     let lines: Vec<&str> = current.lines().collect();
-    let versions = (!truncated && (diff.is_empty() || !hunks.is_empty()))
-        .then(|| Versions::rebuild(&lines, &hunks))
-        .flatten();
 
-    let tagged = |tag: Tag| {
-        hunks
-            .iter()
-            .flat_map(|hunk| &hunk.lines)
-            .filter(move |(t, _)| *t == tag)
-            .map(|(_, line)| *line)
-    };
     let new = Document::parse(current);
     let mut old_names = BTreeSet::new();
     let mut old_headings = Vec::new();
     let mut removed_plain = Vec::new();
     // Each added line as stored, and as plain text.
     let mut added = Vec::new();
-    let state = match versions {
-        Some(versions) => {
-            let old = Document::parse(&versions.old);
-            removed_plain.extend(versions.removed.iter().map(|&i| old.plain_line(i)));
+    let state = match change.previous {
+        Some(previous) => {
+            let old = Document::parse(&previous.text);
+            removed_plain.extend(previous.removed.iter().map(|&i| old.plain_line(i)));
             added.extend(
-                versions
+                previous
                     .added
                     .iter()
                     .map(|&i| (lines[i], new.plain_line(i))),
@@ -118,19 +105,21 @@ pub(crate) fn analyze(diff: &str, current: &str) -> Analysis {
             DiffState::Complete
         }
         None => {
-            for line in tagged(Tag::Removed) {
+            for &line in &change.removed {
                 let alone = Document::alone(line);
                 old_headings.extend(atx_heading(line));
                 removed_plain.push(alone.plain.join(" "));
                 old_names.extend(alone.names);
             }
             added.extend(
-                tagged(Tag::Added).map(|line| (line, Document::alone(line).plain.join(" "))),
+                change
+                    .added
+                    .iter()
+                    .map(|&line| (line, Document::alone(line).plain.join(" "))),
             );
-            if truncated {
-                DiffState::Truncated
-            } else {
-                DiffState::Unmatched
+            match diff.extent() {
+                Extent::Cut => DiffState::Truncated,
+                _ => DiffState::Unmatched,
             }
         }
     };
@@ -158,8 +147,8 @@ pub(crate) fn analyze(diff: &str, current: &str) -> Analysis {
         .collect::<BTreeMap<_, _>>();
 
     Analysis {
-        lines_added: tagged(Tag::Added).count(),
-        lines_removed: tagged(Tag::Removed).count(),
+        lines_added: change.added.len(),
+        lines_removed: change.removed.len(),
         diff: state,
         signals: [
             signal(
@@ -201,141 +190,6 @@ fn signal(kind: SignalKind, total: usize, shown: impl Iterator<Item = String>) -
 /// The start of a name or heading that is too long to show whole.
 fn head(item: &str) -> String {
     item.chars().take(MAX_EVIDENCE_CHARS).collect()
-}
-
-/// The diff without the 64 KB marker and the line it cut in half: half an identifier
-/// would look like a removed one.
-fn complete_lines(diff: &str) -> (&str, bool) {
-    match diff.strip_suffix(DIFF_TRUNCATION_SUFFIX) {
-        Some(cut) => (cut.rsplit_once('\n').map_or("", |(whole, _)| whole), true),
-        None => (diff, false),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tag {
-    Context,
-    Added,
-    Removed,
-}
-
-struct Hunk<'a> {
-    /// Index in the current content of the hunk's first new-side line.
-    new_start: usize,
-    lines: Vec<(Tag, &'a str)>,
-}
-
-/// The hunks of a unified diff. Everything before the first `@@` is the file header;
-/// after it a line's first character is its tag, so `---x` is the removed line `--x`.
-fn hunks(diff: &str) -> Vec<Hunk<'_>> {
-    let mut hunks: Vec<Hunk<'_>> = Vec::new();
-    for line in diff.lines() {
-        if let Some(header) = line.strip_prefix("@@ ") {
-            hunks.push(Hunk {
-                new_start: new_start(header),
-                lines: Vec::new(),
-            });
-        } else if let Some(hunk) = hunks.last_mut() {
-            match line.split_at_checked(1) {
-                Some(("+", text)) => hunk.lines.push((Tag::Added, text)),
-                Some(("-", text)) => hunk.lines.push((Tag::Removed, text)),
-                Some((" ", text)) => hunk.lines.push((Tag::Context, text)),
-                _ => {}
-            }
-        }
-    }
-    for hunk in &mut hunks {
-        // Context precedes every change but one on the first line, and there the header
-        // cannot be taken at its word: `similar` can put a leading removal one line down.
-        if !matches!(hunk.lines.first(), Some((Tag::Context, _))) {
-            hunk.new_start = 0;
-        }
-        hunk.lines = settle(&hunk.lines);
-    }
-    hunks
-}
-
-/// Match the two sides of a hunk again, on lines without their newline. Stored content has
-/// no final newline, so the diff rewrites a last line that another one now follows. The
-/// cost is at most that of the diff the Sync made to store the hunk.
-fn settle<'a>(lines: &[(Tag, &'a str)]) -> Vec<(Tag, &'a str)> {
-    let side = |without: Tag| -> Vec<&'a str> {
-        lines
-            .iter()
-            .filter(|(tag, _)| *tag != without)
-            .map(|(_, line)| *line)
-            .collect()
-    };
-    let (old, new) = (side(Tag::Added), side(Tag::Removed));
-    capture_diff_slices(Algorithm::Myers, &old, &new)
-        .iter()
-        .flat_map(|op| op.iter_slices(&old, &new))
-        .flat_map(|(change, slice)| {
-            let tag = match change {
-                ChangeTag::Equal => Tag::Context,
-                ChangeTag::Delete => Tag::Removed,
-                ChangeTag::Insert => Tag::Added,
-            };
-            slice.iter().map(move |&line| (tag, line))
-        })
-        .collect()
-}
-
-/// The zero-based new-side line a `-a,b +c,d @@` header starts at. An empty range names
-/// line 0 here: with its context, only an empty Page leaves a hunk nothing on the new side.
-fn new_start(header: &str) -> usize {
-    header
-        .split(' ')
-        .find_map(|part| part.strip_prefix('+'))
-        .and_then(|range| range.split(',').next()?.parse::<usize>().ok())
-        .unwrap_or_default()
-        .saturating_sub(1)
-}
-
-/// The previous version of a Page and which lines the change touched.
-struct Versions {
-    old: String,
-    /// Line indices in `old`.
-    removed: Vec<usize>,
-    /// Line indices in the current content.
-    added: Vec<usize>,
-}
-
-impl Versions {
-    /// Apply `hunks` in reverse to the current lines; `None` when a context or added
-    /// line is not the current one.
-    fn rebuild(current: &[&str], hunks: &[Hunk<'_>]) -> Option<Self> {
-        let mut old: Vec<&str> = Vec::new();
-        let mut removed = Vec::new();
-        let mut added = Vec::new();
-        let mut at = 0;
-        for hunk in hunks {
-            old.extend_from_slice(current.get(at..hunk.new_start)?);
-            at = hunk.new_start;
-            for &(tag, line) in &hunk.lines {
-                if tag == Tag::Removed {
-                    removed.push(old.len());
-                    old.push(line);
-                    continue;
-                }
-                if current.get(at) != Some(&line) {
-                    return None;
-                }
-                if tag == Tag::Added {
-                    added.push(at);
-                } else {
-                    old.push(line);
-                }
-                at += 1;
-            }
-        }
-        old.extend_from_slice(current.get(at..)?);
-        Some(Self {
-            old: old.join("\n"),
-            removed,
-            added,
-        })
-    }
 }
 
 /// One version of a Page, read as a whole Markdown document.
@@ -976,7 +830,7 @@ fn window(text: &str, range: Range<usize>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::normalize::{unified_diff, MAX_DIFF_BYTES};
+    use crate::ingest::stored_diff::{unified_diff, DIFF_TRUNCATION_SUFFIX, MAX_DIFF_BYTES};
 
     fn analyze(old: &str, new: &str) -> Analysis {
         super::analyze(&unified_diff(old, new), new)
@@ -1732,9 +1586,9 @@ mod tests {
             let out = analyze(&old, &new);
 
             assert_eq!(out.diff, DiffState::Complete, "{old:?} {new:?}");
-            let current: Vec<&str> = new.lines().collect();
-            let rebuilt = Versions::rebuild(&current, &hunks(&unified_diff(&old, &new)));
-            assert_eq!(rebuilt.unwrap().old, old, "{old:?} {new:?}");
+            let diff = unified_diff(&old, &new);
+            let rebuilt = StoredDiff::parse(&diff).against(&new).previous;
+            assert_eq!(rebuilt.unwrap().text, old, "{old:?} {new:?}");
             assert_eq!(
                 (out.lines_added, out.lines_removed),
                 (

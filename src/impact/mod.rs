@@ -12,9 +12,8 @@ use url::Url;
 
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
-use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
-use crate::ingest::persist::DIFF_OMITTED;
 use crate::ingest::read_vault;
+use crate::ingest::stored_diff::{Extent, StoredDiff};
 
 /// What became of a cited Page, most urgent first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -316,11 +315,12 @@ fn match_pages(
         if page.verdict == Verdict::Changed {
             entry.changed_at = page.changed_at.clone();
             let diff: String = diff_of.query_row([page.id], |row| row.get(0))?;
-            if diff != DIFF_OMITTED {
-                let (added, removed) = count_lines(&diff);
+            let diff = StoredDiff::parse(&diff);
+            if diff.extent() != Extent::Omitted {
+                let (added, removed) = diff.line_counts();
                 entry.lines_added = Some(added);
                 entry.lines_removed = Some(removed);
-                entry.diff_truncated = diff.ends_with(DIFF_TRUNCATION_SUFFIX);
+                entry.diff_truncated = diff.extent() == Extent::Cut;
             }
         }
         affected.push(entry);
@@ -395,37 +395,6 @@ fn rank(page: &StoredPage, group: usize, cited: &[u8]) -> (bool, usize, u8, u8) 
     (page.verdict == Verdict::Gone, group, spelling, state)
 }
 
-/// Lines added and removed by a stored unified diff: those inside its hunks, less a line
-/// the diff repeats only because the content ends there.
-fn count_lines(diff: &str) -> (u64, u64) {
-    // Of a cut diff, what is left is read as if it ended there.
-    let diff = diff.strip_suffix(DIFF_TRUNCATION_SUFFIX).unwrap_or(diff);
-    let mut hunks: Vec<&str> = diff
-        .lines()
-        .skip_while(|line| !line.starts_with("@@"))
-        .collect();
-    // The block of `-` and `+` lines that ends the diff, led by the line before it.
-    let block = hunks
-        .iter()
-        .rposition(|line| !line.starts_with(['+', '-']))
-        .unwrap_or(0);
-    let last = hunks.split_off(block);
-    let marked = |lines: &[&str], mark| lines.iter().filter(|l| l.starts_with(mark)).count() as u64;
-    let added = marked(&hunks, '+') + marked(&last, '+');
-    let removed = marked(&hunks, '-') + marked(&last, '-');
-    // Stored content has no final newline, so lines appended or removed at its end make the
-    // diff remove the line that was or becomes last and add it again.
-    let texts = |mark| last.iter().filter_map(move |line| line.strip_prefix(mark));
-    let again = texts('-')
-        .next_back()
-        .is_some_and(|old| texts('+').any(|new| new == old))
-        || texts('+')
-            .next_back()
-            .is_some_and(|new| texts('-').any(|old| old == new));
-    let again = u64::from(again);
-    (added - again, removed - again)
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -433,6 +402,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::ingest::stored_diff::{DIFF_OMITTED, DIFF_TRUNCATION_SUFFIX};
 
     const RECENT: &str = "-1 day";
     const OLD: &str = "-60 days";
@@ -1212,38 +1182,6 @@ mod tests {
         f.page(1, "https://ex.com/a", "stale");
         f.cite("a.md", "https://ex.com/a");
         assert_eq!(f.run().summary.gone, 1);
-    }
-
-    #[test]
-    fn a_line_repeated_only_to_end_the_content_is_not_a_change() {
-        use crate::ingest::normalize::unified_diff;
-        // Old content, new content, lines added and removed. Stored content has no final
-        // newline.
-        for (old, new, counts) in [
-            ("a\nlast", "a\nlast\nmore", (1, 0)),
-            ("a\nlast\nmore", "a\nlast", (0, 1)),
-            ("a\nx", "a\ny", (1, 1)),
-            ("a\nb\nlast", "a\nc\nlast\nmore", (2, 1)),
-            ("a\nx", "a\nx\nx", (1, 0)),
-            // A moved line is one removed and one added, at the end too.
-            ("m\na\nb\nc\nd\ne", "a\nm\nb\nc\nd\ne", (1, 1)),
-            ("a\nb", "b\na", (1, 1)),
-        ] {
-            let diff = unified_diff(old, new);
-            assert_eq!(count_lines(&diff), counts, "{old:?} {new:?}: {diff}");
-        }
-        // Equal lines away from the end of the diff are two changes.
-        assert_eq!(count_lines("@@ -1 +1 @@\n-m\n+z\n+m\n c\n"), (2, 1));
-    }
-
-    #[test]
-    fn a_cut_diff_does_not_count_the_repeated_line() {
-        use crate::ingest::normalize::unified_diff;
-        let appended: String = (0..20_000).map(|i| format!("\nline {i}")).collect();
-        let diff = unified_diff("a\nlast", &format!("a\nlast{appended}"));
-        assert!(diff.ends_with(DIFF_TRUNCATION_SUFFIX));
-        let (added, removed) = count_lines(&diff);
-        assert!(added > 1000 && removed == 0, "{added} {removed}");
     }
 
     #[test]
