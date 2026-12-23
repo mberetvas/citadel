@@ -768,7 +768,7 @@ Running `citadel setup` in an interactive TTY launches a guided `cliclack` wizar
 
 ### Server & Security
 - Built with `axum`, serving static assets embedded at compile time via `rust-embed` (zero external CDN requests, works 100% offline).
-- `citadel ui` binds strictly to `127.0.0.1:<port>` (defaults to an ephemeral free port or `4317`, auto-opening `http://127.0.0.1:<port>` unless `--no-open`).
+- `citadel ui` binds strictly to `127.0.0.1:<port>` (defaults to an ephemeral free port or `4317`, auto-opening `http://127.0.0.1:<port>` unless `--no-open`). `SIGINT` and `SIGTERM` stop it cleanly, as they do `serve`.
 - `citadel serve` binds `127.0.0.1:4317` by default (`DEFAULT_SERVE_BIND`); `--bind` or `CITADEL_BIND` changes it. It has no authentication, so a non-loopback bind outside a container logs one warning at startup that the server is reachable from the network. In a container no warning is logged, because the published port is the control (section 8.1).
 - **Host and Origin guard** (`origin_host_guard`, `src/ui/mod.rs`): runs on every method and every route of `citadel ui` and `citadel serve` (UI assets, `/api/*`, `/mcp`), reads included, against cross-site requests and DNS rebinding. A refusal is `403` with a JSON `error` body.
   - Every `Host` header present must be loopback (`localhost`, `127.0.0.0/8` or `::1`, any port, no userinfo). The same rule applies to the request URI's authority when it has one: HTTP/2 (`:authority`), which the server also accepts in cleartext, and absolute-form HTTP/1.1 request lines. An absent `Host` passes.

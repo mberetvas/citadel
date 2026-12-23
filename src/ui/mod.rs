@@ -174,7 +174,7 @@ pub async fn run_ui_server(config: VaultConfig, port: Option<u16>, no_open: bool
     let cancel = CancellationToken::new();
     let signal_cancel = cancel.clone();
     let signal_task = tokio::spawn(async move {
-        shutdown_signal().await;
+        crate::daemon::wait_for_shutdown_signal().await;
         signal_cancel.cancel();
     });
     let res = run_ui_with_listener(config, listener, cancel.clone()).await;
@@ -220,12 +220,6 @@ async fn bind_loopback_listener(port: Option<u16>) -> Result<TcpListener> {
                 Err(err) => Err(err.into()),
             }
         }
-    }
-}
-
-async fn shutdown_signal() {
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        tracing::warn!(error = %err, "failed to listen for ctrl-c shutdown signal");
     }
 }
 
