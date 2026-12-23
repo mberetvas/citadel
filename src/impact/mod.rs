@@ -115,30 +115,35 @@ impl UrlKey {
     }
 
     /// The addresses a Page this URL cites may be stored at, best first: the URL itself,
-    /// without its query, then the other form of a Markdown twin (`X` for `X.md` or
-    /// `X/index.md`, else both of those). A Sync stores a twin at the HTML page's URL.
+    /// without its query, then the page a Markdown address belongs to and every Markdown
+    /// form of that page. A Sync stores a twin at the HTML page's URL.
     fn candidates(&self) -> Vec<Self> {
         let plain = Self {
             query: None,
             ..self.clone()
         };
-        let at = |path: Vec<u8>| Self {
-            path,
+        // A key path never ends in an index name, so what is left names the page.
+        // Of the endings that fit, the longest leaves the shortest rest.
+        let page = MARKDOWN_FORMS
+            .iter()
+            .filter_map(|form| plain.path.strip_suffix(form.as_bytes()))
+            .min_by_key(|page| page.len())
+            .unwrap_or(&plain.path);
+        let forms = [""].iter().chain(&MARKDOWN_FORMS).map(|form| Self {
+            path: [page, form.as_bytes()].concat(),
             ..plain.clone()
-        };
-        let twins = match plain.path.strip_suffix(b".md") {
-            Some(page) => vec![at(without_index(page).to_vec())],
-            None => vec![
-                at([&plain.path[..], b".md"].concat()),
-                at([&plain.path[..], b"/index.md"].concat()),
-            ],
-        };
+        });
         // Without a query the first two are the same address, which is harmless.
-        let mut candidates = vec![self.clone(), plain];
-        candidates.extend(twins);
-        candidates
+        [self.clone(), plain.clone()]
+            .into_iter()
+            .chain(forms)
+            .collect()
     }
 }
+
+/// What a page's path ends with in the addresses of its Markdown forms, in the order they
+/// are looked up.
+const MARKDOWN_FORMS: [&str; 4] = [".md", "/index.md", "/index.html.md", "/index.htm.md"];
 
 /// A path or query as the bytes it stands for, so that two spellings compare equal. An
 /// escape of a byte in `reserved` stays an escape, with upper-case digits: written out,
@@ -682,6 +687,44 @@ mod tests {
     }
 
     #[test]
+    fn every_address_of_a_document_finds_every_other() {
+        let endings = [
+            "/c",
+            "/c/",
+            "/c/index",
+            "/c/index.html",
+            "/c/index.htm",
+            "/c.md",
+            "/c/index.md",
+            "/c/index.html.md",
+            "/c/index.htm.md",
+        ];
+        for cited in endings {
+            for stored in endings {
+                // The only Page stored: it is found. Beside a Stale Page at the cited
+                // address, the live one speaks for the document.
+                for beside_stale in [false, true] {
+                    let f = Fixture::new();
+                    if beside_stale && cited != stored {
+                        f.page(1, &format!("https://ex.com{cited}"), "stale");
+                        f.page(1, &format!("https://ex.com{stored}"), "active");
+                    } else {
+                        f.page(1, &format!("https://ex.com{stored}"), "stale");
+                    }
+                    f.cite("a.md", &format!("https://ex.com{cited}"));
+                    let s = f.run().summary;
+                    let live = usize::from(beside_stale && cited != stored);
+                    assert_eq!(
+                        (s.not_in_vault, s.gone, s.current),
+                        (0, 1 - live, live),
+                        "cited {cited}, stored {stored}, beside a stale one: {beside_stale}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_url_is_looked_up_at_the_first_address_that_has_a_page() {
         // The URL cited, the Pages stored, and the one that answers.
         for (cited, stored, answers) in [
@@ -689,6 +732,14 @@ mod tests {
             ("/a?v=1", ["/a.md", "/a"], "/a"),
             ("/a.md", ["/a", "/a.md"], "/a.md"),
             ("/a", ["/a/index.md", "/a.md"], "/a.md"),
+            ("/a", ["/a/index.html.md", "/a/index.md"], "/a/index.md"),
+            (
+                "/a",
+                ["/a/index.htm.md", "/a/index.html.md"],
+                "/a/index.html.md",
+            ),
+            // The page before its other Markdown forms.
+            ("/a.md", ["/a/index.md", "/a"], "/a"),
         ] {
             let f = Fixture::new();
             for path in stored {

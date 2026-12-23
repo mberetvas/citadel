@@ -222,6 +222,11 @@ fn extract_urls(line: &str) -> Vec<&str> {
         // The punctuation trimmed here cannot start another URL, so the search goes on
         // after it: each byte of the line is looked at a bounded number of times.
         from = end;
+        // Cut at a `{`, it is a template such as `/{version}/guide`: what is left of it
+        // cites nothing.
+        if line[end..].starts_with('{') {
+            continue;
+        }
         urls.push(line[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']));
     }
     urls
@@ -311,6 +316,37 @@ mod tests {
     }
 
     #[test]
+    fn a_url_cut_at_a_brace_is_a_template_and_no_citation() {
+        for template in [
+            "https://ex.com/{version}/guide",
+            "https://ex.com/docs/${v}/x",
+            "https://ex.com/{{ v }}",
+            "https://ex.com/#{v}",
+            "https://{host}/guide",
+            "https://ex.com/a{}",
+        ] {
+            assert!(extract_urls(template).is_empty(), "{template}");
+        }
+        // The line goes on after a template.
+        assert_eq!(
+            extract_urls("https://ex.com/{v} https://ex.com/a"),
+            ["https://ex.com/a"]
+        );
+        for (line, url) in [
+            ("\\url{https://ex.com/a}", "https://ex.com/a"),
+            ("\\href{https://ex.com/a}{the guide}", "https://ex.com/a"),
+            ("[x](https://ex.com/a){.external}", "https://ex.com/a"),
+            ("https://ex.com/%s/:id/$v", "https://ex.com/%s/:id/$v"),
+            // `<` only ends a URL: a tag cannot be told from a placeholder.
+            ("https://ex.com/a</p>", "https://ex.com/a"),
+            ("https://ex.com/a<br>", "https://ex.com/a"),
+            ("https://ex.com/<version>", "https://ex.com/"),
+        ] {
+            assert_eq!(extract_urls(line), [url], "{line}");
+        }
+    }
+
+    #[test]
     fn a_url_inside_a_url_is_part_of_it() {
         let archived = "https://web.archive.org/web/2020/https://ex.com/a";
         assert_eq!(extract_urls(archived), [archived]);
@@ -343,8 +379,8 @@ mod tests {
     #[test]
     fn a_url_ends_at_whitespace_controls_and_delimiters() {
         for end in [
-            " ", "\t", "\u{a0}", "\u{3000}", "\u{1b}", "<", ">", "\"", "'", "`", "\\", "{", "}",
-            "|", "^",
+            " ", "\t", "\u{a0}", "\u{3000}", "\u{1b}", "<", ">", "\"", "'", "`", "\\", "}", "|",
+            "^",
         ] {
             assert_eq!(
                 extract_urls(&format!("https://ex.com/a{end}b")),

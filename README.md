@@ -325,9 +325,10 @@ Limits:
 - `--since` is one window for the whole run; it does not know when each file was written.
 - `.gitignore` is not read. Below `PATH`, hidden directories (except `.github`), `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__` and symlinks are skipped. So are binary files and files over 1 MiB, with a warning when `PATH` is that file. Add more with `--exclude`, a glob relative to `PATH` (`*` also matches `/`; a leading `./` is ignored and a trailing `/` matches directories only; a pattern with a leading or doubled `/`, or a `.` or `..` part, is an error). It does not apply to a file given as `PATH`.
 - A file or directory that cannot be read is a warning and does not fail `--check`.
-- A URL with no stored page of its own is looked up without its query, then as its Markdown twin or the page of that twin (`X` and `X.md` or `X/index.md`).
+- A URL with no stored page of its own is looked up without its query, then as another form of the same page: `X`, `X.md`, `X/index.md`, `X/index.html.md` or `X/index.htm.md`.
 - A page merged into another one (a query variant or Markdown twin) is judged by the live page. A stored page that a redirect replaced cannot be told from a removed one and is reported `gone`, as is a twin at another address. A query variant or twin that really vanished is judged by the live page.
 - A URL ends at whitespace, quotes and typographic marks such as `“ ” …`; write such characters percent-encoded if they belong to it.
+- A URL cut at `{`, such as `https://ex.com/{version}/guide`, is a template: it is left out, and not counted as "not in the vault". `<` only ends a URL, because a placeholder cannot be told from an HTML tag, so `https://ex.com/<version>` cites `https://ex.com/`.
 - A character and its percent-encoding are the same URL, except `/`, `?`, `#` and `%`, and in a query `&`, `=` and `+`. HTML entities are not decoded: `&amp;` in an attribute stays as written.
 - The vault keeps one change per page, so the change time and line counts are those of the most recent recorded change, not of everything that changed within the window.
 - Line counts of a diff cut at 64 KB may be too low and are shown as `12+`.
