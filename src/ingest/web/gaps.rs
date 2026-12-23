@@ -96,6 +96,61 @@ fn covering_keys(link: &Link) -> BTreeSet<String> {
         .collect()
 }
 
+/// The keys a stored Page covers: that of its URI, and those of the links to it as the
+/// converter writes them and [`page_links`] reads them back. The converter percent-decodes
+/// every `href` once, so `a%2Fb` is written `a/b`, and `h%23z` as `h` with a fragment. It
+/// writes an absolute `href` as decoded, and a root-relative one after parsing it. It adds no
+/// escape, only angle brackets, so an unbalanced `)` cuts the link short.
+fn page_keys(uri: &str) -> Vec<String> {
+    let decoded = decode_once(uri);
+    let parsed = Url::parse(&decoded).map(String::from).unwrap_or_default();
+    let linked = [decoded, parsed].into_iter().flat_map(|destination| {
+        // As fast_html2md chooses between the two forms of a destination.
+        let written = if destination
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ')
+        {
+            format!("[](<{destination}>)")
+        } else {
+            format!("[]({destination})")
+        };
+        page_links(uri, &written).into_iter().map(|link| link.url)
+    });
+    Url::parse(uri)
+        .into_iter()
+        .chain(linked)
+        .map(|url| coverage_key(&url))
+        .collect()
+}
+
+/// `text` percent-decoded once, as fast_html2md decodes an `href`: invalid UTF-8 becomes
+/// U+FFFD, and a `%` that starts no escape stays.
+fn decode_once(text: &str) -> String {
+    let mut pieces = text.split('%');
+    let mut out = pieces.next().unwrap_or_default().as_bytes().to_vec();
+    for piece in pieces {
+        match escaped_byte(piece) {
+            Some(byte) => {
+                out.push(byte);
+                out.extend_from_slice(&piece.as_bytes()[2..]);
+            }
+            None => {
+                out.push(b'%');
+                out.extend_from_slice(piece.as_bytes());
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The byte escaped at the start of `piece`, the text after a `%`.
+fn escaped_byte(piece: &str) -> Option<u8> {
+    piece
+        .get(..2)
+        .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+}
+
 /// The key under which URLs count as one Page: the host, port, path as [`page_path`] names
 /// it, and query. No scheme, credentials, fragment or empty query. So `http` equals `https`
 /// when the ports are equal: both use their own scheme's default port, or both name the same
@@ -134,11 +189,7 @@ fn normalize_escapes(text: &str) -> String {
     let mut pieces = text.split('%');
     let mut out = pieces.next().unwrap_or_default().to_string();
     for piece in pieces {
-        let byte = piece
-            .get(..2)
-            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        let Some(byte) = byte else {
+        let Some(byte) = escaped_byte(piece) else {
             out.push_str("%25");
             out.push_str(piece);
             continue;
@@ -638,12 +689,7 @@ fn stored_keys(
         },
         |(id, _)| *id,
         |batch| {
-            keys.extend(
-                batch
-                    .iter()
-                    .filter_map(|(_, uri)| Url::parse(uri).ok())
-                    .map(|url| coverage_key(&url)),
-            );
+            keys.extend(batch.iter().flat_map(|(_, uri)| page_keys(uri)));
         },
     )?;
     Ok(keys)
@@ -1771,5 +1817,134 @@ mod tests {
             "{:?}",
             gaps.missed
         );
+    }
+
+    /// The links of the Markdown a Sync makes of a web page at `page` with one link to `href`.
+    fn converted_links(page: &Url, href: &str) -> (String, Vec<Link>) {
+        use crate::ingest::safety::{sanitize_document, DocInput, DocKind};
+        let body =
+            format!(r#"<html><body><main><p><a href="{href}">t</a></p></main></body></html>"#);
+        let input = DocInput {
+            body: &body,
+            kind: DocKind::Html {
+                rendered: false,
+                base_url: page,
+            },
+            fallback_title: "t",
+        };
+        let doc = sanitize_document(
+            input,
+            &SafetyLevel::Medium.policy(),
+            &mut Default::default(),
+        )
+        .expect("convert");
+        let links = page_links(page.as_str(), &doc.content_md);
+        (doc.content_md, links)
+    }
+
+    #[test]
+    fn what_the_converter_writes_for_a_page_is_covered_by_that_page() {
+        let page = Url::parse("https://ex.com/docs/p").expect("url");
+        let targets = [
+            "a%2Fb",
+            "a%252Fb",
+            "a%2520b",
+            "a%25",
+            "100%",
+            "a%FF",
+            "caf%C3%A9",
+            "café",
+            "a%20b",
+            "a b",
+            "a%2Bb",
+            "a%23b",
+            "a%3Fb",
+            "a%28b%29",
+            "a(b)",
+            "a%5Bk%5D",
+            "a%22b",
+            "a%3Cb",
+            "a%3Eb",
+            "a%5Cb",
+            "a%60b",
+            "a%7Cb",
+            "a%7Eb",
+            "a?x=a%26b",
+            "a?x=%E2%9C%93",
+            "a?x=1&amp;y=2",
+            "a%2F..%2Fb",
+            "%2e%2e/a",
+        ];
+        let mut lost = Vec::new();
+        for target in targets {
+            for href in [
+                target.to_string(),
+                format!("/docs/{target}"),
+                format!("https://ex.com/docs/{target}"),
+                format!("//ex.com/docs/{target}"),
+            ] {
+                // The URI a crawl stores the link's target under.
+                let decoded = href.replace("&amp;", "&");
+                let uri = page.join(&decoded).expect("target").to_string();
+                let (md, links) = converted_links(&page, &href);
+                let stored: BTreeSet<String> = page_keys(&uri).into_iter().collect();
+                if !links
+                    .iter()
+                    .any(|link| !covering_keys(link).is_disjoint(&stored))
+                {
+                    lost.push((href, uri, md));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    #[test]
+    fn a_decoded_uri_can_hide_a_gap() {
+        let plain = web_source(500, &[], &[]);
+        // The documented limit: `h%23z` reads as `h` with a fragment.
+        let stored = stored_keys_of("https://ex.com/docs/h%23z");
+        let mut uncovered = HashSet::new();
+        let links = page_links("https://ex.com/docs/p", "[h](h) [n](n/o)");
+        collect_uncovered(&scope_of(&plain), &stored, 1, links, &mut uncovered);
+        let gaps = source_gaps(
+            &plain,
+            1,
+            Tally::of(&scope_of(&plain), &stored, uncovered),
+            10,
+        );
+        assert_eq!(gaps.totals.missed, 1);
+        assert_eq!(gaps.missed[0].url, "https://ex.com/docs/n/o");
+    }
+
+    fn stored_keys_of(uri: &str) -> HashSet<String> {
+        page_keys(uri).into_iter().collect()
+    }
+
+    #[test]
+    fn a_link_the_markdown_cuts_short_or_rewrites_is_covered_by_its_page() {
+        let page = Url::parse("https://ex.com/docs/p").expect("url");
+        for target in [
+            "a%29b",
+            "a)b",
+            "a%29",
+            "a(b)c)d",
+            "a%29%28",
+            "a%5C%29",
+            "a%26amp%3Bb",
+            "a%28b",
+        ] {
+            for href in [target.to_string(), format!("/docs/{target}")] {
+                let uri = page.join(&href).expect("target").to_string();
+                let (md, links) = converted_links(&page, &href);
+                let stored: BTreeSet<String> = page_keys(&uri).into_iter().collect();
+                assert!(
+                    links
+                        .iter()
+                        .all(|link| !covering_keys(link).is_disjoint(&stored)),
+                    "{href}: {md}"
+                );
+            }
+        }
     }
 }

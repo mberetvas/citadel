@@ -4908,6 +4908,47 @@ new MutationObserver(function () {{
             .await
         }
 
+        /// The converter percent-decodes every `href` once before it writes the link, while a
+        /// Page's URI keeps its escapes.
+        #[tokio::test]
+        async fn a_stored_page_covers_the_link_the_converter_writes_to_it() {
+            let paths = [
+                "/docs/@s%2Fpkg",
+                "/docs/Foo_%28bar%29",
+                "/docs/sp%2Bp",
+                "/docs/q?u=a%2Fb&w=1",
+                "/docs/q%3Fz",
+                "/docs/h%23z",
+                "/docs/a%28b%29",
+                "/docs/br%5Bk%5D",
+                "/docs/pk%2Fg",
+            ];
+            let state = FixtureState::default();
+            state.set_text("/robots.txt", StatusCode::OK, "User-agent: *\nAllow: /\n");
+            state.set_html(
+                "/docs/",
+                StatusCode::OK,
+                &html_page("Home", None, &paths, "Welcome."),
+            );
+            for path in paths {
+                let route = path.split('?').next().unwrap_or(path);
+                state.set_html(route, StatusCode::OK, &html_page(path, None, &[], path));
+            }
+            let site = add_unsynced_docs_source(&state, AddSourceParams::default()).await;
+            sync(&site, false).await;
+            site.server.abort();
+
+            let stored = active_uris(&site);
+            assert_eq!(stored.len(), 1 + paths.len(), "{stored:?}");
+            let report =
+                crate::ingest::web::gaps::coverage_gaps(&site.cfg, None, 50).expect("gaps");
+            assert_eq!(
+                report.sources[0].totals.missed, 0,
+                "{:?}",
+                report.sources[0].missed
+            );
+        }
+
         /// A twin's relative links are stored under the HTML page's URI, so `citadel gaps`
         /// has to read them from where the twin was.
         #[tokio::test]
