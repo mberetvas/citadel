@@ -122,3 +122,7 @@ _Avoid_: link check, broken links
 **Breaking signal**:
 A sign that a Page's last recorded change is likely to break something: a removed code name, a removed heading or a new deprecation notice. A rule of thumb, never proof.
 _Avoid_: breaking change (the thing itself, which Citadel cannot know)
+
+**Quote verdict**:
+What the vault says about one quote of an answer: `verified` (in an active Page), `outdated` (only in a Stale or Error page), `removed` (only in a Page's previous version, before its last recorded change) or `missing`.
+_Avoid_: confidence, score

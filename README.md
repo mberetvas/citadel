@@ -300,6 +300,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
 | `citadel gaps [NAME] [--limit N] [--json]` | Report what web Sources' active pages link to and the vault lacks. Reads only; see [Coverage gaps](#coverage-gaps). |
 | `citadel changes [--source NAME]... [--since DUR] [--breaking] [--limit N] [--json]` | Rank the recorded Page changes by whether they are likely breaking: removed code names, removed headings and new deprecation notices. Reads only the vault (default 50 changes). [Example and limits](#what-changed-and-does-it-matter). |
+| `citadel verify <FILE\|-> [--source NAME]... [--min-words N] [--json]` | Check that the quotes in an answer are in the vault: `verified`, `outdated` (only in a stale or error page), `removed` (deleted by the page's last change) or `missing`. Exits 1 unless every checked quote is `verified`. See [Checking quotes](#checking-quotes). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
 | `citadel pack build "<TERMS>" [--source NAME]... [--max-words N] [--output FILE] [--force]` | Write the best-matching Sections as one Markdown file with a manifest (default 3000 words). |
@@ -410,6 +411,17 @@ Read "likely" as a guess:
 - A 2 MB Page with 100,000 names takes roughly 50 to 100 times its size in memory.
 
 The [specification](Docs/SPEC.md#ranked-changes-changes) has the exact rules and limits.
+
+### Checking quotes
+
+```bash
+$ citadel verify answer.md
+verified  "the default port is 4317 unless you pass --bind"  notes guide.md (active, changed 2026-12-01T09:30:00Z)
+missing   "the daemon refreshes every Source once an hour"
+2 checked: 1 verified, 0 outdated, 0 removed, 1 missing; 0 skipped
+```
+
+A quote is a block quote (also `<blockquote>`), or a `"…"` or `“…”` span in prose or HTML text (other quote marks are not checked), of at least 4 words with a letter or a digit (`--min-words`). Matching is by whole words. Markdown syntax, the page's HTML tags, spacing, case, the style of quote marks, and whether a dash is en or em make no difference; a hyphen is not a dash. Punctuation is ignored only at the ends of a quote, and `...` skips text where it stands alone or starts or ends a word (not in code such as `a[...]`). The parts around it may be single words anywhere later on the same page, so a quote made of short parts proves little. So `50%` is not `50`, and a true paraphrase in quote marks is `missing`. A quote is also found when the page has it exactly as typed, for example `Set __name__ to main` without the page's backticks; the report then shows it as typed, but a reader of the rendered answer can see something else (`2**3**2` as 232, `&lt;` as `<`, a comment not at all). `removed` sees only each page's last recorded change (at most 64 KB of it). The answer is at most 1 MiB. Nothing is written or fetched.
 
 ### Update checks
 

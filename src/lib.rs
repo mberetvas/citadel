@@ -17,6 +17,7 @@ pub mod skill;
 pub mod sources;
 pub mod ui;
 pub mod update;
+pub mod verify;
 
 use std::io::IsTerminal;
 

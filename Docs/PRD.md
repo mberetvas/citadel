@@ -95,6 +95,7 @@ Data and software engineers rely heavily on external documentation (APIs, framew
 | **FR-4.10** | **Doc impact (`citadel impact`):** List the local files that cite a stored page which is gone, failing or recently changed, offline and read-only, with an exit status usable as a check. | Should |
 | **FR-4.11** | **Context packs (`citadel pack`):** Export the Sections matching a search, within a word budget, as one file that can be committed to a repository, checked later against the vault and rebuilt. Read-only on the vault. | Could |
 | **FR-4.12** | **Ranked changes (`citadel changes`):** List recorded Page changes with those likely to break something (removed code names or headings, new deprecation notices) first, from the vault alone and without writing to it. | Should |
+| **FR-4.13** | **Quote verification (`citadel verify`):** Check that the quotes in an answer are in the vault, and tell a quote that was never there from one a page no longer says. | Should |
 
 ### 4.5 Lightweight Management UI
 | ID | Requirement | Priority |
