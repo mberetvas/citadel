@@ -178,6 +178,19 @@ mod tests {
     fn nothing_to_add_prints_only_the_counts_and_json_ends_with_a_newline() {
         let report = Report::default();
         assert_eq!(text(&report, false), "0 likely breaking, 0 routine\n");
+        let one_each = Report {
+            changes: Vec::new(),
+            summary: Summary {
+                incomplete: 1,
+                omitted: 1,
+                ..Summary::default()
+            },
+        };
+        assert_eq!(
+            text(&one_each, false),
+            "0 likely breaking, 0 routine\n\
+             1 with an incomplete diff, may miss signals\n1 left out by --limit\n"
+        );
         let json = text(&report, true);
         assert!(json.starts_with("{\n") && json.ends_with("}\n"), "{json}");
     }

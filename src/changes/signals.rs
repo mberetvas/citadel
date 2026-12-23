@@ -1499,9 +1499,10 @@ mod tests {
 
     #[test]
     fn evidence_lines_and_headings_are_trimmed() {
-        assert_eq!(deprecations("x\n", "  - deprecated\n"), ["- deprecated"]);
+        assert_eq!(deprecations("x\n", "  - deprecated  \n"), ["- deprecated"]);
         assert_eq!(headings("## Gone <i></i>\n\nx\n", "x\n"), ["Gone"]);
         assert_eq!(headings("##\n\nx\n", "x\n"), NONE);
+        assert_eq!(headings("# &nbsp;\n\nx\n", "x\n"), NONE);
     }
 
     #[test]
@@ -1999,6 +2000,16 @@ mod tests {
         let across = format!("{} was removed {}\n", "é".repeat(114), "ü".repeat(200));
         let found = deprecations("x\n", &across);
         assert!(found[0].contains(" was removed "), "{found:?}");
+        // One that ends where the cut would be.
+        let last = format!("{} was removed {}\n", "é".repeat(108), "ü".repeat(50));
+        let found = deprecations("x\n", &last);
+        let kept = format!("…{} was removed {}", "é".repeat(56), "ü".repeat(50));
+        assert_eq!(found, [kept]);
+        // A longer line whose plain text just fits is not cut.
+        let plain = format!("was removed {}", "é".repeat(108));
+        assert_eq!(plain.chars().count(), 120);
+        let marked = format!("{}\n", plain.replace("was removed", "<b>was removed</b>"));
+        assert_eq!(deprecations("x\n", &marked), [plain]);
         // Names and headings keep their start.
         let long = "é".repeat(200);
         let out = analyze(&format!("# {long}\n\n`a_{long}`\n"), "gone\n");

@@ -2315,6 +2315,23 @@ mod changes_cli_tests {
     }
 
     #[test]
+    fn changes_since_leaves_out_what_is_older() {
+        let (vault, _docs) = changed_vault();
+        let conn = rusqlite::Connection::open(VaultConfig::new(vault.path()).db_path())
+            .expect("open vault");
+        conn.execute(
+            "UPDATE page_revisions
+             SET changed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 hours')",
+            [],
+        )
+        .expect("age the change");
+        for (since, shown) in [("1h", false), ("3h", true)] {
+            let out = run_args(vault.path(), &["changes", "--since", since]).expect(since);
+            assert_eq!(out.contains("a.md"), shown, "{since}: {out}");
+        }
+    }
+
+    #[test]
     fn changes_prints_fifty_unless_told_otherwise() {
         let cli = Cli::try_parse_from(["citadel", "changes"]).expect("parse");
         assert!(matches!(cli.command, Commands::Changes { limit: 50, .. }));

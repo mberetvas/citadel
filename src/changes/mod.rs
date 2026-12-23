@@ -460,11 +460,13 @@ mod tests {
         assert!(report(&vault.config, &unknown).is_err());
         vault.source("docs", &[("a.md", FLAG, NO_FLAG)]).await;
         assert!(report(&vault.config, &unknown).is_err());
-        let zero = ChangesQuery {
-            since_secs: Some(0),
-            ..all()
-        };
-        assert!(report(&vault.config, &zero).is_err());
+        for (secs, valid) in [(-1, false), (0, false), (1, true)] {
+            let since = ChangesQuery {
+                since_secs: Some(secs),
+                ..all()
+            };
+            assert_eq!(report(&vault.config, &since).is_ok(), valid, "{secs}");
+        }
     }
 
     #[test]
