@@ -1,4 +1,5 @@
 pub mod escape;
+mod impact;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -623,12 +624,7 @@ fn dispatch_command<W: Write>(
         } => {
             let since_secs = parse_duration_secs(&since)?;
             let report = crate::impact::impact(&config, &path, since_secs, &exclude)?;
-            if json {
-                serde_json::to_writer_pretty(&mut *out, &report)?;
-                writeln!(out)?;
-            } else {
-                report.write_text(out)?;
-            }
+            impact::write_report(out, &report, json)?;
             if check && !report.pages.is_empty() {
                 return Err(SilentExit.into());
             }

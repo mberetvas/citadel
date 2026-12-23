@@ -144,6 +144,7 @@ src/
     scan.rs          # The file walk and URL extraction
   cli/
     mod.rs           # clap commands and their output
+    impact.rs        # Text and JSON output of `citadel impact`
     escape.rs        # Terminal escaping of remote text (controls, ESC, covert Unicode)
   mcp/
     mod.rs           # stdio JSON-RPC server + `query` and `manage` tool handlers
