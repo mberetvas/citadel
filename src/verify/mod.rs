@@ -9,7 +9,7 @@ use std::ops::Range;
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 
-use self::text::{extract_quotes, normalize, plain_text, Quote};
+use self::text::{extract_quotes, normalize, plain_text, written_text, Quote};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
@@ -291,7 +291,8 @@ impl Found {
     }
 }
 
-/// The words of stored Markdown: without its syntax and tags, with its tags, and as written.
+/// The words of stored Markdown: without its syntax and tags, with its tags, and as written
+/// (without comments).
 struct Readings<'a> {
     plain: Vec<String>,
     /// Only a quote that `plain` did not have needs these two.
@@ -304,7 +305,7 @@ impl<'a> Readings<'a> {
         Self {
             plain: words(&plain_text(markdown, false)),
             tagged: LazyCell::new(Box::new(move || words(&plain_text(markdown, true)))),
-            written: LazyCell::new(Box::new(move || words(markdown))),
+            written: LazyCell::new(Box::new(move || words(&written_text(markdown)))),
         }
     }
 }
@@ -1664,6 +1665,177 @@ mod tests {
             }
         }
         wrong
+    }
+
+    /// The findings of the review that stopped the first reading of HTML blocks: what the
+    /// Page says, a quote, and whether the Page says that.
+    #[test]
+    fn html_blocks_say_what_their_reader_sees() {
+        let ticks = "<table>\n<tr><td><code>`</code></td><td>a **grave** accent here</td></tr>\n\
+                     <tr><td><code>`</code></td></tr></table>";
+        let wrong = misjudged(&[
+            // Code keeps what is shaped like a tag or a comment.
+            (
+                "<Note>\nRun `rm <path>` now please ok\n</Note>",
+                "Run rm now please ok",
+                false,
+            ),
+            (
+                "<Note>\nRun `rm <path>` now please ok\n</Note>",
+                "Run `rm <path>` now please ok",
+                true,
+            ),
+            (
+                "<Note>\nUse `Vec<String>` for **all** names\n</Note>",
+                "Use `Vec<String>` for all names",
+                true,
+            ),
+            (
+                "<Note>\nWrite `<!-- x -->` or `a<br>b` there\n</Note>",
+                "Write `<!-- x -->` or `a<br>b` there",
+                true,
+            ),
+            (
+                "<Note>\nWrite `<!-- x -->` or `a<br>b` there\n</Note>",
+                "Write or a b there",
+                false,
+            ),
+            // Emphasis and links next to a tag, and across one.
+            (
+                "<p>_The port is always fixed_</p>",
+                "The port is always fixed",
+                true,
+            ),
+            (
+                "<table><tr><td>**The default port is:**</td><td>4317</td></tr></table>",
+                "The default port is: 4317",
+                true,
+            ),
+            (
+                "<p>[**The** <kbd>port</kbd>](u) is always fixed</p>",
+                "The port is always fixed",
+                true,
+            ),
+            // No character is special.
+            (
+                "<div>\nThe icon \u{f0000} opens \u{f0001} the menu\n</div>",
+                "The icon \u{f0000} opens \u{f0001} the menu",
+                true,
+            ),
+            (
+                "<div>\nThe icon \u{f0000} opens \u{f0001} the menu\n</div>",
+                "The icon opens the menu",
+                false,
+            ),
+            // A literal element that closes itself, or is not closed, encloses nothing.
+            (
+                "<div>\n<Script src=\"x\" />\nThe **port** is always fixed\n</div>",
+                "The port is always fixed",
+                true,
+            ),
+            (
+                "<div>\n<Code />\nThe **port** is always fixed\n</div>",
+                "The port is always fixed",
+                true,
+            ),
+            (
+                "<div>\n<code>\nThe **port** is always fixed\n</div>",
+                "The port is always fixed",
+                true,
+            ),
+            // One that is closed holds text: also a backtick, or a backslash at its end.
+            (
+                "<div><pre>\n# a **b** &lt;c&gt;\n- [d](e) <i>f</i>\n</pre></div>",
+                "`# a **b** <c> - [d](e) f`",
+                true,
+            ),
+            (ticks, "a grave accent here", true),
+            (
+                "<p><code>C:\\</code> is **the** system drive</p>",
+                "is the system drive",
+                true,
+            ),
+            // Autolinks are links.
+            (
+                "<div>\nSee <https://example.com/a> for more\n</div>",
+                "See https://example.com/a for more",
+                true,
+            ),
+            // What never ends is text, and what follows is read as ever.
+            (
+                "<div>\n<!-- the <b>port</b> is always **fixed**\n</div>",
+                "the port is always fixed",
+                true,
+            ),
+            (
+                "<div>\nif a <b then the **port** is fixed\n</div>",
+                "then the port is fixed",
+                true,
+            ),
+            // A processing instruction ends at `?>`.
+            (
+                "<div>\nHello <?php echo $a->b; ?> dear reader there\n</div>",
+                "Hello dear reader there",
+                true,
+            ),
+            (
+                "<?php echo $a->b; ?> the port is fixed",
+                "b; ?> the port is fixed",
+                false,
+            ),
+        ]);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn an_html_block_keeps_its_block_structure_and_hides_its_comments() {
+        let wrong = misjudged(&[
+            // Lists, fences and headings, however far they are indented.
+            ("<Note>\n      - The **port** is fixed\n      - Never change it\n</Note>", "The port is fixed Never change it", true),
+            ("<Tab>\n    ```sh\n    rm <path> now please\n    ```\n    The **port** is fixed\n</Tab>", "rm now please The port", false),
+            ("<Tab>\n    ```sh\n    rm <path> now please\n    ```\n    The **port** is fixed\n</Tab>", "`rm <path> now please` The port is fixed", true),
+            // A blank line in a fence does not end the block, nor swap code and prose.
+            ("<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is fixed.", "rm now please", false),
+            ("<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is always fixed.", "The port is always fixed.", true),
+            ("<Tab>\n~~~~\nmake\n\n~~~\nrm <path> now please\n~~~~\n</Tab>", "`rm <path> now please`", true),
+            // A tag over several lines is one tag, whatever its lines start with.
+            ("<div>\n<Card\n  title=\"x\"\n>The **port** is fixed</Card>\n</div>", "The port is fixed", true),
+            // A comment is hidden whole, lists and blank lines in it included.
+            ("<div>\n<!-- to do:\n- say the port is fixed\n-->\n</div>", "say the port is fixed", false),
+            ("<!-- to do:\n\n- say the port is fixed\n\n# for now\n-->", "say the port is fixed", false),
+            // Emphasis does not reach from one cell into the next.
+            ("<table><tr><td>the area a*b in feet</td><td>c*d</td></tr></table>", "the area ab in feet", false),
+            // A link whose definition stands elsewhere on the Page.
+            ("<Note>\nRead [the **full** guide][g] before you go\n</Note>\n\n[g]: https://e.example/g", "Read the full guide before you go", true),
+            // A tag after a list marker starts no block that is left unread.
+            ("<ul>\n- <p>The **port** is always fixed</p>\n</ul>", "The port is always fixed", true),
+        ]);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn an_answer_in_html_is_read_like_a_page_in_html() {
+        let (_dir, config) = vault(&[("alpha", "u", "active", "Run `rm <path>` now please ok")]);
+        for (answer, verdict) in [
+            (
+                "<Note>\nIt says \"Run `rm <path>` now please ok\".\n</Note>",
+                Verdict::Verified,
+            ),
+            (
+                "<Note>\nIt says \"Run `rm <file>` now please ok\".\n</Note>",
+                Verdict::Missing,
+            ),
+            (
+                "<blockquote>**Run** `rm <path>` now please ok</blockquote>",
+                Verdict::Verified,
+            ),
+        ] {
+            assert_eq!(
+                check(&config, answer).quotes[0].verdict,
+                verdict,
+                "{answer}"
+            );
+        }
     }
 
     #[test]
