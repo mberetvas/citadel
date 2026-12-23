@@ -1,4 +1,5 @@
 pub mod escape;
+mod impact;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -153,6 +154,32 @@ pub enum Commands {
         /// Level to sanitize at (default high, to show everything strippable).
         #[arg(long, value_enum, value_name = "LEVEL", default_value_t = SafetyLevelArg::High)]
         safety_level: SafetyLevelArg,
+    },
+
+    /// List the local files that cite documentation Pages that changed, failed or vanished.
+    Impact {
+        /// File or directory to scan.
+        #[arg(value_name = "PATH", default_value = ".")]
+        path: PathBuf,
+
+        /// How far back a recorded change counts (e.g. 7d, 24h); gone and failing Pages
+        /// are reported whatever their age.
+        #[arg(long, value_name = "DURATION", default_value = "30d")]
+        since: String,
+
+        /// Glob of paths relative to PATH to skip (repeatable); `*` also matches `/`, a
+        /// leading `./` is ignored and a trailing `/` matches directories only. A leading or
+        /// doubled `/` and a `.` or `..` part are errors.
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
+
+        /// Exit with status 1 when a cited Page is gone, failing or changed.
+        #[arg(long)]
+        check: bool,
+
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// List configured sources and health metrics.
@@ -483,6 +510,7 @@ fn checks_for_update(command: &Commands) -> bool {
             | Commands::Ui { .. }
             | Commands::Daemon { .. }
             | Commands::Doctor { .. }
+            | Commands::Impact { json: true, .. }
             | Commands::List { json: true, .. }
             | Commands::Show { json: true, .. }
             | Commands::Gaps { json: true, .. }
@@ -604,6 +632,21 @@ fn dispatch_command<W: Write>(
                     out,
                 )
             }
+        }
+        Commands::Impact {
+            path,
+            since,
+            exclude,
+            check,
+            json,
+        } => {
+            let since_secs = parse_duration_secs(&since)?;
+            let report = crate::impact::impact(&config, &path, since_secs, &exclude)?;
+            impact::write_report(out, &report, json)?;
+            if check && !report.pages.is_empty() {
+                return Err(SilentExit.into());
+            }
+            Ok(())
         }
         Commands::List { json, totals } => {
             if totals {
@@ -2807,6 +2850,24 @@ mod safety_cli_tests {
         }
         let cli = Cli::try_parse_from(["citadel", "list"]).expect("parse");
         assert!(checks_for_update(&cli.command));
+    }
+
+    #[test]
+    fn impact_json_skips_the_update_check() {
+        let json = Cli::try_parse_from(["citadel", "impact", "--json"]).expect("parse");
+        assert!(!checks_for_update(&json.command));
+        let text = Cli::try_parse_from(["citadel", "impact"]).expect("parse");
+        assert!(checks_for_update(&text.command));
+        let Commands::Impact { since, path, .. } = text.command else {
+            panic!("impact");
+        };
+        assert_eq!((since.as_str(), path.as_os_str()), ("30d", ".".as_ref()));
+        let two = Cli::try_parse_from(["citadel", "impact", "--exclude", "a", "--exclude", "b"])
+            .expect("parse");
+        let Commands::Impact { exclude, .. } = two.command else {
+            panic!("impact");
+        };
+        assert_eq!(exclude, ["a", "b"]);
     }
 
     #[test]

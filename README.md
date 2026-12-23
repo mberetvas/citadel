@@ -296,6 +296,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel inspect <FILE\|-> [--as html\|md] [--safety-level L]` | Dry-run the sanitizer on a local file or stdin (default level `high`) and print each snippet a rule would strip. Writes and fetches nothing. |
 | `citadel list [--json] [--totals]` | List configured sources, page counts, health status, safety level (`SAFETY`), pages with stripped content (`STRIPS`), and the storage size of each source (`SIZE` column, an estimate in B/KB/MB/GB), with a total line under the table: `Sources: 412.0 MB · database file: 530.4 MB`. `--json` adds `size_bytes` per source; `--totals` prints only the total line (`--totals --json`: `sources_bytes`, `database_file_bytes`). |
 | `citadel show <NAME> [--json]` | Inspect source details, safety level (pages pending re-sanitization, pages with strips), size breakdown (page text, sections, search index, last changes), recent sync runs, and stale/error pages. |
+| `citadel impact [PATH] [--since D] [--exclude GLOB]... [--check] [--json]` | List the files at or under `PATH` (default `.`) that cite a documentation page which is gone, failing or changed (see [Doc impact](#doc-impact)). |
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
 | `citadel gaps [NAME] [--limit N] [--json]` | Report what web Sources' active pages link to and the vault lacks. Reads only; see [Coverage gaps](#coverage-gaps). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
@@ -346,6 +347,28 @@ docs: 2 pages stored (max_pages 2)
 - `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
 - Only links in the stored text are seen. Converting a web page removes navigation, footers, sidebars (`<aside>`, role complementary) and dialogs, so a page linked only from there can be missed.
 - The vault does not record what a relative link was relative to. A reported URL that came from one may not exist (a Markdown twin in another directory, or a `<base href>`), another Sync does not clear it, and a real gap can stay hidden when another reading of the link matches a stored page.
+
+### Doc impact
+
+`citadel impact` reads the `http(s)://` URLs in your files and looks each one up among the vault's stored pages. It reports pages that are `gone` (stale), `failing` (last fetch failed) or `changed` (a change recorded within `--since`, default `30d`), with the `file:line` places that cite them. It only reads the vault and your files: no page is fetched, so run `citadel sync` first for fresh results. With `--check` it exits 1 when a page is affected, for example in a scheduled CI job that keeps its vault between runs (a new vault has no history, so nothing is `changed` there):
+
+```bash
+citadel sync --all
+citadel impact . --since 7d --check
+```
+
+Limits:
+
+- `--since` is one window for the whole run; it does not know when each file was written.
+- `.gitignore` is not read. Below `PATH`, hidden directories (except `.github`), `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__` and symlinks are skipped. So are binary files and files over 1 MiB, with a warning when `PATH` is that file. Add more with `--exclude`, a glob relative to `PATH` (`*` also matches `/`; a leading `./` is ignored and a trailing `/` matches directories only; a pattern with a leading or doubled `/`, or a `.` or `..` part, is an error). It does not apply to a file given as `PATH`.
+- A file or directory that cannot be read is a warning and does not fail `--check`.
+- Two addresses name one document when their paths are equal once trailing `/`, the index names `index`, `index.html` and `index.htm`, and `.md` are stripped until nothing changes. A URL with a query falls back to the pages without it.
+- A page merged into another one (a query variant or Markdown twin) is judged by the live page. A stored page that a redirect replaced cannot be told from a removed one and is reported `gone`, as is a twin at another address. A query variant or twin that really vanished is judged by the live page.
+- A URL ends at whitespace, quotes and typographic marks such as `“ ” …`; write such characters percent-encoded if they belong to it. Punctuation and `*` at its end are left out, and `_` only where one opens before it (`_https://ex.com/a_`), so `__main__` is kept; `_` around a longer phrase therefore stays on the URL. `<…>` delimits a URL exactly, brackets and punctuation included, as long as no white space, quote or other `<` comes before the `>`.
+- A URL cut at `{`, such as `https://ex.com/{version}/guide`, is a template: it is left out, and not counted as "not in the vault". `<` only ends a URL, because a placeholder cannot be told from an HTML tag, so `https://ex.com/<version>` cites `https://ex.com/`.
+- A character and its percent-encoding are the same URL, except `/`, `?`, `#` and `%`, and in a query `&`, `=` and `+`. HTML entities are not decoded: `&amp;` in an attribute stays as written.
+- The vault keeps one change per page, so the change time and line counts are those of the most recent recorded change, not of everything that changed within the window.
+- Line counts of a diff cut at 64 KB may be too low and are shown as `12+`.
 
 ### Update checks
 

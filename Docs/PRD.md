@@ -92,6 +92,7 @@ Data and software engineers rely heavily on external documentation (APIs, framew
 | **FR-4.7** | **Self-update (`citadel update`):** Upgrade **Citadel** to the latest release via a single CLI command, verifying release integrity before replacing the binary (and showing clear upgrade instructions when running inside an OCI container). | Must |
 | **FR-4.8** | **Automatic update awareness:** Automatically check in the background (with local caching) whether a newer version of **Citadel** is available and surface a non-intrusive notice in interactive CLI sessions—never blocking startup, failing silently when offline, never polluting `citadel mcp` `stdio` or machine-readable output, and supporting an opt-out. | Must |
 | **FR-4.9** | **Coverage gaps (`citadel gaps`):** Report what a web source's active pages link to and no stored page is at, separating what the source's scope would store from what it keeps out, and suggest what to do, offline and without changing anything. Only links in the stored text are seen, and a source without active pages is reported as not checked. | Should |
+| **FR-4.10** | **Doc impact (`citadel impact`):** List the local files that cite a stored page which is gone, failing or recently changed, offline and read-only, with an exit status usable as a check. | Should |
 
 ### 4.5 Lightweight Management UI
 | ID | Requirement | Priority |

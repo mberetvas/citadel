@@ -141,8 +141,12 @@ src/
       html.rs        # (`lol_html`) and Stage B Markdown pass (`pulldown-cmark`)
       markdown.rs
       stamp.rs       # `SafetyStamp`: a Page's applied levels vs its Source (pending, replayable)
+  impact/            # `citadel impact`: which local files cite Pages that changed, failed or vanished
+    mod.rs           # URL-to-Page matching, verdicts and the report (reads through `ingest::read`)
+    scan.rs          # The file walk and URL extraction
   cli/
     mod.rs           # clap commands and their output
+    impact.rs        # Text and JSON output of `citadel impact`
     escape.rs        # Terminal escaping of remote text (controls, ESC, covert Unicode)
   mcp/
     mod.rs           # stdio JSON-RPC server + `query` and `manage` tool handlers
@@ -556,6 +560,9 @@ citadel
   inspect <file|-> [--as html|md] [--safety-level <level>]  # dry run, no vault (default high)
   list [--json] [--totals]        # sources table with SIZE column and a total line; --totals: total line only
   show <name> [--json]            # source details, size breakdown, sync history, stale/error pages
+  impact [<path>] [--since <duration>] [--exclude <glob>...] [--check] [--json]
+                                  # files citing Pages that are gone, failing or changed
+                                  # (default: ".", 30d); --check exits 1 if any
   sync [<name>] [--all] [--prune] # manual sync; --all reports every source, exits 1 if any failed
   gaps [<name>] [--limit <n>] [--json]   # linked pages the vault lacks, per web Source; read-only
   rm <name> [--yes]               # remove source and cascade stored pages
@@ -601,6 +608,16 @@ citadel
 - `active_pages` is the number of `active` Pages read (0 when `error` is set); the text header gives it when it differs from the stored count. A Source with none had nothing checked: text prints "no active pages to check" in place of "no gaps", and the hint is `citadel sync <name>`.
 - `--json`: `{"sources":[{name, pages, active_pages, max_pages, error, missed:[{url, linked_from}], out_of_scope:[{prefix, urls, linked_from}], external:[{host, urls, linked_from}], totals:{missed, out_of_scope, external}, hint}]}`.
 - Pages are read in batches, each under the read timeout; parsing runs outside it. The Source's own URLs are read again after its content, so a Page its Sync stored meanwhile is not reported. The report is not one snapshot: a run during a Sync can mix old and new Page text, a Page removed during the run can still count as stored, and Pages another Source stores meanwhile are not seen. Known causes that keep a URL `missed` whatever is synced include: it redirects, it is a Markdown twin a page declares at another address, or it is a canonical duplicate (and no Page is stored at the URL without its query). Among others, it also stays for a URL the crawl never finds (linked only from Markdown, or with a file ending it does not follow) until `sitemap.xml` or `llms.txt` lists it. Only links in the stored text are seen. Converting a web page removes navigation, footers, sidebars (`<aside>`, role complementary) and dialogs, so a page linked only from there can be missed.
+
+### Doc impact (`citadel impact`)
+`src/impact/` joins the URLs cited in local files with the stored Pages, offline: it reads through `ingest::read` and never writes, fetches or runs `git`. A missing vault is not created.
+
+- **Scan:** `PATH` (a file or a directory) is walked in sorted order. Skipped: symlinks, pipes, sockets, devices, hidden directories except `.github`, `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__`, `--exclude` matches, files over 1 MiB and files with a NUL byte in their first 8 KiB; `.gitignore` is not read. `--exclude` globs match the path relative to `PATH` (`*` matches `/`; a leading `./` is ignored, a trailing `/` matches directories only, and a pattern that cannot match a relative path, with a leading `/` or an empty, `.` or `..` segment, is an error) and do not apply to a file given as `PATH`. A `PATH` named explicitly is scanned whatever it is called, and followed if it is a symlink; a file named that way but skipped as too large or binary is a warning. An unreadable file or directory is a warning; a `PATH` that is missing or is neither a file nor a directory is an error.
+- **URLs:** `<…>` around a URL delimits it exactly (no white space, control character, quote or other `<` inside), and only a `{` in it then drops it. Otherwise: `http(s)://` up to whitespace, a control character, a quote, a backtick, one of `<>\{}|^` or one of `“ ” ‘ ’ « » …`, cut at the first `)` or `]` it did not open, without trailing `.,;:!?*`, and without a trailing `_` as far as one stands directly before it (in its run of `*` and `_`); invalid UTF-8 is read lossily. A URL cut at `{` is a template and is dropped, counted nowhere; `<` only ends a URL.
+- **Matching:** the fragment, userinfo, the difference between `http` and `https`, and every trailing `/`, `/index.html`, `/index.htm` and `/index` are ignored. Percent-escapes in path and query are compared by the byte they stand for, except those of `/`, `?`, `#`, `%` (in a query also `&`, `=`, `+`). A Page stored by several Sources counts once per Source. Both reads of the vault share one snapshot.
+- **Documents:** Two addresses name one document when their paths are equal once trailing `/`, the index names `index`, `index.html` and `index.htm`, and `.md` are stripped until nothing changes. A URL is matched to the Pages of its document with the same query and, for a URL with one, to those without a query. The Sources counted, once each, are those with a Page with the same query or, if no Source has one, without a query. Of the matched Pages of each counted Source, one is reported: not Stale first, then one with the cited query, then one at the cited path, compared with trailing `/` and index names left out (so `/p` and `/p/` count as the same, `/p.md` as another), then a page before a `.md` address, then a changed Page before an unchanged one and an Error page, then the lowest URI. A Sync marks a copy it merged into another Page Stale, which is why a live Page speaks first. Limit: the vault does not record redirects, so a redirect source, or a twin at an address of another document (named by `rel="alternate"`), still reads as `gone`. A query variant or twin that really vanished is judged by the live page.
+- **Verdict:** `gone` (Stale page), `failing` (Error page), `changed` (active, with a change recorded within `--since`, which must be above 0; a Page's first content is not a change), else `current`. The change time and line counts are those of the Page's most recent recorded change, not of the whole window (`page_revisions` keeps one row per Page). Line counts come from the stored diff, less the line it repeats only because the stored content, which has no final newline, ends there: `diff_truncated` marks a diff cut at 64 KB, and they are `null` when the diff was omitted because the safety policy tightened.
+- **Output:** the affected Pages by verdict, URI and Source with their `file:line` citations, then the counts and warnings; `--json` prints `{pages, summary, warnings}`. `--check` exits 1 when any Page is affected.
 
 ### Source Storage Size (`list`, `show`)
 How much storage each Source takes, read through `ingest::read` and `src/ingest/size.rs` (read-only, one aggregate query per part grouped by Source; `v_sources` and the MCP contracts do not change). Design: [source-storage-size-spec](./NewFeatures/source-storage-size-spec.md).

@@ -5,6 +5,7 @@ pub mod db;
 pub mod doctor;
 pub mod error;
 pub(crate) mod fsutil;
+pub mod impact;
 pub mod ingest;
 pub mod mcp;
 pub mod serve;
