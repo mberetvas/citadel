@@ -12,8 +12,8 @@ use lol_html::html_content::Element;
 use lol_html::{DocumentContentHandlers, ElementContentHandlers, Selector};
 
 use super::{
-    RuleId, SafetyError, SafetyPolicy, SafetyReport, ATTR_HIDDEN, ATTR_UNWALKED,
-    HIDDEN_INTERACTIVE, HIDDEN_STEALTH, MAX_SNIPPET_BYTES,
+    ATTR_HIDDEN, ATTR_UNWALKED, HIDDEN_INTERACTIVE, HIDDEN_STEALTH, MAX_SNIPPET_BYTES, RuleId,
+    SafetyError, SafetyPolicy, SafetyReport,
 };
 
 /// [`inline_style_hiding`] reason for `display:none`, the one plain hiding interactive
@@ -749,8 +749,7 @@ mod tests {
 
     #[test]
     fn medium_removes_hidden_elements_and_counts_subtrees_once() {
-        let html =
-            "<p>keep</p><div hidden>a<span hidden>b</span><p style=\"display:none\">c</p></div>\
+        let html = "<p>keep</p><div hidden>a<span hidden>b</span><p style=\"display:none\">c</p></div>\
             <div inert>d</div><span style=\"font-size:0\">e</span>";
         let (out, report) = run(html, SafetyLevel::Medium, false);
         assert_eq!(out, "<p>keep</p>");
@@ -829,8 +828,7 @@ mod tests {
 
     #[test]
     fn rendered_markers_drive_removal() {
-        let html =
-            "<p data-citadel-hidden=\"stealth\" data-citadel-hidden-reason=\"opacity\">s</p>\
+        let html = "<p data-citadel-hidden=\"stealth\" data-citadel-hidden-reason=\"opacity\">s</p>\
             <div data-citadel-hidden=\"interactive\">tab</div><p>keep</p>";
         let (out, report) = run(html, SafetyLevel::Medium, true);
         assert_eq!(out, "<div>tab</div><p>keep</p>");

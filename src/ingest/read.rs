@@ -6,16 +6,16 @@
 
 use std::time::{Duration, Instant};
 
-use rusqlite::{params_from_iter, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, ToSql};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, ToSql, params_from_iter};
 use serde::{Deserialize, Serialize};
 
-use super::size::{database_file_bytes, VaultTotals};
+use super::size::{VaultTotals, database_file_bytes};
 use super::{
-    source_sizes, SourceDetail, SourceKind, SourceRecord, SourceSize, SourceSummary, SyncRunRecord,
-    DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAGES, SourceDetail, SourceKind, SourceRecord, SourceSize,
+    SourceSummary, SyncRunRecord, source_sizes,
 };
 use crate::config::VaultConfig;
-use crate::db::{check_schema_version, DEFAULT_QUERY_TIMEOUT_MS};
+use crate::db::{DEFAULT_QUERY_TIMEOUT_MS, check_schema_version};
 use crate::error::{Result, VaultError};
 
 /// One row of a Page list: a Page's metadata without its content.
@@ -413,9 +413,10 @@ pub fn find_source(config: &VaultConfig, key: &str) -> Result<SourceRecord> {
         || Err(not_found()),
         |conn| {
             if let Ok(id) = key.parse::<i64>()
-                && let Some(found) = select_one_source(conn, "id = ?1", id)? {
-                    return Ok(found);
-                }
+                && let Some(found) = select_one_source(conn, "id = ?1", id)?
+            {
+                return Ok(found);
+            }
             select_one_source(conn, "name = ?1", key)?.ok_or_else(not_found)
         },
     )
@@ -650,7 +651,7 @@ mod tests {
     use super::*;
     use crate::db::open_rw_db;
     use crate::ingest::SafetyLevel;
-    use tempfile::{tempdir, TempDir};
+    use tempfile::{TempDir, tempdir};
 
     /// A tempdir vault with two Sources: `alpha` (web) and `beta` (local).
     fn seeded_vault() -> (TempDir, VaultConfig) {
@@ -1400,10 +1401,12 @@ mod tests {
             .find(|p| p.uri == "https://alpha.example.com/guide")
             .expect("guide");
         assert_eq!(guide.stripped_count, 4);
-        assert!(pages
-            .iter()
-            .filter(|p| p.uri != guide.uri)
-            .all(|p| p.stripped_count == 0));
+        assert!(
+            pages
+                .iter()
+                .filter(|p| p.uri != guide.uri)
+                .all(|p| p.stripped_count == 0)
+        );
     }
 
     #[test]

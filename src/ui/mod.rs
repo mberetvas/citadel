@@ -3,7 +3,7 @@ pub mod api;
 use std::net::SocketAddr;
 
 use axum::extract::{Path, Request};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -165,10 +165,9 @@ pub async fn run_ui_server(config: VaultConfig, port: Option<u16>, no_open: bool
     println!("citadel UI listening on {url}");
     tracing::info!(%url, "started local web UI server");
 
-    if !no_open
-        && let Err(err) = open::that_detached(&url) {
-            tracing::warn!(%url, error = %err, "failed to open browser automatically");
-        }
+    if !no_open && let Err(err) = open::that_detached(&url) {
+        tracing::warn!(%url, error = %err, "failed to open browser automatically");
+    }
 
     let cancel = CancellationToken::new();
     let signal_cancel = cancel.clone();
@@ -295,9 +294,9 @@ mod tests {
     use std::time::Duration;
 
     use axum::body::Body;
-    use axum::http::{header, Method, Request, StatusCode};
+    use axum::http::{Method, Request, StatusCode, header};
     use http_body_util::BodyExt;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tempfile::tempdir;
     use tower::ServiceExt;
 
@@ -624,10 +623,12 @@ mod tests {
         let page_detail = read_json_body(resp).await;
         assert_eq!(page_detail["id"], page_id);
         assert_eq!(page_detail["uri"], "guide.md");
-        assert!(page_detail["content_md"]
-            .as_str()
-            .expect("content_md")
-            .contains("FTS5 indexes sections."));
+        assert!(
+            page_detail["content_md"]
+                .as_str()
+                .expect("content_md")
+                .contains("FTS5 indexes sections.")
+        );
         let sections = page_detail["sections"].as_array().expect("sections array");
         assert!(sections.len() >= 2);
 
@@ -674,10 +675,12 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let diff_present = read_json_body(resp).await;
         assert_eq!(diff_present["has_revision"], true);
-        assert!(diff_present["unified_diff"]
-            .as_str()
-            .expect("unified_diff string")
-            .contains("+FTS5 indexes sections and diffs."));
+        assert!(
+            diff_present["unified_diff"]
+                .as_str()
+                .expect("unified_diff string")
+                .contains("+FTS5 indexes sections and diffs.")
+        );
 
         // 7. DELETE /api/sources/{id}
         let resp = app
@@ -1783,9 +1786,9 @@ mod tests {
 #[cfg(test)]
 mod safety_ui_tests {
     use axum::body::Body;
-    use axum::http::{header, Method, Request, StatusCode};
+    use axum::http::{Method, Request, StatusCode, header};
     use http_body_util::BodyExt;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tempfile::tempdir;
     use tower::ServiceExt;
 

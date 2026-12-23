@@ -7,17 +7,17 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
-use crate::ingest::normalize::{normalize_and_sanitize, unified_diff, NormalizedDocument};
-use crate::ingest::safety::{
-    diff_contains_disallowed_content, sanitize_covert_chars, SafetyLevel, SafetyPolicy,
-    SafetyReport, SafetyStamp,
-};
-use crate::ingest::sections::{split_sections, SectionChunk};
 use crate::ingest::SourceKind;
+use crate::ingest::normalize::{NormalizedDocument, normalize_and_sanitize, unified_diff};
+use crate::ingest::safety::{
+    SafetyLevel, SafetyPolicy, SafetyReport, SafetyStamp, diff_contains_disallowed_content,
+    sanitize_covert_chars,
+};
+use crate::ingest::sections::{SectionChunk, split_sections};
 
 /// Summary metrics produced by syncing a single source.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -837,15 +837,15 @@ fn reconcile_missing_pages(
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
-    use tempfile::{tempdir, TempDir};
+    use tempfile::{TempDir, tempdir};
 
     use super::*;
     use crate::db::open_rw_db;
+    use crate::ingest::SourceKind;
     use crate::ingest::safety::{
-        sanitize_document, DocInput, DocKind, SafetyLevel, SafetyReport, SANITIZER_VERSION,
+        DocInput, DocKind, SANITIZER_VERSION, SafetyLevel, SafetyReport, sanitize_document,
     };
     use crate::ingest::sections::split_sections;
-    use crate::ingest::SourceKind;
 
     const OMITTED: &str = "[diff omitted: safety policy tightened]";
     const OLD: &str = "2020-01-01T00:00:00Z";
@@ -1216,10 +1216,11 @@ mod tests {
             ("low", Some("none"), SANITIZER_VERSION)
         );
         assert_eq!(p.stripped, 1);
-        assert!(web
-            .section_ids_and_text("p")
-            .iter()
-            .all(|(_, text)| !text.contains("obey")));
+        assert!(
+            web.section_ids_and_text("p")
+                .iter()
+                .all(|(_, text)| !text.contains("obey"))
+        );
     }
 
     #[test]
@@ -1360,9 +1361,10 @@ mod tests {
             "stamped high@current, so high rules ran: {:?}",
             p.content_md
         );
-        assert!(web
-            .section_ids_and_text("p")
-            .iter()
-            .all(|(_, text)| !text.contains("x.example")));
+        assert!(
+            web.section_ids_and_text("p")
+                .iter()
+                .all(|(_, text)| !text.contains("x.example"))
+        );
     }
 }

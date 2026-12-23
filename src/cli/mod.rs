@@ -11,14 +11,14 @@ use serde_json::Value;
 pub use crate::skill::SkillTarget;
 
 use crate::config::VaultConfig;
-use crate::db::{execute_readonly_query, QueryResult};
+use crate::db::{QueryResult, execute_readonly_query};
 use crate::error::VaultError;
 use crate::escape::format_terminal_escaped;
 use crate::ingest::safety::{DocInput, DocKind, MAX_RAW_HTML_BYTES};
-use crate::ingest::web::gaps::{coverage_gaps, GapReport};
+use crate::ingest::web::gaps::{GapReport, coverage_gaps};
 use crate::ingest::{
-    self, parse_duration_secs, sanitize_document, SafetyLevel, SafetyReport, SourceDetail,
-    SourceSummary, SyncSummary,
+    self, SafetyLevel, SafetyReport, SourceDetail, SourceSummary, SyncSummary, parse_duration_secs,
+    sanitize_document,
 };
 use crate::plural;
 use crate::setup::agents::{AgentKind, McpTransport, SetupComponents, SetupScope};
@@ -1236,11 +1236,7 @@ fn pages_with_strips(count: usize) -> String {
 
 /// A list flag pair: the new values, `[]` when cleared, `None` when neither was given.
 fn cleared_or(values: Option<Vec<String>>, clear: bool) -> Option<Vec<String>> {
-    if clear {
-        Some(Vec::new())
-    } else {
-        values
-    }
+    if clear { Some(Vec::new()) } else { values }
 }
 
 /// Run `citadel edit`: one update through the Source lifecycle, then its Sync when asked.
@@ -1793,9 +1789,10 @@ fn write_query_result<W: Write>(
                 result.elapsed_ms
             )?;
             if result.truncated
-                && let Some(hint) = &result.truncation_hint {
-                    writeln!(out, "Note: {hint}")?;
-                }
+                && let Some(hint) = &result.truncation_hint
+            {
+                writeln!(out, "Note: {hint}")?;
+            }
         }
     }
     Ok(())
@@ -3436,7 +3433,7 @@ mod safety_cli_tests {
 #[cfg(test)]
 mod verify_cli_tests {
     use super::*;
-    use tempfile::{tempdir, TempDir};
+    use tempfile::{TempDir, tempdir};
 
     /// Run `citadel verify` on `answer`; the output and the command's result.
     fn verify(vault: &TempDir, answer: &[u8], args: &[&str]) -> (String, anyhow::Result<()>) {

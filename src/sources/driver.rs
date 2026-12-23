@@ -15,7 +15,7 @@ use super::origin::{GateMoment, OriginGate};
 use crate::error::Result;
 use crate::ingest::persist::SyncPages;
 use crate::ingest::web::WebAccess;
-use crate::ingest::{local, web, SourceKind, SourceRecord};
+use crate::ingest::{SourceKind, SourceRecord, local, web};
 
 /// A driver's collection of one Source's pages, in flight.
 pub(crate) type Collecting = Pin<Box<dyn Future<Output = Result<SyncPages>> + Send>>;
@@ -67,13 +67,13 @@ pub(crate) use fake::FakeDriver;
 mod fake {
     use std::sync::{Arc, Mutex};
 
-    use tokio::sync::{mpsc, Semaphore};
+    use tokio::sync::{Semaphore, mpsc};
 
     use super::{Collecting, SyncDriver};
     use crate::error::VaultError;
     use crate::ingest::persist::{MissingPagePolicy, PageIngestOutcome, SyncPages};
     use crate::ingest::safety::SafetyReport;
-    use crate::ingest::{normalize_markdown, split_sections, SourceRecord};
+    use crate::ingest::{SourceRecord, normalize_markdown, split_sections};
 
     #[derive(Debug)]
     enum Step {

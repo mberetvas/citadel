@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{daemon_status, DaemonStatus};
+use super::{DaemonStatus, daemon_status};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 
@@ -306,14 +306,15 @@ impl Supervision {
             DaemonStatus::Running(0) => {
                 return Err(VaultError::Other(
                     "daemon lock is held, but daemon.pid does not contain a valid PID".into(),
-                ))
+                ));
             }
             DaemonStatus::Running(pid) => pid,
         };
         if let Err(err) = self.process.terminate(pid)
-            && daemon_status(&self.config)? == DaemonStatus::Running(pid) {
-                return Err(err);
-            }
+            && daemon_status(&self.config)? == DaemonStatus::Running(pid)
+        {
+            return Err(err);
+        }
         let relaunched = match self.wait_for_exit(pid, limit, on_wait)? {
             Exit::Exited => None,
             Exit::Relaunched(by) => Some(by),
@@ -350,10 +351,9 @@ impl Supervision {
     /// Stop this vault's service; a failure is logged, and a relaunch it lets through is
     /// reported by the caller.
     fn stop_service(&self, supervised: bool) {
-        if supervised
-            && let Err(err) = self.manager.stop() {
-                tracing::warn!(error = %err, "could not stop the daemon's OS service");
-            }
+        if supervised && let Err(err) = self.manager.stop() {
+            tracing::warn!(error = %err, "could not stop the daemon's OS service");
+        }
     }
 
     /// The daemon status once a lock holder has written its pid (a daemon takes the lock,
@@ -382,7 +382,7 @@ impl Supervision {
                 DaemonStatus::Stopped | DaemonStatus::Stale => return Ok(Exit::Exited),
                 // 0: a daemon took the lock but has not written its pid yet.
                 DaemonStatus::Running(by) if by != pid && by != 0 => {
-                    return Ok(Exit::Relaunched(by))
+                    return Ok(Exit::Relaunched(by));
                 }
                 DaemonStatus::Running(_) => {}
             }
@@ -492,7 +492,7 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::sync::{Arc, Mutex, MutexGuard};
-    use tempfile::{tempdir, TempDir};
+    use tempfile::{TempDir, tempdir};
 
     /// A daemon process of the fake: holds the real `daemon.pid` lock under a fake pid.
     struct FakeDaemon {

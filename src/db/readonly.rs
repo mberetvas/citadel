@@ -28,8 +28,7 @@ pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 100 * 1024;
 const ROW_TRUNCATION_HINT: &str =
     "Result truncated at row limit; refine your query or increase limit (max 200).";
 
-const PAYLOAD_TRUNCATION_HINT: &str =
-    "Response exceeded 100 KB payload cap; select sections.content_md or use snippet() instead of full pages.content_md.";
+const PAYLOAD_TRUNCATION_HINT: &str = "Response exceeded 100 KB payload cap; select sections.content_md or use snippet() instead of full pages.content_md.";
 
 const TRUNCATED_CELL_SUFFIX: &str = "... [truncated]";
 
@@ -152,9 +151,10 @@ pub fn execute_readonly_query_with_options(
             Ok(()) => Authorization::Allow,
             Err(reason) => {
                 if let Ok(mut guard) = denied_slot.lock()
-                    && guard.is_none() {
-                        *guard = Some(reason);
-                    }
+                    && guard.is_none()
+                {
+                    *guard = Some(reason);
+                }
                 Authorization::Deny
             }
         }
@@ -342,11 +342,7 @@ fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
     while i < bytes.len() && bytes[i] != b'\n' {
         i += 1;
     }
-    if i < bytes.len() {
-        i + 1
-    } else {
-        i
-    }
+    if i < bytes.len() { i + 1 } else { i }
 }
 
 fn skip_block_comment(bytes: &[u8], start: usize) -> Result<usize> {
@@ -695,10 +691,10 @@ fn find_longest_shrinkable_string(values: &[Value]) -> Option<(usize, String)> {
     for (idx, val) in values.iter().enumerate() {
         if let Value::String(s) = val
             && s.len() > TRUNCATED_CELL_SUFFIX.len()
-                && best.is_none_or(|(_, best_len)| s.len() > best_len)
-            {
-                best = Some((idx, s.len()));
-            }
+            && best.is_none_or(|(_, best_len)| s.len() > best_len)
+        {
+            best = Some((idx, s.len()));
+        }
     }
     best.and_then(|(idx, _)| match &values[idx] {
         Value::String(s) => Some((idx, s.clone())),
@@ -734,7 +730,7 @@ mod tests {
     use super::*;
     use crate::db::open_rw_db;
     use std::time::Instant;
-    use tempfile::{tempdir, TempDir};
+    use tempfile::{TempDir, tempdir};
 
     fn setup_test_vault() -> (TempDir, std::path::PathBuf) {
         let dir = tempdir().expect("tempdir should succeed");

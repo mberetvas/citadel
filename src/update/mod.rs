@@ -7,13 +7,13 @@ use std::time::Duration;
 use flate2::read::GzDecoder;
 
 use crate::config::VaultConfig;
-use crate::daemon::supervision::{Restart, Started, Supervision};
 use crate::daemon::DaemonStatus;
+use crate::daemon::supervision::{Restart, Started, Supervision};
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::sha256_hex;
 use crate::update::check::{
-    current_unix_secs, fetch_release, is_newer_version, normalize_version_str, read_cached_status,
-    write_cache_atomic, UpdateCheckCache,
+    UpdateCheckCache, current_unix_secs, fetch_release, is_newer_version, normalize_version_str,
+    read_cached_status, write_cache_atomic,
 };
 
 /// Options for [`run_update`].
@@ -520,8 +520,8 @@ fn report_restart<W: Write>(out: &mut W, restart: Restart) -> Result<()> {
 mod tests {
     use super::*;
     use crate::error::VaultError;
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use tempfile::tempdir;
 
     fn build_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {

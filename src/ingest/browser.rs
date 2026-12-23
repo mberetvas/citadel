@@ -159,9 +159,10 @@ impl RenderBrowser {
         let mut builder = BrowserConfig::builder();
         // An explicit `CHROME` path is honoured by chromey itself; otherwise search `PATH`.
         if std::env::var_os("CHROME").is_none()
-            && let Some(executable) = find_browser_on_path(std::env::var_os("PATH").as_deref()) {
-                builder = builder.chrome_executable(executable);
-            }
+            && let Some(executable) = find_browser_on_path(std::env::var_os("PATH").as_deref())
+        {
+            builder = builder.chrome_executable(executable);
+        }
         let in_container = crate::update::is_running_in_container();
         let opt_out = std::env::var(CHROME_NO_SANDBOX_ENV).ok();
         if !chrome_sandbox_enabled(in_container, opt_out.as_deref()) {
@@ -311,8 +312,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        browser_error, chrome_sandbox_enabled, find_browser_on_path, route_args,
-        CHROME_NO_SANDBOX_ENV,
+        CHROME_NO_SANDBOX_ENV, browser_error, chrome_sandbox_enabled, find_browser_on_path,
+        route_args,
     };
     use crate::sources::origin::OriginRoute;
 

@@ -14,11 +14,11 @@ use tokio::task::JoinHandle;
 use super::claim::ClaimGuard;
 use super::replay;
 use super::sync_run::SyncRun;
-use super::{blocking, SourceLifecycle, Stage, SyncOutcome};
+use super::{SourceLifecycle, Stage, SyncOutcome, blocking};
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
-use crate::ingest::persist::{write_pages, OnWritten, SyncPages};
-use crate::ingest::{load_source_by_id, load_source_by_name, SourceRecord, SyncSummary};
+use crate::ingest::persist::{OnWritten, SyncPages, write_pages};
+use crate::ingest::{SourceRecord, SyncSummary, load_source_by_id, load_source_by_name};
 
 /// A Sync that holds its claim and has opened its Sync run.
 struct Begun {
@@ -222,9 +222,10 @@ fn finish(
     match conn {
         Some(conn) => {
             if let (Err(err), false) = (&result, run_closed)
-                && let Err(record_err) = run.fail(&conn, &err.to_string()) {
-                    tracing::warn!(source = %source.name, error = %record_err, "failed to record sync failure");
-                }
+                && let Err(record_err) = run.fail(&conn, &err.to_string())
+            {
+                tracing::warn!(source = %source.name, error = %record_err, "failed to record sync failure");
+            }
             sweep(source, &conn, &guard);
             if let Err(err) = guard.release(&conn) {
                 tracing::warn!(source = %source.name, error = %err, "failed to release sync claim");

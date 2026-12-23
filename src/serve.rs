@@ -98,7 +98,7 @@ pub async fn run_serve_until_signal(config: VaultConfig, bind_addr: &str) -> Res
 mod tests {
     use std::time::Duration;
 
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tempfile::tempdir;
     use tokio_util::sync::CancellationToken;
 
@@ -114,9 +114,11 @@ mod tests {
             assert!(w(safe, false).is_none(), "{safe}");
         }
         assert!(w("0.0.0.0:4317", true).is_none());
-        assert!(w("0.0.0.0:4317", false)
-            .expect("msg")
-            .contains("no authentication"));
+        assert!(
+            w("0.0.0.0:4317", false)
+                .expect("msg")
+                .contains("no authentication")
+        );
     }
 
     #[tokio::test]

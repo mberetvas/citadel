@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use tempfile::TempDir;
 
-use crate::cli::{run_cli_with_writer, Cli};
+use crate::cli::{Cli, run_cli_with_writer};
 use crate::config::VaultConfig;
 
 type Hook = (&'static str, Box<dyn FnOnce()>);

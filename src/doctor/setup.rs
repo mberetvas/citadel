@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::report::{Check, Section};
 use super::running::ServeProbe;
-use crate::setup::agents::{agent_mcp_config, agent_skill_path, AgentKind, SetupScope};
+use crate::setup::agents::{AgentKind, SetupScope, agent_mcp_config, agent_skill_path};
 use crate::setup::merge::{json_citadel_entry, toml_citadel_entry};
 use crate::skill::ROUTER_SKILL_MD;
 
@@ -774,11 +774,12 @@ mod tests {
             mcp.detail
         );
         assert!(!mcp.detail.contains("doctor is"), "{}", mcp.detail);
-        assert!(mcp
-            .hint
-            .as_deref()
-            .unwrap()
-            .contains("/usr/bin/citadel --version"));
+        assert!(
+            mcp.hint
+                .as_deref()
+                .unwrap()
+                .contains("/usr/bin/citadel --version")
+        );
 
         let unchecked = StdioResolution::NotChecked {
             path: PathBuf::from("/usr/bin/docker"),

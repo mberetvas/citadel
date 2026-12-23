@@ -25,11 +25,7 @@ use tracing_subscriber::EnvFilter;
 
 /// The plural ending of a noun counted `count` times.
 pub(crate) fn plural(count: usize) -> &'static str {
-    if count == 1 {
-        ""
-    } else {
-        "s"
-    }
+    if count == 1 { "" } else { "s" }
 }
 
 /// Initialize structured tracing strictly on `stderr` so `stdout` remains clean for MCP `stdio`.

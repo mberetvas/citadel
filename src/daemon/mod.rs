@@ -10,22 +10,22 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use notify::RecursiveMode;
-use notify_debouncer_mini::{new_debouncer, DebounceEventResult};
-use tokio::sync::{mpsc, Semaphore};
+use notify_debouncer_mini::{DebounceEventResult, new_debouncer};
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::VaultConfig;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
-use crate::ingest::{self, local::canonicalize_local_dir, SourceKind, SourceRecord, SyncSummary};
-use crate::sources::{with_background_replay, SourceLifecycle, SyncOutcome};
+use crate::ingest::{self, SourceKind, SourceRecord, SyncSummary, local::canonicalize_local_dir};
+use crate::sources::{SourceLifecycle, SyncOutcome, with_background_replay};
 
 use info::{DaemonInfo, DaemonInfoGuard};
 
 pub use service::{
-    generate_launchd_plist, generate_systemd_unit, install_service, uninstall_service,
-    LAUNCHD_LABEL, SYSTEMD_SERVICE_NAME,
+    LAUNCHD_LABEL, SYSTEMD_SERVICE_NAME, generate_launchd_plist, generate_systemd_unit,
+    install_service, uninstall_service,
 };
 
 /// Default web scheduler tick interval (60 seconds).
@@ -220,7 +220,7 @@ pub async fn run_daemon_until(config: VaultConfig, cancel: CancellationToken) ->
 pub(crate) async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         match signal(SignalKind::terminate()) {
             Ok(mut sigterm) => {
                 tokio::select! {
@@ -630,9 +630,10 @@ fn canonicalize_event_path(path: &Path) -> PathBuf {
         return canon;
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canon_parent) = fs::canonicalize(parent) {
-            return canon_parent.join(name);
-        }
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
     path.to_path_buf()
 }
 
@@ -834,7 +835,7 @@ mod tests {
 
     #[tokio::test]
     async fn scheduler_picks_source_with_dead_claim() {
-        use axum::{response::Html, routing::get, Router};
+        use axum::{Router, response::Html, routing::get};
 
         let app = Router::new().route(
             "/docs/",
@@ -997,8 +998,8 @@ pub(crate) mod safety_tests {
     use crate::sources::{AddSourceParams, MutationPolicy, SourceLifecycle};
 
     /// A vault whose one local Source `notes` has a stored page behind its level.
-    pub(crate) async fn vault_with_pending_page(
-    ) -> (tempfile::TempDir, tempfile::TempDir, VaultConfig) {
+    pub(crate) async fn vault_with_pending_page()
+    -> (tempfile::TempDir, tempfile::TempDir, VaultConfig) {
         let vault = tempdir().expect("vault tempdir");
         let docs = tempdir().expect("docs tempdir");
         std::fs::write(docs.path().join("a.md"), "# A\n\nAlpha <span>x</span>.\n").expect("write");
