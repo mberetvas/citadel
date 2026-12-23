@@ -326,6 +326,8 @@ docs: 2 pages stored (max_pages 2)
 ```
 
 - `missed`: the Source's scope would store it, but the vault does not have it. `out of scope`: same host and port (equal when both use their own scheme's default port, or both name the same other port), but the path prefix or a pattern keeps it out. `external`: another host or port.
+- `--include` patterns replace the Source's path prefix: list the prefix too, or the next complete Sync marks the Pages outside them stale (`--prune` deletes them).
+- A run during a Sync is not one snapshot; run it again when the Sync has ended.
 - `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
 - Only links in the stored text are seen. Converting a web page removes its `<nav>` and `<footer>`, so a page linked only from there can be missed.
 
