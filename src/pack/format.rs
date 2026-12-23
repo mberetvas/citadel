@@ -260,6 +260,29 @@ mod tests {
     }
 
     #[test]
+    fn a_fence_is_three_backticks_or_one_more_than_the_longest_run() {
+        for (content, fence) in [("plain", "```"), ("a\n```", "````"), ("````` x", "``````")] {
+            let text = render("a", &[], 10, &[section("A", content)]).expect("render");
+            assert!(
+                text.ends_with(&format!("\n\n{fence}\n{content}\n{fence}\n")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_part_of_the_naming_line_can_end_it() {
+        let mut hostile = section("h\nh", "text");
+        hostile.source = "s\ns".into();
+        hostile.uri = "u\u{2028}u".into();
+        let text = render("a", &[], 10, &[hostile]).expect("render");
+        assert!(
+            text.contains("\nSection: s\\x0as | h\\x0ah | u\\u{2028}u\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn a_changed_body_is_edited_and_crlf_is_not() {
         let text = render("a", &[], 10, &[section("A", "one two")]).expect("render");
         assert!(!parse(&text.replace('\n', "\r\n")).expect("crlf").edited);
@@ -320,6 +343,11 @@ mod tests {
             message("<!-- citadel-pack v2\n{}\n-->\n").contains("unsupported pack version 'v2'")
         );
         assert!(message("<!-- citadel-pack v1\n{oops\n-->\n").contains("invalid pack manifest"));
+        // The comment must close on the line after the manifest.
+        let open = render("a", &[], 10, &[section("A", "x")])
+            .expect("render")
+            .replacen("\n-->\n", "\nnot closed\n", 1);
+        assert!(message(&open).contains("not a citadel pack"));
         let hostile = message("<!-- citadel-pack v1\n{\"terms\":1,\"\\u001b\":2}\n-->\n");
         assert!(!hostile.contains('\u{1b}'), "{hostile}");
         assert!(message("<!-- citadel-pack v\u{1b}\n").contains("v\\x1b"));

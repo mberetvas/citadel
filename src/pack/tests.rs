@@ -658,6 +658,10 @@ fn paths_and_source_names_are_escaped_in_messages() {
             "{out}"
         );
     }
+    // In JSON the path is a value, which reads back as it was given.
+    let json = ok(&vault, &["pack", "check", &file, "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&json).expect("json");
+    assert_eq!(json["file"], file.as_str());
 }
 
 #[test]
@@ -807,4 +811,19 @@ fn check_keeps_pages_of_two_sources_apart() {
     ok(&vault, &["pack", "build", "shared", "--output", &file]);
     let report = ok(&vault, &["pack", "check", &file]);
     assert!(report.contains("2 current"), "{report}");
+}
+
+/// A pack with bytes that are not UTF-8 is not read as if it were merely edited.
+#[test]
+fn a_pack_that_is_not_utf_8_is_refused() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    let mut bytes = std::fs::read(&file).expect("pack");
+    bytes.push(0xff);
+    std::fs::write(&file, bytes).expect("write");
+    for command in ["check", "refresh"] {
+        let err = fails(&vault, &["pack", command, &file]);
+        assert!(err.contains("not UTF-8"), "{err}");
+    }
 }

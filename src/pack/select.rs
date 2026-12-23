@@ -396,6 +396,11 @@ mod tests {
             ["docs/c.md#C"],
             "the best match does not fit; the next one does"
         );
+        assert_eq!(
+            pick(&vault, "token", &[], 4).expect("four"),
+            ["docs/a.md#A"],
+            "what is taken uses up the budget"
+        );
         let err = pick(&vault, "token", &[], 1).expect_err("one").to_string();
         assert!(err.contains("fits in 1 word;"), "{err}");
         let err = pick(&vault, "token", &[], 0).expect_err("zero").to_string();
