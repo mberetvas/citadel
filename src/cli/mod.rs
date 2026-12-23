@@ -3209,6 +3209,58 @@ mod safety_cli_tests {
         );
     }
 
+    /// The arguments that make each subcommand print JSON, read from clap, so that a new
+    /// command or flag is in the list without anyone adding it.
+    fn json_invocations(command: &clap::Command, mut argv: Vec<String>) -> Vec<Vec<String>> {
+        argv.push(command.get_name().to_string());
+        let mut found = Vec::new();
+        for sub in command.get_subcommands() {
+            found.extend(json_invocations(sub, argv.clone()));
+        }
+        let required = command
+            .get_positionals()
+            .filter(|arg| arg.is_required_set());
+        argv.extend(required.map(|_| "x".to_string()));
+        for arg in command.get_arguments() {
+            let Some(flag) = arg.get_long() else {
+                continue;
+            };
+            let mut asked = argv.clone();
+            asked.push(format!("--{flag}"));
+            if arg
+                .get_possible_values()
+                .iter()
+                .any(|v| v.matches("json", false))
+            {
+                asked.push("json".to_string());
+            } else if flag != "json" {
+                continue;
+            }
+            found.push(asked);
+        }
+        found
+    }
+
+    #[test]
+    fn no_command_that_prints_json_checks_for_an_update() {
+        use clap::CommandFactory;
+        let invocations = json_invocations(&Cli::command(), Vec::new());
+        for known in [
+            "citadel show x --json",
+            "citadel pack check x --json",
+            "citadel query x --format json",
+        ] {
+            assert!(
+                invocations.iter().any(|argv| argv.join(" ") == known),
+                "{known} not in {invocations:?}"
+            );
+        }
+        for argv in invocations {
+            let cli = Cli::try_parse_from(&argv).unwrap_or_else(|err| panic!("{argv:?}: {err}"));
+            assert!(!checks_for_update(&cli.command), "{argv:?}");
+        }
+    }
+
     #[test]
     fn mcp_and_inspect_skip_the_update_check() {
         for argv in [

@@ -4,10 +4,10 @@
 
 use std::path::{Path, PathBuf};
 
-use citadel::doctor::setup::{resolve_stdio_command, StdioResolution};
+use citadel::doctor::setup::{StdioResolution, resolve_stdio_command};
 use citadel::setup::agents::{ActionKind, PlannedAction, SetupPlan};
 use citadel::setup::apply_plan;
-use citadel::skill::{install_skill_with_dirs, SkillTarget, ROUTER_SKILL_MD};
+use citadel::skill::{ROUTER_SKILL_MD, SkillTarget, install_skill_with_dirs};
 use tempfile::tempdir;
 
 fn assert_links_to_skill(link: &Path) {

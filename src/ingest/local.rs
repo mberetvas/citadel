@@ -433,6 +433,58 @@ fn target_inside_root(link: &Path, canon_root: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The real paths of what the walk of `canon_root` reads through symlinks inside it: each
+/// linked folder, and the target of each link with a Markdown name. A broken link counts with
+/// the path it points to, so that its target's removal is noticed. A link that leaves the root
+/// has none. Folders that cannot be read are left out.
+pub(crate) fn linked_targets(canon_root: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let mut visited = HashSet::from([canon_root.to_path_buf()]);
+    let mut pending = vec![canon_root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if should_skip_entry(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let folder = if kind.is_symlink() {
+                let target = match target_inside_root(&path, canon_root) {
+                    // A broken link comes back as itself.
+                    Some(target) if target == path => broken_link_target(&path),
+                    target => target,
+                };
+                let Some(target) = target else {
+                    continue;
+                };
+                let is_dir = target.is_dir();
+                if is_dir || !target.exists() || is_markdown_file(&path) {
+                    targets.push(target.clone());
+                }
+                is_dir.then_some(target)
+            } else {
+                kind.is_dir().then_some(path)
+            };
+            if let Some(folder) = folder
+                && visited.insert(folder.clone())
+            {
+                pending.push(folder);
+            }
+        }
+    }
+    targets
+}
+
+/// Whether the walk indexes a file at `rel`, a path below a folder it walks.
+pub(crate) fn is_indexed_path(rel: &Path) -> bool {
+    is_markdown_file(rel)
+        && !rel.components().any(|component| {
+            matches!(component, Component::Normal(name) if should_skip_entry(&name.to_string_lossy()))
+        })
+}
+
 /// How many symlinks [`broken_link_target`] follows, so a cycle of links ends.
 const MAX_LINK_HOPS: usize = 40;
 

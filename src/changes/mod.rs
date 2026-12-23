@@ -3,11 +3,10 @@
 
 mod signals;
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
+use crate::clock::current_unix_secs;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::{find_source_by_name, read_vault};
@@ -84,7 +83,7 @@ pub fn report(config: &VaultConfig, query: &ChangesQuery) -> Result<Report> {
         .then(|| serde_json::Value::from(query.sources.clone()).to_string());
     let since = query
         .since_secs
-        .map(|secs| now_epoch().saturating_sub(secs));
+        .map(|secs| current_unix_secs().saturating_sub(secs));
 
     let mut report = Report::default();
     let mut after = 0;
@@ -242,12 +241,6 @@ fn judge(row: Row) -> Change {
         diff: analysis.diff,
         signals: analysis.signals,
     }
-}
-
-fn now_epoch() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]

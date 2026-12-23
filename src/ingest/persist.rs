@@ -12,12 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
 use crate::ingest::SourceKind;
-use crate::ingest::normalize::{NormalizedDocument, normalize_and_sanitize, unified_diff};
+use crate::ingest::normalize::{NormalizedDocument, normalize_and_sanitize};
 use crate::ingest::safety::{
     SafetyLevel, SafetyPolicy, SafetyReport, SafetyStamp, diff_contains_disallowed_content,
     sanitize_covert_chars,
 };
 use crate::ingest::sections::{SectionChunk, split_sections};
+use crate::ingest::stored_diff::{DIFF_OMITTED, unified_diff};
 
 /// Summary metrics produced by syncing a single source.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -159,9 +160,6 @@ fn rule_counts_json(report: &SafetyReport) -> Result<Option<String>> {
         .map(Some)
         .map_err(|err| VaultError::Other(format!("could not encode safety rule counts: {err}")))
 }
-
-/// What replaces a stored diff that would show content the current policy strips.
-pub(crate) const DIFF_OMITTED: &str = "[diff omitted: safety policy tightened]";
 
 fn sql_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)

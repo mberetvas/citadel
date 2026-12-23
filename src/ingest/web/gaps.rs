@@ -8,10 +8,11 @@ use rusqlite::Connection;
 use serde::Serialize;
 use url::Url;
 
-use super::{WebScope, markdown_twin_urls, trim_index, web_origin_and_scope};
+use super::{WebScope, markdown_twin_urls, web_origin_and_scope};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::split_yaml_frontmatter;
+use crate::ingest::url_key::UrlKey;
 use crate::ingest::{
     SourceKind, SourceRecord, all_sources, find_source_by_name, read_vault, stored_count,
 };
@@ -86,14 +87,12 @@ fn page_links(page_uri: &str, markdown: &str) -> Vec<Link> {
 
 /// The coverage keys of every Page that would cover `link`: one at any of its readings, or,
 /// for a reading with a query, at that URL without it.
-fn covering_keys(link: &Link) -> BTreeSet<String> {
+fn covering_keys(link: &Link) -> BTreeSet<UrlKey> {
     std::iter::once(&link.url)
         .chain(&link.twin_readings)
-        .flat_map(|url| {
-            let mut bare = url.clone();
-            bare.set_query(None);
-            [coverage_key(url), coverage_key(&bare)]
-        })
+        .filter_map(coverage_key)
+        .flat_map(|key| [key.without_query(), Some(key)])
+        .flatten()
         .collect()
 }
 
@@ -102,7 +101,7 @@ fn covering_keys(link: &Link) -> BTreeSet<String> {
 /// every `href` once, so `a%2Fb` is written `a/b`, and `h%23z` as `h` with a fragment. It
 /// writes an absolute `href` as decoded, and a root-relative one after parsing it. It adds no
 /// escape, only angle brackets, so an unbalanced `)` cuts the link short.
-fn page_keys(uri: &str) -> Vec<String> {
+fn page_keys(uri: &str) -> Vec<UrlKey> {
     let decoded = decode_once(uri);
     let parsed = Url::parse(&decoded).map(String::from).unwrap_or_default();
     let linked = [decoded, parsed].into_iter().flat_map(|destination| {
@@ -121,7 +120,7 @@ fn page_keys(uri: &str) -> Vec<String> {
     Url::parse(uri)
         .into_iter()
         .chain(linked)
-        .map(|url| coverage_key(&url))
+        .filter_map(|url| coverage_key(&url))
         .collect()
 }
 
@@ -153,57 +152,9 @@ fn escaped_byte(piece: &str) -> Option<u8> {
         .and_then(|hex| u8::from_str_radix(hex, 16).ok())
 }
 
-/// The key under which URLs count as one Page: the host, port, path as [`page_path`] names
-/// it, and query. No scheme, credentials, fragment or empty query. So `http` equals `https`
-/// when the ports are equal: both use their own scheme's default port, or both name the same
-/// other port.
-fn coverage_key(url: &Url) -> String {
-    let host = host_label(url);
-    let path = page_path(url);
-    let query = url
-        .query()
-        .filter(|q| !q.is_empty())
-        .map(|q| format!("?{}", normalize_escapes(q)))
-        .unwrap_or_default();
-    format!("{host}{path}{query}")
-}
-
-/// `url`'s path as one Page is named: with its percent-escapes normalized, and without any
-/// trailing slash, `index` segment or `.md` of a Markdown twin.
-fn page_path(url: &Url) -> String {
-    let normalized = normalize_escapes(url.path());
-    let mut path = normalized.as_str();
-    // Until nothing changes, so the endings may come in any order (`a.md/index.html`).
-    loop {
-        let trimmed = trim_index(path);
-        let shorter = trimmed.strip_suffix(".md").unwrap_or(trimmed);
-        if shorter == path {
-            return path.to_string();
-        }
-        path = shorter;
-    }
-}
-
-/// `text` with one spelling for its percent-escapes: the hex digits in upper case, the
-/// escapes of unreserved characters (RFC 3986) decoded, and a `%` that starts no escape
-/// written as `%25`.
-fn normalize_escapes(text: &str) -> String {
-    let mut pieces = text.split('%');
-    let mut out = pieces.next().unwrap_or_default().to_string();
-    for piece in pieces {
-        let Some(byte) = escaped_byte(piece) else {
-            out.push_str("%25");
-            out.push_str(piece);
-            continue;
-        };
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-        out.push_str(&piece[2..]);
-    }
-    out
+/// The key under which URLs count as one Page.
+fn coverage_key(url: &Url) -> Option<UrlKey> {
+    UrlKey::of(url).map(|key| key.document())
 }
 
 /// Why a linked URL has no Page.
@@ -252,14 +203,14 @@ struct Uncovered {
     kind: GapKind,
     url: Url,
     /// The keys of the Pages that would cover it.
-    keys: BTreeSet<String>,
+    keys: BTreeSet<UrlKey>,
 }
 
 /// Add to `uncovered` the links of one Page that no key in `stored` covers, identical ones
 /// once.
 fn collect_uncovered(
     scope: &WebScope,
-    stored: &HashSet<String>,
+    stored: &HashSet<UrlKey>,
     page_id: i64,
     links: Vec<Link>,
     uncovered: &mut BTreeSet<Uncovered>,
@@ -292,11 +243,11 @@ struct Gap {
 
 /// The gaps of one Source, by coverage key.
 #[derive(Default)]
-struct Tally(HashMap<String, Gap>);
+struct Tally(HashMap<UrlKey, Gap>);
 
 impl Tally {
     /// Count the links that no key in `stored`, read after the Pages' text, covers either.
-    fn of(scope: &WebScope, stored: &HashSet<String>, uncovered: BTreeSet<Uncovered>) -> Self {
+    fn of(scope: &WebScope, stored: &HashSet<UrlKey>, uncovered: BTreeSet<Uncovered>) -> Self {
         let mut tally = Self::default();
         for link in uncovered {
             if !link.keys.iter().any(|key| stored.contains(key)) {
@@ -310,7 +261,11 @@ impl Tally {
         let Uncovered {
             page_id, kind, url, ..
         } = link;
-        let gap = self.0.entry(coverage_key(&url)).or_insert_with(|| Gap {
+        // Only `http(s)` links are read, and such a URL has a host.
+        let Some(key) = coverage_key(&url) else {
+            return;
+        };
+        let gap = self.0.entry(key).or_insert_with(|| Gap {
             kind,
             url: url.clone(),
             excluded: true,
@@ -425,10 +380,8 @@ fn group(gaps: &[&Gap], name: impl Fn(&Url) -> String) -> Vec<Group> {
 
 /// The first path segment below the host, as `/api/`.
 fn first_segment(url: &Url) -> String {
-    match page_path(url)
-        .split('/')
-        .find(|segment| !segment.is_empty())
-    {
+    let path = coverage_key(url).map_or_else(String::new, |key| key.path_text());
+    match path.split('/').find(|segment| !segment.is_empty()) {
         Some(segment) => format!("/{segment}/"),
         None => "/".to_string(),
     }
@@ -729,7 +682,7 @@ fn stored_keys(
     config: &VaultConfig,
     source_id: Option<i64>,
     batch_size: u32,
-) -> Result<HashSet<String>> {
+) -> Result<HashSet<UrlKey>> {
     let mut keys = HashSet::new();
     for_each_uri(config, source_id, batch_size, |uri| {
         keys.extend(page_keys(uri));
@@ -776,7 +729,7 @@ fn page_count(config: &VaultConfig, source_id: i64) -> Result<u64> {
 fn check_source(
     config: &VaultConfig,
     source: &SourceRecord,
-    stored: &HashSet<String>,
+    stored: &HashSet<UrlKey>,
     limit: usize,
 ) -> Result<SourceGaps> {
     let scope = match web_origin_and_scope(source) {
@@ -828,8 +781,8 @@ mod tests {
             .collect()
     }
 
-    fn key(url: &str) -> String {
-        coverage_key(&Url::parse(url).expect("url"))
+    fn key(url: &str) -> UrlKey {
+        coverage_key(&Url::parse(url).expect("url")).expect("host")
     }
 
     #[test]
@@ -1011,6 +964,24 @@ mod tests {
         // A Page with a query does not cover the URL without it.
         assert_eq!(gaps.totals.missed, 1);
         assert_eq!(gaps.missed[0].url, "https://ex.com/docs/q");
+    }
+
+    #[test]
+    fn a_link_that_escapes_what_the_page_url_writes_out_is_covered() {
+        let gaps = report(
+            &web_source(500, &[], &[]),
+            &[
+                "https://ex.com/docs/a|b",
+                "https://ex.com/docs/it's",
+                "https://ex.com/docs/p?q=a|b",
+            ],
+            3,
+            &[(1, "[1](a%7Cb) [2](it%27s) [3](p?q=a%7Cb) [4](a%2Fb)")],
+            10,
+        );
+        // An escaped `/` is still not a `/`, nor any other character.
+        let missed: Vec<&str> = gaps.missed.iter().map(|gap| gap.url.as_str()).collect();
+        assert_eq!(missed, ["https://ex.com/docs/a%2Fb"]);
     }
 
     #[test]
@@ -1242,10 +1213,9 @@ mod tests {
         // An escaped reserved character is not the character itself.
         assert_ne!(key("https://ex.com/a%2Fb"), key("https://ex.com/a/b"));
         assert_ne!(key("https://ex.com/a%3Fb"), key("https://ex.com/a?b"));
-        // A `%` that starts no escape stands for itself, so it cannot join what follows
-        // into a new one.
-        assert_eq!(key("https://ex.com/100%"), "ex.com/100%25");
-        assert_eq!(key("https://ex.com/%zz%4"), "ex.com/%25zz%254");
+        // A `%` that starts no escape equals no escape, not even that of `%`.
+        assert_ne!(key("https://ex.com/100%"), key("https://ex.com/100%25"));
+        assert_ne!(key("https://ex.com/%zz%4"), key("https://ex.com/%25zz%254"));
     }
 
     #[test]
@@ -1536,12 +1506,15 @@ mod tests {
     }
 
     #[test]
-    fn escapes_compare_as_rfc_3986_spells_them() {
-        // Unreserved characters are decoded; a reserved one stays escaped, in upper case.
-        assert_eq!(key("https://ex.com/a%2Db%2Ec%5Fd"), "ex.com/a-b.c_d");
-        assert_eq!(key("https://ex.com/a%2fb"), "ex.com/a%2Fb");
+    fn escapes_compare_by_the_byte_they_stand_for() {
+        // The escape of a delimiter stays one, in upper case.
+        assert_eq!(
+            key("https://ex.com/a%2Db%2Ec%5Fd"),
+            key("https://ex.com/a-b.c_d")
+        );
+        assert_eq!(key("https://ex.com/a%2fb"), key("https://ex.com/a%2Fb"));
         // `+5` is not two hex digits, though an integer parser reads it.
-        assert_eq!(key("https://ex.com/%+5"), "ex.com/%25+5");
+        assert_eq!(key("https://ex.com/%+5").path_text(), "/%25+5");
         // A twin with no name before its `.md`.
         assert_eq!(key("https://ex.com/a/.md"), key("https://ex.com/a"));
     }
@@ -1559,7 +1532,7 @@ mod tests {
             "/index.md",
             ".md/index.html",
         ];
-        for (base, path) in [("ex.com/a", "/a"), ("ex.com", "")] {
+        for (base, path) in [("https://ex.com/a", "/a"), ("https://ex.com", "")] {
             for first in ENDINGS {
                 for second in ENDINGS {
                     let url = format!("https://ex.com{path}{first}{second}");
@@ -1567,7 +1540,7 @@ mod tests {
                     if path.is_empty() && !url.starts_with("https://ex.com/") {
                         continue;
                     }
-                    assert_eq!(key(&url), base, "{url}");
+                    assert_eq!(key(&url), key(base), "{url}");
                 }
             }
         }
@@ -1576,24 +1549,24 @@ mod tests {
             "https://ex.com/.md",
             "https://ex.com/index",
         ] {
-            assert_eq!(key(root), "ex.com", "{root}");
+            assert_eq!(key(root), key("https://ex.com"), "{root}");
         }
         assert_ne!(key("https://ex.com/a.mdx"), key("https://ex.com/a"));
         assert_ne!(key("https://ex.com/a/indexes"), key("https://ex.com/a"));
     }
 
     #[test]
-    fn a_key_is_its_own_key() {
+    fn a_shown_path_reads_back_as_itself() {
         for url in [
             "https://ex.com/a.md/index.html?q=%7e",
             "https://ex.com:8443/a%2fb/index",
             "https://ex.com/100%",
             "https://ex.com/%%341",
             "https://ex.com/%4%31",
-            "https://ex.com/a?%%341",
         ] {
-            let once = key(url);
-            assert_eq!(key(&format!("https://{once}")), once, "{url}");
+            let shown = key(url).path_text();
+            let again = key(&format!("https://ex.com{shown}")).path_text();
+            assert_eq!(again, shown, "{url}");
         }
     }
 
@@ -1964,7 +1937,7 @@ mod tests {
                 let decoded = href.replace("&amp;", "&");
                 let uri = page.join(&decoded).expect("target").to_string();
                 let (md, links) = converted_links(&page, &href);
-                let stored: BTreeSet<String> = page_keys(&uri).into_iter().collect();
+                let stored: BTreeSet<UrlKey> = page_keys(&uri).into_iter().collect();
                 if !links
                     .iter()
                     .any(|link| !covering_keys(link).is_disjoint(&stored))
@@ -1995,7 +1968,7 @@ mod tests {
         assert_eq!(gaps.missed[0].url, "https://ex.com/docs/n/o");
     }
 
-    fn stored_keys_of(uri: &str) -> HashSet<String> {
+    fn stored_keys_of(uri: &str) -> HashSet<UrlKey> {
         page_keys(uri).into_iter().collect()
     }
 
@@ -2016,7 +1989,7 @@ mod tests {
             for href in [target.to_string(), format!("/docs/{target}")] {
                 let uri = page.join(&href).expect("target").to_string();
                 let (md, links) = converted_links(&page, &href);
-                let stored: BTreeSet<String> = page_keys(&uri).into_iter().collect();
+                let stored: BTreeSet<UrlKey> = page_keys(&uri).into_iter().collect();
                 assert!(
                     links
                         .iter()
@@ -2118,7 +2091,7 @@ mod tests {
             let uri = page.join(href).expect("target").to_string();
             let (md, links) = converted_links_at(&page, href, SafetyLevel::None);
             assert_eq!(links.len(), 1, "{md:?}");
-            let stored: BTreeSet<String> = page_keys(&uri).into_iter().collect();
+            let stored: BTreeSet<UrlKey> = page_keys(&uri).into_iter().collect();
             assert!(!covering_keys(&links[0]).is_disjoint(&stored), "{md:?}");
         }
     }

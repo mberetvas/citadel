@@ -7,6 +7,8 @@ mod read;
 pub mod safety;
 pub mod sections;
 mod size;
+pub(crate) mod stored_diff;
+pub(crate) mod url_key;
 pub mod web;
 
 use serde::{Deserialize, Serialize};
@@ -15,8 +17,8 @@ use crate::error::{Result, VaultError};
 
 pub use local::canonicalize_local_dir;
 pub use normalize::{
-    MAX_DIFF_BYTES, NormalizedDocument, count_words, normalize_and_sanitize, normalize_markdown,
-    normalize_whitespace, sha256_hex, strip_volatile_frontmatter, unified_diff,
+    NormalizedDocument, count_words, normalize_and_sanitize, normalize_markdown,
+    normalize_whitespace, sha256_hex, strip_volatile_frontmatter,
 };
 pub use persist::SyncSummary;
 pub use read::{
@@ -34,6 +36,7 @@ pub use safety::{
 pub use sections::{SectionChunk, split_sections};
 pub(crate) use size::source_sizes;
 pub use size::{SourceSize, VaultTotals, format_bytes};
+pub use stored_diff::{MAX_DIFF_BYTES, unified_diff};
 
 pub(crate) const DEFAULT_MAX_PAGES: u32 = 500;
 pub(crate) const DEFAULT_MAX_DEPTH: u32 = 5;

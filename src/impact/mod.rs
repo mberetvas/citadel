@@ -8,13 +8,12 @@ use std::path::Path;
 
 use rusqlite::{Connection, params};
 use serde::Serialize;
-use url::Url;
 
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
-use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
-use crate::ingest::persist::DIFF_OMITTED;
 use crate::ingest::read_vault;
+use crate::ingest::stored_diff::{Extent, StoredDiff};
+use crate::ingest::url_key::UrlKey;
 
 /// What became of a cited Page, most urgent first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -82,107 +81,6 @@ pub struct Report {
     pub pages: Vec<AffectedPage>,
     pub summary: Summary,
     pub warnings: Vec<String>,
-}
-
-/// The parts of a URL that decide which Page it cites.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct UrlKey {
-    host: String,
-    port: Option<u16>,
-    path: Vec<u8>,
-    query: Option<Vec<u8>>,
-}
-
-impl UrlKey {
-    /// `None` for anything but an `http(s)` URL with a host. The scheme, the fragment and
-    /// userinfo are left out, as are trailing `/`s and index names: all of them, so that
-    /// `/a/index/` and `/a/index/index.html` stay one key. Path and query are held as
-    /// [`percent_normalized`] bytes.
-    fn parse(raw: &str) -> Option<Self> {
-        let url = Url::parse(raw).ok()?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return None;
-        }
-        Some(Self {
-            host: url.host_str()?.to_string(),
-            port: url.port(),
-            path: without_index(&percent_normalized(url.path(), b"/?#%")).to_vec(),
-            query: url
-                .query()
-                .filter(|q| !q.is_empty())
-                .map(|q| percent_normalized(q, b"/?#%&=+")),
-        })
-    }
-
-    /// This key for the document rather than one of its spellings.
-    fn document(&self) -> Self {
-        Self {
-            path: document_path(&self.path).to_vec(),
-            ..self.clone()
-        }
-    }
-}
-
-/// A path or query as the bytes it stands for, so that two spellings compare equal. An
-/// escape of a byte in `reserved` stays an escape, with upper-case digits: written out,
-/// that character could mean something else. A `%` that starts no escape is marked `%\0`,
-/// so that it never equals an escape, whatever the bytes after it decode to.
-fn percent_normalized(part: &str, reserved: &[u8]) -> Vec<u8> {
-    let bytes = part.as_bytes();
-    let digit = |at: usize| bytes.get(at).and_then(|&b| char::from(b).to_digit(16));
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        at += 1;
-        if byte != b'%' {
-            out.push(byte);
-            continue;
-        }
-        let Some((high, low)) = digit(at).zip(digit(at + 1)) else {
-            out.extend(*b"%\0");
-            continue;
-        };
-        let decoded = (high * 16 + low) as u8;
-        if reserved.contains(&decoded) {
-            out.push(b'%');
-            out.extend(bytes[at..at + 2].to_ascii_uppercase());
-        } else {
-            out.push(decoded);
-        }
-        at += 2;
-    }
-    out
-}
-
-/// `path` without its trailing `/`s and index names.
-fn without_index(path: &[u8]) -> &[u8] {
-    let mut path = without_slashes(path);
-    while let Some(shorter) = ["/index.html", "/index.htm", "/index"]
-        .iter()
-        .find_map(|index| path.strip_suffix(index.as_bytes()))
-    {
-        path = without_slashes(shorter);
-    }
-    path
-}
-
-fn without_slashes(mut path: &[u8]) -> &[u8] {
-    while let Some(shorter) = path.strip_suffix(b"/") {
-        path = shorter;
-    }
-    path
-}
-
-/// `path` without its trailing `/`s, index names and `.md`, until none is left: a Sync
-/// stores a Markdown twin at its HTML page's URL, so every such spelling is one document.
-fn document_path(mut path: &[u8]) -> &[u8] {
-    loop {
-        path = without_index(path);
-        let Some(shorter) = path.strip_suffix(b".md") else {
-            return path;
-        };
-        path = shorter;
-    }
 }
 
 /// One stored Page that a cited URL can match.
@@ -259,10 +157,7 @@ fn match_pages(
     for (key, citations) in cited {
         // The document with the cited query, then, for a URL with one, without it.
         let exact = key.document();
-        let plain = exact.query.is_some().then(|| UrlKey {
-            query: None,
-            ..exact.clone()
-        });
+        let plain = exact.without_query();
         let groups: Vec<_> = [Some(exact), plain]
             .into_iter()
             .flatten()
@@ -280,7 +175,7 @@ fn match_pages(
                     let pages = sources.get(source).into_iter().flatten();
                     pages.map(move |page| (group, page))
                 })
-                .min_by_key(|&(group, page)| rank(page, group, &key.path));
+                .min_by_key(|&(group, page)| rank(page, group, key.path()));
             if let Some((_, page)) = best {
                 hits.entry(page.id)
                     .or_insert_with(|| (page, BTreeSet::new()))
@@ -316,11 +211,12 @@ fn match_pages(
         if page.verdict == Verdict::Changed {
             entry.changed_at = page.changed_at.clone();
             let diff: String = diff_of.query_row([page.id], |row| row.get(0))?;
-            if diff != DIFF_OMITTED {
-                let (added, removed) = count_lines(&diff);
+            let diff = StoredDiff::parse(&diff);
+            if diff.extent() != Extent::Omitted {
+                let (added, removed) = diff.line_counts();
                 entry.lines_added = Some(added);
                 entry.lines_removed = Some(removed);
-                entry.diff_truncated = diff.ends_with(DIFF_TRUNCATION_SUFFIX);
+                entry.diff_truncated = diff.extent() == Extent::Cut;
             }
         }
         affected.push(entry);
@@ -362,7 +258,7 @@ fn index_pages(
             id: row.get(0)?,
             source: row.get(2)?,
             uri,
-            spelling: key.path.clone(),
+            spelling: key.path().to_vec(),
             verdict,
             changed_at: row.get(5)?,
         };
@@ -395,37 +291,6 @@ fn rank(page: &StoredPage, group: usize, cited: &[u8]) -> (bool, usize, u8, u8) 
     (page.verdict == Verdict::Gone, group, spelling, state)
 }
 
-/// Lines added and removed by a stored unified diff: those inside its hunks, less a line
-/// the diff repeats only because the content ends there.
-fn count_lines(diff: &str) -> (u64, u64) {
-    // Of a cut diff, what is left is read as if it ended there.
-    let diff = diff.strip_suffix(DIFF_TRUNCATION_SUFFIX).unwrap_or(diff);
-    let mut hunks: Vec<&str> = diff
-        .lines()
-        .skip_while(|line| !line.starts_with("@@"))
-        .collect();
-    // The block of `-` and `+` lines that ends the diff, led by the line before it.
-    let block = hunks
-        .iter()
-        .rposition(|line| !line.starts_with(['+', '-']))
-        .unwrap_or(0);
-    let last = hunks.split_off(block);
-    let marked = |lines: &[&str], mark| lines.iter().filter(|l| l.starts_with(mark)).count() as u64;
-    let added = marked(&hunks, '+') + marked(&last, '+');
-    let removed = marked(&hunks, '-') + marked(&last, '-');
-    // Stored content has no final newline, so lines appended or removed at its end make the
-    // diff remove the line that was or becomes last and add it again.
-    let texts = |mark| last.iter().filter_map(move |line| line.strip_prefix(mark));
-    let again = texts('-')
-        .next_back()
-        .is_some_and(|old| texts('+').any(|new| new == old))
-        || texts('+')
-            .next_back()
-            .is_some_and(|new| texts('-').any(|old| old == new));
-    let again = u64::from(again);
-    (added - again, removed - again)
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -433,6 +298,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::ingest::stored_diff::{DIFF_OMITTED, DIFF_TRUNCATION_SUFFIX};
 
     const RECENT: &str = "-1 day";
     const OLD: &str = "-60 days";
@@ -925,70 +791,6 @@ mod tests {
     }
 
     #[test]
-    fn index_names_and_trailing_slashes_are_all_left_out_of_a_url() {
-        let key = |url: &str| UrlKey::parse(url).expect(url);
-        let docs = key("https://ex.com/docs");
-        for url in [
-            "https://ex.com/docs/index",
-            "https://ex.com/docs/index/",
-            "https://ex.com/docs/index.htm/",
-            "https://ex.com/docs/index/index.html",
-            "https://ex.com/docs//index.html",
-        ] {
-            assert_eq!(key(url), docs, "{url}");
-        }
-        assert_eq!(key("http://user:secret@ex.com/docs"), docs);
-        assert_ne!(key("https://ex.com/docs/myindex"), docs);
-        assert_eq!(UrlKey::parse("ftp://ex.com/docs"), None);
-    }
-
-    #[test]
-    fn percent_escapes_are_compared_by_the_byte_they_stand_for() {
-        let key = |tail: &str| UrlKey::parse(&format!("https://ex.com/{tail}")).expect(tail);
-        for (a, b) in [
-            ("it's", "it%27s"),
-            ("a|b", "a%7Cb"),
-            ("a~b", "a%7Eb"),
-            ("é", "%c3%a9"),
-            ("a&b=c+d", "a%26b%3Dc%2Bd"),
-            ("a%2fb%3f%23%25", "a%2Fb%3F%23%25"),
-            ("p?q=a|b", "p?q=a%7Cb"),
-            ("p?%71=%2f%26%3d%2b", "p?q=%2F%26%3D%2B"),
-            ("%69ndex.html", ""),
-            ("a%zz%4", "%61%zz%4"),
-            ("a//", "a"),
-        ] {
-            assert_eq!(key(a), key(b), "{a} {b}");
-        }
-        for (a, b) in [
-            ("a%2Fb", "a/b"),
-            ("a%3Fb", "a?b"),
-            ("a%23b", "a"),
-            ("a%2541", "a%41"),
-            // A decoded `%` would spell the escape that follows it.
-            ("a%252F", "a%2F"),
-            ("p?q=%252F", "p?q=%2F"),
-            ("a%25%00", "a%"),
-            ("p?q=%2F", "p?q=/"),
-            ("p?q=a?b", "p?q=a%3Fb"),
-            ("p?q=a%26b", "p?q=a&b"),
-            ("p?q=a%3Db", "p?q=a=b"),
-            ("p?q=a%2Bb", "p?q=a+b"),
-            ("p?q=%23", "p?q="),
-            ("p?q=%2541", "p?q=%41"),
-            // A `%` that starts no escape stays apart from an escaped one, also when
-            // decoding what follows it would spell an escape.
-            ("a%", "a%25"),
-            ("%%32%35", "%25"),
-            // Bytes that are not UTF-8 stay the bytes they are.
-            ("%ff", "%fe"),
-            ("%ff", "%EF%BF%BD"),
-        ] {
-            assert_ne!(key(a), key(b), "{a} {b}");
-        }
-    }
-
-    #[test]
     fn a_character_that_ends_a_url_matches_when_percent_encoded() {
         // A URL parser reads a raw `\` in a path as `/`, so a stored path holds it encoded.
         for ch in scan::NOT_IN_URLS.chars().chain([' ', '\u{a0}']) {
@@ -1212,38 +1014,6 @@ mod tests {
         f.page(1, "https://ex.com/a", "stale");
         f.cite("a.md", "https://ex.com/a");
         assert_eq!(f.run().summary.gone, 1);
-    }
-
-    #[test]
-    fn a_line_repeated_only_to_end_the_content_is_not_a_change() {
-        use crate::ingest::normalize::unified_diff;
-        // Old content, new content, lines added and removed. Stored content has no final
-        // newline.
-        for (old, new, counts) in [
-            ("a\nlast", "a\nlast\nmore", (1, 0)),
-            ("a\nlast\nmore", "a\nlast", (0, 1)),
-            ("a\nx", "a\ny", (1, 1)),
-            ("a\nb\nlast", "a\nc\nlast\nmore", (2, 1)),
-            ("a\nx", "a\nx\nx", (1, 0)),
-            // A moved line is one removed and one added, at the end too.
-            ("m\na\nb\nc\nd\ne", "a\nm\nb\nc\nd\ne", (1, 1)),
-            ("a\nb", "b\na", (1, 1)),
-        ] {
-            let diff = unified_diff(old, new);
-            assert_eq!(count_lines(&diff), counts, "{old:?} {new:?}: {diff}");
-        }
-        // Equal lines away from the end of the diff are two changes.
-        assert_eq!(count_lines("@@ -1 +1 @@\n-m\n+z\n+m\n c\n"), (2, 1));
-    }
-
-    #[test]
-    fn a_cut_diff_does_not_count_the_repeated_line() {
-        use crate::ingest::normalize::unified_diff;
-        let appended: String = (0..20_000).map(|i| format!("\nline {i}")).collect();
-        let diff = unified_diff("a\nlast", &format!("a\nlast{appended}"));
-        assert!(diff.ends_with(DIFF_TRUNCATION_SUFFIX));
-        let (added, removed) = count_lines(&diff);
-        assert!(added > 1000 && removed == 0, "{added} {removed}");
     }
 
     #[test]
