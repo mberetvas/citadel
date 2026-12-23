@@ -1128,4 +1128,31 @@ mod tests {
         assert_eq!(all.len(), 4, "the local Page has no URL");
         assert_eq!(stored_keys(&config, 1).expect("keys"), all);
     }
+
+    #[test]
+    fn links_in_footnotes_and_table_cells_are_read() {
+        let md = "Text[^1].\n\n[^1]: [f](f)\n\n|a|b|\n|-|-|\n| ` | [t](t) ` |\n";
+        assert_eq!(
+            links("https://ex.com/", md),
+            ["https://ex.com/f", "https://ex.com/t"]
+        );
+    }
+
+    #[test]
+    fn the_exclude_remark_is_about_every_url_of_the_top_group_alone() {
+        let mut source = web_source(500, &[], &["private"]);
+        source.origin = "https://ex.com/docs/v1".to_string();
+        // One URL of the top group `/docs/` is excluded, the other is not.
+        let md: &[(i64, &str)] = &[(1, "[a](v1/private/a) [b](v2)")];
+        let mixed = report(&source, &[], 1, md, 10).hint.expect("hint");
+        assert!(mixed.contains("--include patterns would cover"), "{mixed}");
+
+        // The top group is all excluded; a smaller group is not.
+        let top: &[(i64, &str)] = &[
+            (1, "[a](v1/private/a) [c](/api/c)"),
+            (2, "[a](v1/private/a)"),
+        ];
+        let hint = report(&source, &[], 1, top, 10).hint.expect("hint");
+        assert!(hint.contains("--exclude pattern keeps"), "{hint}");
+    }
 }
