@@ -20,6 +20,7 @@ pub struct Quote {
 }
 
 /// One step through a Markdown document with its syntax removed.
+#[derive(Clone)]
 enum Piece<'a> {
     Prose(&'a str),
     /// Code: its text counts, the quote marks in it do not.
@@ -31,30 +32,20 @@ enum Piece<'a> {
     Tag {
         raw: &'a str,
         /// In lower case.
-        name: &'a str,
-        closing: bool,
-    },
-}
-
-/// What was taken out of an HTML block before the rest of it was read as Markdown.
-enum Cut {
-    Tag {
-        raw: String,
         name: String,
         closing: bool,
     },
-    /// Text inside `<pre>`, `<code>`, `<script>` or `<style>`, which is not Markdown.
-    Code(String),
 }
 
-/// A character of a private-use plane stands for each cut, so that the Markdown around it,
-/// a link across a tag included, is read as one.
+/// A character of a private-use plane stands for each tag (and each run of verbatim text)
+/// taken out of an HTML block, so that the Markdown around it, a link across a tag
+/// included, is read as one.
 const FIRST_PLACEHOLDER: u32 = 0xF0000;
 
 /// The one reading of Markdown that quotes and Pages share, so that both lose the same
 /// syntax. Each piece comes with the bytes of `body` it was read from. `cuts` is given for
 /// the text of an HTML block, which has no positions of its own.
-fn walk(body: &str, cuts: Option<&[Cut]>, on: &mut dyn FnMut(Piece<'_>, Range<usize>)) {
+fn walk(body: &str, cuts: Option<&[Piece<'_>]>, on: &mut dyn FnMut(Piece<'_>, Range<usize>)) {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_FOOTNOTES
@@ -70,17 +61,7 @@ fn walk(body: &str, cuts: Option<&[Cut]>, on: &mut dyn FnMut(Piece<'_>, Range<us
             Event::Code(text) => emit(&text, true, at, cuts, on),
             Event::SoftBreak | Event::HardBreak => on(Piece::Prose("\n"), at),
             // One whole tag, or a comment.
-            Event::InlineHtml(tag) => scan(&tag, &mut |markup| match markup {
-                Markup::Text(text) => on(Piece::Prose(text), 0..0),
-                Markup::Tag { raw, name, closing } => on(
-                    Piece::Tag {
-                        raw,
-                        name: &name,
-                        closing,
-                    },
-                    0..0,
-                ),
-            }),
+            Event::InlineHtml(tag) => scan(&tag, &mut |piece| on(piece, 0..0)),
             // Read once only: an unfinished `<div` is an HTML block again inside itself.
             Event::Html(line) if cuts.is_some() => on(Piece::Prose(&line), at),
             Event::Html(line) => html.push_str(&line),
@@ -104,48 +85,38 @@ fn walk(body: &str, cuts: Option<&[Cut]>, on: &mut dyn FnMut(Piece<'_>, Range<us
     }
 }
 
-/// The pieces of one HTML block: its tags, and the text between them read as Markdown.
+/// The pieces of one HTML block: its tags, and the text between them read as Markdown,
+/// except inside `<pre>`, `<code>`, `<script>` and `<style>`.
 fn walk_html(html: &str, on: &mut dyn FnMut(Piece<'_>, Range<usize>)) {
     let (mut markdown, mut cuts) = (String::new(), Vec::new());
     let mut verbatim = 0usize;
-    scan(html, &mut |markup| {
-        let cut = match markup {
-            Markup::Text(text) if verbatim == 0 => {
+    scan(html, &mut |piece| {
+        let cut = match piece {
+            Piece::Prose(text) if verbatim == 0 => {
                 for line in text.split_inclusive('\n') {
                     // Indented HTML is not an indented code block.
-                    if markdown.is_empty() || markdown.ends_with('\n') {
-                        markdown.push_str(line.trim_start_matches([' ', '\t']));
+                    markdown.push_str(if markdown.is_empty() || markdown.ends_with('\n') {
+                        line.trim_start_matches([' ', '\t'])
                     } else {
-                        markdown.push_str(line);
-                    }
+                        line
+                    });
                 }
                 return;
             }
-            Markup::Text(text) => {
-                let mut decoded = String::new();
-                push_decoded(&mut decoded, text);
-                Cut::Code(decoded)
-            }
-            Markup::Tag { raw, name, closing } => {
-                if matches!(name.as_str(), "pre" | "code" | "script" | "style") {
-                    verbatim = if closing {
-                        verbatim.saturating_sub(1)
-                    } else {
-                        verbatim + 1
-                    };
-                }
-                Cut::Tag {
-                    raw: raw.to_string(),
-                    name,
-                    closing,
-                }
-            }
+            Piece::Prose(text) => Piece::Code(text),
+            tag => tag,
         };
+        if let Piece::Tag { name, closing, .. } = &cut {
+            if is_verbatim(name) {
+                verbatim = if *closing {
+                    verbatim.saturating_sub(1)
+                } else {
+                    verbatim + 1
+                };
+            }
+        }
         // Past the end of the plane (65k tags in one block) a tag is just dropped.
-        if let Some(mark) = u32::try_from(cuts.len())
-            .ok()
-            .and_then(|index| char::from_u32(FIRST_PLACEHOLDER + index))
-        {
+        if let Some(mark) = char::from_u32(FIRST_PLACEHOLDER + cuts.len() as u32) {
             markdown.push(mark);
             cuts.push(cut);
         }
@@ -153,12 +124,16 @@ fn walk_html(html: &str, on: &mut dyn FnMut(Piece<'_>, Range<usize>)) {
     walk(&markdown, Some(&cuts), on);
 }
 
+fn is_verbatim(name: &str) -> bool {
+    matches!(name, "pre" | "code" | "script" | "style")
+}
+
 /// `text` as prose or code, with what was cut from it put back.
 fn emit(
     text: &str,
     code: bool,
     at: Range<usize>,
-    cuts: Option<&[Cut]>,
+    cuts: Option<&[Piece<'_>]>,
     on: &mut dyn FnMut(Piece<'_>, Range<usize>),
 ) {
     let piece = |text| {
@@ -183,18 +158,15 @@ fn emit(
             chunk
         };
         if !words.is_empty() {
-            on(piece(words), 0..0);
+            on(piece(words), at.clone());
         }
         match cut {
-            Some(Cut::Code(text)) => on(Piece::Code(text), 0..0),
-            Some(Cut::Tag { raw, name, closing }) => on(
-                Piece::Tag {
-                    raw,
-                    name,
-                    closing: *closing,
-                },
-                0..0,
-            ),
+            Some(Piece::Code(verbatim)) => {
+                let mut decoded = String::new();
+                push_decoded(&mut decoded, verbatim);
+                on(Piece::Code(&decoded), at.clone());
+            }
+            Some(tag) => on(tag.clone(), at.clone()),
             None => {}
         }
     }
@@ -220,59 +192,44 @@ const BLOCK_ELEMENTS: &[&str] = &[
     "td", "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul",
 ];
 
-enum Markup<'a> {
-    Text(&'a str),
-    Tag {
-        raw: &'a str,
-        name: String,
-        closing: bool,
-    },
-}
-
 /// `html` as its tags and the text between them, comments and declarations dropped. Linear:
 /// a closer that is missing once is not looked for again.
-fn scan<'a>(html: &'a str, on: &mut dyn FnMut(Markup<'a>)) {
+fn scan<'a>(html: &'a str, on: &mut dyn FnMut(Piece<'a>)) {
     let (mut comment_ends, mut angle_ends) = (true, true);
     let (mut text_from, mut at) = (0, 0);
     while let Some(found) = html[at..].find('<') {
         let start = at + found;
         let rest = &html[start..];
         at = start + 1;
-        let (length, tag) = if rest.starts_with("<!--") {
-            let end = comment_ends.then(|| rest[4..].find("-->")).flatten();
-            comment_ends = end.is_some();
-            match end {
-                Some(end) => (end + 7, None),
-                None => continue,
-            }
-        } else if rest.starts_with("<!") || rest.starts_with("<?") {
-            let end = angle_ends.then(|| rest.find('>')).flatten();
-            angle_ends = end.is_some();
-            match end {
-                Some(end) => (end + 1, None),
-                None => continue,
-            }
+        let comment = rest.starts_with("<!--");
+        let (length, tag) = if comment || rest.starts_with("<!") || rest.starts_with("<?") {
+            let (closer, there) = if comment {
+                ("-->", &mut comment_ends)
+            } else {
+                (">", &mut angle_ends)
+            };
+            let end = there.then(|| rest.find(closer)).flatten();
+            *there = end.is_some();
+            let Some(end) = end else { continue };
+            (end + closer.len(), None)
         } else {
-            match tag_at(rest) {
-                Some((length, name, closing)) => (length, Some((name, closing))),
-                None => continue,
-            }
+            let Some((length, name, closing)) = tag_at(rest) else {
+                continue;
+            };
+            (length, Some((name, closing)))
         };
         if start > text_from {
-            on(Markup::Text(&html[text_from..start]));
+            on(Piece::Prose(&html[text_from..start]));
         }
         if let Some((name, closing)) = tag {
-            on(Markup::Tag {
-                raw: &rest[..length],
-                name,
-                closing,
-            });
+            let raw = &rest[..length];
+            on(Piece::Tag { raw, name, closing });
         }
         at = start + length;
         text_from = at;
     }
     if html.len() > text_from {
-        on(Markup::Text(&html[text_from..]));
+        on(Piece::Prose(&html[text_from..]));
     }
 }
 
@@ -339,12 +296,28 @@ fn push_decoded(out: &mut String, text: &str) {
     out.push_str(rest);
 }
 
+/// Add `range`, which ends last, to sorted ranges that are apart, taking in those inside it.
+fn nest<T>(ranges: &mut Vec<(Range<usize>, T)>, range: Range<usize>, value: T) {
+    while ranges
+        .last()
+        .is_some_and(|(inner, _)| inner.start >= range.start)
+    {
+        ranges.pop();
+    }
+    ranges.push((range, value));
+}
+
+fn within<T>(ranges: &[(Range<usize>, T)], at: usize) -> bool {
+    let next = ranges.partition_point(|(range, _)| range.end <= at);
+    ranges.get(next).is_some_and(|(range, _)| range.start <= at)
+}
+
 /// The whole answer as one text, with where its blocks end, its code and its quotes.
 #[derive(Default)]
 struct Answer {
     text: String,
     /// The byte ranges of `text` that are code, sorted and apart.
-    code: Vec<Range<usize>>,
+    code: Vec<(Range<usize>, ())>,
     /// The byte ranges of `text` that are tags, in order.
     tags: Vec<Range<usize>>,
     /// Where each run of prose in `text` starts, and the source bytes it was read from.
@@ -361,42 +334,14 @@ impl Answer {
         self.breaks.push(self.text.len());
     }
 
-    /// Mark `text[start..]` as code, taking in the ranges inside it.
     fn mark_code(&mut self, start: usize) {
-        while self.code.last().is_some_and(|range| range.start >= start) {
-            self.code.pop();
-        }
-        self.code.push(start..self.text.len());
+        nest(&mut self.code, start..self.text.len(), ());
     }
 
     fn push_code(&mut self, text: &str) {
         let start = self.text.len();
         self.text.push_str(text);
         self.mark_code(start);
-    }
-
-    /// Mark `text[start..]` as a block quote, taking in the ones inside it.
-    fn mark_quoted(&mut self, start: usize, source: Option<Range<usize>>) {
-        while self
-            .quoted
-            .last()
-            .is_some_and(|(range, _)| range.start >= start)
-        {
-            self.quoted.pop();
-        }
-        self.quoted.push((start..self.text.len(), source));
-    }
-
-    fn is_code(&self, at: usize) -> bool {
-        let next = self.code.partition_point(|range| range.end <= at);
-        self.code.get(next).is_some_and(|range| range.start <= at)
-    }
-
-    fn is_quoted(&self, at: usize) -> bool {
-        let next = self.quoted.partition_point(|(range, _)| range.end <= at);
-        self.quoted
-            .get(next)
-            .is_some_and(|(range, _)| range.start <= at)
     }
 
     /// The source byte that the byte of `text` at `at` was read from.
@@ -458,12 +403,12 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
         }
         Piece::QuoteEnd => {
             if let Some((start, source)) = markdown_quotes.pop() {
-                answer.mark_quoted(start, Some(source));
+                nest(&mut answer.quoted, start..answer.text.len(), Some(source));
                 answer.line_break();
             }
         }
         Piece::Tag { raw, name, closing } => {
-            let is_code = matches!(name, "pre" | "code" | "script" | "style");
+            let (name, is_code) = (name.as_str(), is_verbatim(&name));
             if closing && is_code {
                 if let Some(start) = code.pop() {
                     answer.mark_code(start);
@@ -474,7 +419,7 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
                 if !closing {
                     html_quotes.push(answer.text.len());
                 } else if let Some(start) = html_quotes.pop() {
-                    answer.mark_quoted(start, None);
+                    nest(&mut answer.quoted, start..answer.text.len(), None);
                     answer.line_break();
                 }
             } else if name == "br" {
@@ -496,7 +441,7 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
     let mut found: Vec<(usize, Quote)> = Vec::new();
     let mut start = 0;
     for &end in answer.breaks.iter().chain([&answer.text.len()]) {
-        if !answer.is_quoted(start) {
+        if !within(&answer.quoted, start) {
             pair_marks(body, &answer, start..end, &mut found);
         }
         start = end;
@@ -547,7 +492,7 @@ fn without_attribution(answer: &Answer, range: Range<usize>) -> (usize, bool) {
             .is_some_and(|rest| rest.starts_with(char::is_whitespace))
     });
     let other_text = !quote[..newline].trim().is_empty();
-    if attributes && other_text && !answer.is_code(range.start + quote.len() - line.len()) {
+    if attributes && other_text && !within(&answer.code, range.start + quote.len() - line.len()) {
         (newline, true)
     } else {
         (quote.len(), false)
@@ -563,7 +508,7 @@ fn pair_marks(body: &str, answer: &Answer, block: Range<usize>, found: &mut Vec<
     let mut curly = Vec::new();
     for (at, mark) in text[block.clone()].match_indices(['"', '“', '”']) {
         let at = block.start + at;
-        if answer.is_code(at) {
+        if within(&answer.code, at) {
             continue;
         }
         let after = at + mark.len();
@@ -616,7 +561,7 @@ pub fn plain_text(markdown: &str, tags: bool) -> String {
             out.push_str(&tag_word(raw));
             out.push(' ');
         }
-        Piece::Tag { name, .. } if BLOCK_ELEMENTS.contains(&name) => out.push('\n'),
+        Piece::Tag { name, .. } if BLOCK_ELEMENTS.contains(&name.as_str()) => out.push('\n'),
         Piece::Tag { .. } => {}
     });
     out
