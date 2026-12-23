@@ -319,11 +319,11 @@ A context pack is a documentation excerpt you can commit next to `AGENTS.md`, so
 
 ```bash
 citadel pack build "incremental model" --source dbt --output docs/dbt-pack.md
-citadel pack check docs/dbt-pack.md     # exit 1 once the vault's text differs
+citadel pack check docs/dbt-pack.md     # exit 1 once the vault no longer matches
 citadel pack refresh docs/dbt-pack.md
 ```
 
-A pack kept inside a local Source is never packed into itself. Citadel does not write a pack over its database or inside its data directory. The budget (`--max-words`) counts words, not tokens: Citadel ships no tokenizer. `check` says whether the packed text is still in the vault; it does not look for better matches added since (`refresh` does). It compares with the vault on that machine, so sync first.
+A pack kept inside a local Source is never packed into itself. Citadel does not write a pack over its database or inside its data directory. The budget (`--max-words`) counts words, not tokens: Citadel ships no model tokenizer. `check` says whether the packed text is still in the vault; it does not look for better matches added since (`refresh` does). It compares with the vault on that machine, so sync first.
 
 ### Update checks
 
