@@ -331,7 +331,7 @@ Read "likely" as a guess:
 - Only the last recorded change of a Page is seen, and at most 64 KB of its diff. The output marks an incomplete one.
 - A removal is missed while the Page still mentions the name anywhere, a comment included. One can be reported that is none when markup now splits the name.
 - Deprecation notices are found by English words that stand on one line.
-- Raw HTML is read best effort.
+- Raw HTML is read best effort, and only for deprecation notices.
 - A 2 MB Page with 100,000 names takes roughly 50 to 100 times its size in memory.
 
 The [specification](Docs/SPEC.md#ranked-changes-changes) has the exact rules and limits.
