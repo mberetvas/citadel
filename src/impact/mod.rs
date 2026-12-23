@@ -391,10 +391,11 @@ fn count_lines(diff: &str) -> (u64, u64) {
         .lines()
         .skip_while(|line| !line.starts_with("@@"))
         .collect();
+    // The block of `-` and `+` lines that ends the diff, led by the line before it.
     let block = hunks
         .iter()
         .rposition(|line| !line.starts_with(['+', '-']))
-        .map_or(0, |context| context + 1);
+        .unwrap_or(0);
     let last = hunks.split_off(block);
     let marked = |lines: &[&str], mark| lines.iter().filter(|l| l.starts_with(mark)).count() as u64;
     let added = marked(&hunks, '+') + marked(&last, '+');
