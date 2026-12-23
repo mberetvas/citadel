@@ -19,7 +19,7 @@ use crate::sources::origin::{HostLookup, OriginRoute};
 
 mod collected;
 mod connect;
-pub mod gaps;
+pub(crate) mod gaps;
 
 pub(crate) use collected::extract_html_markdown_and_title;
 use collected::{fetched_ok, Collected, CollectedPages, LaterCrawl, PageCounts, NAVIGATED_AWAY};

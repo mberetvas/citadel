@@ -1919,7 +1919,8 @@ mod tests {
                 "totals": {"missed": 2, "out_of_scope": 1, "external": 1},
                 "hint": "Run `citadel sync docs`; its max depth or robots.txt may keep these \
                          pages out. A new Source or --include patterns would cover the top \
-                         out-of-scope group.",
+                         out-of-scope group. --include patterns replace the path prefix, so list \
+                         that too.",
             }]})
         );
     }

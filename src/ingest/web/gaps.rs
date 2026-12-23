@@ -12,7 +12,9 @@ use super::{trim_index, web_origin_and_scope, WebScope};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::split_yaml_frontmatter;
-use crate::ingest::{all_sources, find_source_by_name, read_vault, SourceKind, SourceRecord};
+use crate::ingest::{
+    all_sources, find_source_by_name, read_vault, stored_count, SourceKind, SourceRecord,
+};
 use crate::sources::MAX_ALLOWED_PAGES;
 
 /// The host an older version of the converter resolved relative links against.
@@ -119,7 +121,7 @@ fn normalize_escapes(text: &str) -> String {
 }
 
 /// Why a linked URL has no Page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
 enum GapKind {
     /// The Source's scope would store it. The vault does not say why it is not there.
     Missed,
@@ -158,6 +160,8 @@ fn classify(scope: &WebScope, link: &Url) -> Option<(GapKind, Url)> {
 struct Gap {
     kind: GapKind,
     url: Url,
+    /// Whether an exclude pattern matches every linked spelling.
+    excluded: bool,
     linking_pages: HashSet<i64>,
 }
 
@@ -166,6 +170,11 @@ struct Gap {
 struct Tally(HashMap<String, Gap>);
 
 impl Tally {
+    /// Forget the gaps that a Page with one of these coverage keys covers.
+    fn drop_covered(&mut self, stored: &HashSet<String>) {
+        self.0.retain(|_, gap| !is_covered(stored, &gap.url));
+    }
+
     /// Count the uncovered links of one Page. `stored` holds the coverage key of every Page
     /// of the vault that is at a URL.
     fn add_page(
@@ -185,8 +194,11 @@ impl Tally {
             let gap = self.0.entry(coverage_key(&url)).or_insert_with(|| Gap {
                 kind,
                 url: url.clone(),
+                excluded: true,
                 linking_pages: HashSet::new(),
             });
+            // Assets never get this far, so a URL the scope denies is an excluded one.
+            gap.excluded &= scope.deny_set.is_match(url.as_str());
             // Of the spellings of one Page, keep the one a Sync would store, then the
             // shortest, then the first by text, so the result does not depend on the order
             // Pages are read in.
@@ -209,7 +221,7 @@ fn is_covered(stored: &HashSet<String>, link: &Url) -> bool {
 }
 
 /// The report of `citadel gaps`.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct GapReport {
     pub sources: Vec<SourceGaps>,
 }
@@ -320,13 +332,7 @@ fn host_label(url: &Url) -> String {
 }
 
 /// One Source's gaps, each list cut to `limit`.
-fn source_gaps(
-    source: &SourceRecord,
-    scope: &WebScope,
-    pages: u64,
-    tally: Tally,
-    limit: usize,
-) -> SourceGaps {
+fn source_gaps(source: &SourceRecord, pages: u64, tally: Tally, limit: usize) -> SourceGaps {
     let gaps: Vec<&Gap> = tally.0.values().collect();
     let of_kind = |kind| -> Vec<&Gap> { gaps.iter().copied().filter(|g| g.kind == kind).collect() };
     let missed_gaps = of_kind(GapKind::Missed);
@@ -354,12 +360,11 @@ fn source_gaps(
     let prefixes = group(&outside, first_segment);
     let hosts = group(&external, host_label);
 
-    // Assets never get this far, so a URL the scope denies is an excluded one.
     let top_is_excluded = prefixes.first().is_some_and(|top| {
         outside
             .iter()
             .filter(|gap| first_segment(&gap.url) == top.name)
-            .all(|gap| scope.deny_set.is_match(gap.url.as_str()))
+            .all(|gap| gap.excluded)
     });
 
     SourceGaps {
@@ -438,8 +443,7 @@ fn hint(
             );
         } else {
             let budget = (pages + totals.missed as u64)
-                .div_ceil(100)
-                .saturating_mul(100)
+                .next_multiple_of(100)
                 .min(u64::from(MAX_ALLOWED_PAGES));
             hints.push(format!(
                 "The page budget is used up: `{}`.",
@@ -458,7 +462,7 @@ fn hint(
             };
             hints.push(format!(
                 "A new Source or --include patterns would cover the top out-of-scope \
-                 group{excluded}."
+                 group{excluded}. --include patterns replace the path prefix, so list that too."
             ));
         }
     }
@@ -474,7 +478,7 @@ const URI_BATCH: u32 = 5_000;
 /// `limit`. Never writes, never fetches, and never creates a missing vault.
 pub fn coverage_gaps(config: &VaultConfig, name: Option<&str>, limit: usize) -> Result<GapReport> {
     let sources = web_sources(config, name)?;
-    let stored = stored_keys(config, URI_BATCH)?;
+    let stored = stored_keys(config, None, URI_BATCH)?;
     let sources = sources
         .iter()
         .map(|source| check_source(config, source, &stored, limit))
@@ -515,24 +519,40 @@ fn for_each_batch<T>(
     }
 }
 
-/// The ids and URIs of the next Pages after Page id `after`, at most `limit` of them.
-fn uris_after(conn: &Connection, after: i64, limit: u32) -> Result<Vec<(i64, String)>> {
-    let mut stmt = conn.prepare("SELECT id, uri FROM pages WHERE id > ?1 ORDER BY id LIMIT ?2")?;
+/// The ids and URIs of the next Pages after Page id `after`, of one Source or of all, at
+/// most `limit` of them.
+fn uris_after(
+    conn: &Connection,
+    source_id: Option<i64>,
+    after: i64,
+    limit: u32,
+) -> Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, uri FROM pages
+         WHERE id > ?1 AND (?2 IS NULL OR source_id = ?2)
+         ORDER BY id LIMIT ?3",
+    )?;
     let rows = stmt
-        .query_map((after, limit), |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map((after, source_id, limit), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
-/// The coverage key of every Page of the vault, whatever its Source and status.
-fn stored_keys(config: &VaultConfig, batch_size: u32) -> Result<HashSet<String>> {
+/// The coverage key of every Page of one Source or of the whole vault, whatever its status.
+fn stored_keys(
+    config: &VaultConfig,
+    source_id: Option<i64>,
+    batch_size: u32,
+) -> Result<HashSet<String>> {
     let mut keys = HashSet::new();
     for_each_batch(
         |after| {
             read_vault(
                 config,
                 || Ok(Vec::new()),
-                |conn| uris_after(conn, after, batch_size),
+                |conn| uris_after(conn, source_id, after, batch_size),
             )
         },
         |(id, _)| *id,
@@ -571,7 +591,7 @@ fn active_pages_after(
             Ok(PageText {
                 id: row.get(0)?,
                 uri: row.get(1)?,
-                markdown: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                markdown: row.get(2)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -583,12 +603,11 @@ fn page_count(config: &VaultConfig, source_id: i64) -> Result<u64> {
         config,
         || Ok(0),
         |conn| {
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM pages WHERE source_id = ?1",
+            Ok(conn.query_row(
+                "SELECT COUNT(*) AS pages FROM pages WHERE source_id = ?1",
                 [source_id],
-                |row| row.get(0),
-            )?;
-            Ok(u64::try_from(count).unwrap_or_default())
+                |row| stored_count(row, "pages"),
+            )?)
         },
     )
 }
@@ -599,13 +618,12 @@ fn check_source(
     stored: &HashSet<String>,
     limit: usize,
 ) -> Result<SourceGaps> {
-    let pages = page_count(config, source.id)?;
     let scope = match web_origin_and_scope(source) {
         Ok((_, scope)) => scope,
         Err(err) => {
             return Ok(SourceGaps {
                 error: Some(err.to_string()),
-                ..unchecked(source, pages)
+                ..unchecked(source, page_count(config, source.id)?)
             })
         }
     };
@@ -627,7 +645,11 @@ fn check_source(
             }
         },
     )?;
-    Ok(source_gaps(source, &scope, pages, tally, limit))
+    // A Sync of this Source may have committed since `stored` was read: a Page it added
+    // is not missing.
+    tally.drop_covered(&stored_keys(config, Some(source.id), URI_BATCH)?);
+    let pages = page_count(config, source.id)?;
+    Ok(source_gaps(source, pages, tally, limit))
 }
 
 #[cfg(test)]
@@ -798,7 +820,7 @@ mod tests {
             let links = page_links("https://ex.com/docs/p", md);
             tally.add_page(&scope, &stored, *id, links);
         }
-        source_gaps(source, &scope, stored_pages, tally, limit)
+        source_gaps(source, stored_pages, tally, limit)
     }
 
     #[test]
@@ -1177,9 +1199,11 @@ mod tests {
     #[test]
     fn every_stored_page_covers_whatever_the_batch_it_is_read_in() {
         let (_dir, config, _conn) = seeded_vault();
-        let all = stored_keys(&config, URI_BATCH).expect("keys");
+        let all = stored_keys(&config, None, URI_BATCH).expect("keys");
         assert_eq!(all.len(), 4, "the local Page has no URL");
-        assert_eq!(stored_keys(&config, 1).expect("keys"), all);
+        assert_eq!(stored_keys(&config, None, 1).expect("keys"), all);
+        let other = stored_keys(&config, Some(2), 1).expect("keys");
+        assert_eq!(other, HashSet::from([key("https://other.com/held")]));
     }
 
     #[test]
@@ -1258,7 +1282,7 @@ mod tests {
              VALUES (1, 'https://ex.com/docs/b', '', 'h');",
         )
         .expect("seed");
-        let uris = uris_after(&conn, 1, 2).expect("uris");
+        let uris = uris_after(&conn, None, 1, 2).expect("uris");
         let ids: Vec<i64> = uris.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, [2, 3]);
         let pages = active_pages_after(&conn, 1, 0, 2).expect("pages");
@@ -1343,5 +1367,50 @@ mod tests {
             let once = key(url);
             assert_eq!(key(&format!("https://{once}")), once, "{url}");
         }
+    }
+
+    #[test]
+    fn one_spelling_no_exclude_matches_keeps_the_include_remark() {
+        let source = web_source(500, &[], &["/api/b"]);
+        for md in ["[1](/api/b) [2](/api/b.md)", "[1](/api/b.md) [2](/api/b)"] {
+            let hint = report(&source, &[], 1, &[(1, md)], 10).hint.expect("hint");
+            assert!(
+                hint.contains("(an --exclude pattern still applies)"),
+                "{md}: {hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_include_remark_warns_that_includes_replace_the_path_prefix() {
+        let gaps = report(
+            &web_source(500, &[], &[]),
+            &[],
+            1,
+            &[(1, "[a](/api/a)")],
+            10,
+        );
+        let hint = gaps.hint.expect("hint");
+        assert!(
+            hint.contains("--include patterns replace the path prefix, so list that too"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn a_page_a_sync_stores_during_the_run_is_not_missed() {
+        let (_dir, config, conn) = seeded_vault();
+        let stored_before = stored_keys(&config, None, URI_BATCH).expect("keys");
+        // A Sync of `docs` commits after the first read of the keys.
+        conn.execute(
+            "INSERT INTO pages (source_id, uri, content_md, content_hash)
+             VALUES (1, 'https://ex.com/docs/gone', '', 'h')",
+            [],
+        )
+        .expect("insert");
+        let source = find_source_by_name(&config, "docs").expect("source");
+        let gaps = check_source(&config, &source, &stored_before, 10).expect("gaps");
+        assert_eq!(gaps.totals.missed, 0, "{:?}", gaps.missed);
+        assert_eq!(gaps.pages, 4);
     }
 }

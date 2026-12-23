@@ -624,7 +624,7 @@ fn stored_limit(row: &Row<'_>, column: &str, default: u32) -> rusqlite::Result<u
 }
 
 /// A stored non-negative count; a negative value (only a hand edit can store one) reads as 0.
-fn stored_count(row: &Row<'_>, column: &str) -> rusqlite::Result<u64> {
+pub(crate) fn stored_count(row: &Row<'_>, column: &str) -> rusqlite::Result<u64> {
     let raw: i64 = row.get(column)?;
     Ok(u64::try_from(raw).unwrap_or(0))
 }
