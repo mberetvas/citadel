@@ -93,7 +93,7 @@ pub fn verify(
     } in extract_quotes(markdown)
     {
         let words = words_of(&tagged);
-        if words < min_words.max(1) {
+        if words < min_words {
             report.summary.skipped += 1;
         } else {
             quotes.push(Search {
@@ -461,7 +461,6 @@ fn is_punctuation(c: char) -> bool {
             | ':'
             | '!'
             | '?'
-            | '…'
             | '"'
             | '\''
             | '«'
@@ -559,9 +558,6 @@ fn find(page: &[String], quote: &[String], from: usize) -> Option<usize> {
     };
     // Inner words need one word of the page before them and one after.
     let (start, stop) = (from + 1, page.len().checked_sub(1)?);
-    if start + inner.len() > stop {
-        return None;
-    }
     if inner.is_empty() {
         // Here `at` is where the last word sits.
         return (start..page.len())
@@ -2404,7 +2400,7 @@ mod tests {
     fn each_punctuation_mark_is_ignored_at_an_end_and_no_sign_is() {
         let brackets = "()[]{}\u{ff08}\u{ff09}\u{ff3b}\u{ff3d}\u{ff5b}\u{ff5d}【】〔〕〈〉《》";
         let others = ",;:!?\"'«»‹›。，、；：！？．＂＇「」『』｡､｢｣";
-        for mark in brackets.chars().chain(others.chars()).chain(['.', '…']) {
+        for mark in brackets.chars().chain(others.chars()).chain(['.']) {
             let word = format!("{mark}word{mark}");
             assert_eq!(loosened(&word, true, true), "word", "{mark}");
         }

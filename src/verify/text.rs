@@ -509,7 +509,6 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
         Piece::QuoteEnd => {
             if let Some((start, source)) = markdown_quotes.pop() {
                 nest(&mut answer.quoted, start..answer.text.len(), Some(source));
-                answer.line_break();
             }
         }
         Piece::Tag(tag) => {
@@ -523,7 +522,6 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
                 } else if tag.closes() {
                     if let Some(start) = html_quotes.pop() {
                         nest(&mut answer.quoted, start..answer.text.len(), None);
-                        answer.line_break();
                     }
                 }
             } else if tag.name == "br" {
@@ -667,7 +665,7 @@ fn pair_marks(body: &str, answer: &Answer, block: Range<usize>, found: &mut Vec<
         }
     }
     // A span inside another one is part of that quote, not a quote of its own.
-    spans.sort_by_key(|(_, span)| (span.start, std::cmp::Reverse(span.end)));
+    spans.sort_by_key(|(open, _)| *open);
     let mut covered = 0;
     for (open, span) in spans {
         if span.end > covered {
