@@ -59,7 +59,7 @@ pub struct AffectedPage {
     /// `None` also when the stored diff was omitted because the safety policy tightened.
     pub lines_added: Option<u64>,
     pub lines_removed: Option<u64>,
-    /// The stored diff was cut at its size cap, so the counts are too low.
+    /// The stored diff was cut at its size cap, so the counts may be too low.
     pub diff_truncated: bool,
     pub cited_at: Vec<Citation>,
 }
@@ -89,14 +89,15 @@ pub struct Report {
 struct UrlKey {
     host: String,
     port: Option<u16>,
-    path: String,
-    query: Option<String>,
+    path: Vec<u8>,
+    query: Option<Vec<u8>>,
 }
 
 impl UrlKey {
     /// `None` for anything but an `http(s)` URL with a host. The scheme, the fragment and
     /// userinfo are left out, as are trailing `/`s and index names: all of them, so that
-    /// `/a/index/` and `/a/index/index.html` stay one key.
+    /// `/a/index/` and `/a/index/index.html` stay one key. Path and query are held as
+    /// [`percent_normalized`] bytes.
     fn parse(raw: &str) -> Option<Self> {
         let url = Url::parse(raw).ok()?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -105,8 +106,11 @@ impl UrlKey {
         Some(Self {
             host: url.host_str()?.to_string(),
             port: url.port(),
-            path: without_index(url.path()).to_string(),
-            query: url.query().filter(|q| !q.is_empty()).map(str::to_string),
+            path: without_index(&percent_normalized(url.path(), b"/?#%")).to_vec(),
+            query: url
+                .query()
+                .filter(|q| !q.is_empty())
+                .map(|q| percent_normalized(q, b"/?#%&=+")),
         })
     }
 
@@ -118,15 +122,15 @@ impl UrlKey {
             query: None,
             ..self.clone()
         };
-        let at = |path: &str| Self {
-            path: path.to_string(),
+        let at = |path: Vec<u8>| Self {
+            path,
             ..plain.clone()
         };
-        let twins = match plain.path.strip_suffix(".md") {
-            Some(page) => vec![at(without_index(page))],
+        let twins = match plain.path.strip_suffix(b".md") {
+            Some(page) => vec![at(without_index(page).to_vec())],
             None => vec![
-                at(&format!("{}.md", plain.path)),
-                at(&format!("{}/index.md", plain.path)),
+                at([&plain.path[..], b".md"].concat()),
+                at([&plain.path[..], b"/index.md"].concat()),
             ],
         };
         // Without a query the first two are the same address, which is harmless.
@@ -136,14 +140,52 @@ impl UrlKey {
     }
 }
 
+/// A path or query as the bytes it stands for, so that two spellings compare equal. An
+/// escape of a byte in `reserved` stays an escape, with upper-case digits: written out,
+/// that character could mean something else. A `%` that starts no escape is marked `%\0`,
+/// so that it never equals an escape, whatever the bytes after it decode to.
+fn percent_normalized(part: &str, reserved: &[u8]) -> Vec<u8> {
+    let bytes = part.as_bytes();
+    let digit = |at: usize| bytes.get(at).and_then(|&b| char::from(b).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        if byte != b'%' {
+            out.push(byte);
+            continue;
+        }
+        let Some((high, low)) = digit(at).zip(digit(at + 1)) else {
+            out.extend(*b"%\0");
+            continue;
+        };
+        let decoded = (high * 16 + low) as u8;
+        if reserved.contains(&decoded) {
+            out.push(b'%');
+            out.extend(bytes[at..at + 2].to_ascii_uppercase());
+        } else {
+            out.push(decoded);
+        }
+        at += 2;
+    }
+    out
+}
+
 /// `path` without its trailing `/`s and index names.
-fn without_index(path: &str) -> &str {
-    let mut path = path.trim_end_matches('/');
+fn without_index(path: &[u8]) -> &[u8] {
+    let mut path = without_slashes(path);
     while let Some(shorter) = ["/index.html", "/index.htm", "/index"]
         .iter()
-        .find_map(|index| path.strip_suffix(index))
+        .find_map(|index| path.strip_suffix(index.as_bytes()))
     {
-        path = shorter.trim_end_matches('/');
+        path = without_slashes(shorter);
+    }
+    path
+}
+
+fn without_slashes(mut path: &[u8]) -> &[u8] {
+    while let Some(shorter) = path.strip_suffix(b"/") {
+        path = shorter;
     }
     path
 }
@@ -224,7 +266,7 @@ fn match_pages(
             continue;
         };
         for (source, page) in found {
-            // A Sync marks the copy it merged into another Page Stale: the document is
+            // A Stale Page may be a copy a Sync merged into another: then the document is
             // still there.
             let page = match page.verdict {
                 Verdict::Gone => candidates
@@ -281,7 +323,7 @@ fn match_pages(
 
 /// The vault's Pages by URL, one per Source: URIs of one Source that compare equal are
 /// copies of one document (a Sync marks a merged URL alias Stale), so the active one
-/// speaks for it, a changed one first, then an Error page.
+/// speaks for it, a changed one first, then an Error page, then a Stale one.
 fn index_pages(
     conn: &Connection,
     since_secs: i64,
@@ -744,6 +786,79 @@ mod tests {
         assert_eq!(key("http://user:secret@ex.com/docs"), docs);
         assert_ne!(key("https://ex.com/docs/myindex"), docs);
         assert_eq!(UrlKey::parse("ftp://ex.com/docs"), None);
+    }
+
+    #[test]
+    fn percent_escapes_are_compared_by_the_byte_they_stand_for() {
+        let key = |tail: &str| UrlKey::parse(&format!("https://ex.com/{tail}")).expect(tail);
+        for (a, b) in [
+            ("it's", "it%27s"),
+            ("a|b", "a%7Cb"),
+            ("a~b", "a%7Eb"),
+            ("é", "%c3%a9"),
+            ("a&b=c+d", "a%26b%3Dc%2Bd"),
+            ("a%2fb%3f%23%25", "a%2Fb%3F%23%25"),
+            ("p?q=a|b", "p?q=a%7Cb"),
+            ("p?%71=%2f%26%3d%2b", "p?q=%2F%26%3D%2B"),
+            ("%69ndex.html", ""),
+            ("a%zz%4", "%61%zz%4"),
+        ] {
+            assert_eq!(key(a), key(b), "{a} {b}");
+        }
+        for (a, b) in [
+            ("a%2Fb", "a/b"),
+            ("a%3Fb", "a?b"),
+            ("a%23b", "a"),
+            ("a%2541", "a%41"),
+            ("p?q=a%26b", "p?q=a&b"),
+            ("p?q=a%3Db", "p?q=a=b"),
+            ("p?q=a%2Bb", "p?q=a+b"),
+            ("p?q=%23", "p?q="),
+            ("p?q=%2541", "p?q=%41"),
+            // A `%` that starts no escape stays apart from an escaped one, also when
+            // decoding what follows it would spell an escape.
+            ("a%", "a%25"),
+            ("%%32%35", "%25"),
+            // Bytes that are not UTF-8 stay the bytes they are.
+            ("%ff", "%fe"),
+            ("%ff", "%EF%BF%BD"),
+        ] {
+            assert_ne!(key(a), key(b), "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn a_character_that_ends_a_url_matches_when_percent_encoded() {
+        // A URL parser reads a raw `\` in a path as `/`, so a stored path holds it encoded.
+        for ch in scan::NOT_IN_URLS.chars().chain([' ', '\u{a0}']) {
+            let mut utf8 = [0; 4];
+            let encoded: String = ch
+                .encode_utf8(&mut utf8)
+                .bytes()
+                .map(|byte| format!("%{byte:02X}"))
+                .collect();
+            let key = |url: String| UrlKey::parse(&url).expect("url");
+            if ch != '\\' {
+                assert_eq!(
+                    key(format!("https://ex.com/a{ch}b")),
+                    key(format!("https://ex.com/a{encoded}b")),
+                    "path {ch:?}"
+                );
+            }
+            assert_eq!(
+                key(format!("https://ex.com/p?q=a{ch}b")),
+                key(format!("https://ex.com/p?q=a{encoded}b")),
+                "query {ch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_with_a_literal_quote_is_cited_percent_encoded() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/it's", "stale");
+        f.cite("a.md", "https://ex.com/it%27s");
+        assert_eq!(f.run().summary.gone, 1);
     }
 
     #[test]

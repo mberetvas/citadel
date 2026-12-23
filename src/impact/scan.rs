@@ -39,11 +39,12 @@ pub struct FoundUrl {
 pub struct Scan {
     pub files_scanned: usize,
     pub urls: Vec<FoundUrl>,
-    /// Files and directories that could not be read.
+    /// Files and directories that could not be read, and a named file that was skipped.
     pub warnings: Vec<String>,
 }
 
-/// Collect every URL in the file or directory at `root`, in sorted path order.
+/// Collect the URLs of the file at `root`, or of the files under that directory, in sorted
+/// path order.
 pub fn scan(root: &Path, excludes: &[String]) -> Result<Scan> {
     let excludes = excludes
         .iter()
@@ -226,12 +227,12 @@ fn extract_urls(line: &str) -> Vec<&str> {
     urls
 }
 
-/// Delimiters, and the typographic marks prose puts around a link; a URL holds them only
-/// percent-encoded.
-const NOT_IN_URLS: &str = "<>\"'`\\{}|^“”‘’«»…";
+/// Delimiters, and the typographic marks prose puts around a link: a cited URL ends at
+/// one, so one that belongs to the URL has to be percent-encoded.
+pub(super) const NOT_IN_URLS: &str = "<>\"'`\\{}|^“”‘’«»…";
 
-/// How much of `rest` (what follows `://`) belongs to the URL: up to a character no URL
-/// holds, or the first `)` or `]` it did not open. Cutting there, not only at the end, keeps
+/// How much of `rest` (what follows `://`) belongs to the URL: up to whitespace, a control
+/// character, one of [`NOT_IN_URLS`], or the first `)` or `]` it did not open. Cutting there, not only at the end, keeps
 /// the two URLs of a Markdown link `[url](url)` apart.
 fn url_length(rest: &str) -> usize {
     let (mut parens, mut brackets) = (0_usize, 0_usize);
