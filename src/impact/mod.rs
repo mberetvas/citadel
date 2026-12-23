@@ -167,20 +167,58 @@ impl UrlKey {
         if !matches!(url.scheme(), "http" | "https") {
             return None;
         }
-        let mut path = url.path().trim_end_matches('/');
-        while let Some(shorter) = ["/index.html", "/index.htm", "/index"]
-            .iter()
-            .find_map(|index| path.strip_suffix(index))
-        {
-            path = shorter.trim_end_matches('/');
-        }
         Some(Self {
             host: url.host_str()?.to_string(),
             port: url.port(),
-            path: path.to_string(),
+            path: without_index(url.path()).to_string(),
             query: url.query().filter(|q| !q.is_empty()).map(str::to_string),
         })
     }
+
+    fn without_query(&self) -> Self {
+        Self {
+            query: None,
+            ..self.clone()
+        }
+    }
+
+    /// The other addresses a Sync may have merged this document from or into: the URL
+    /// without its query, and the Markdown twin (`X.md`, `X/index.md`) of a page `X`, or
+    /// the page of a twin.
+    fn partners(&self) -> Vec<Self> {
+        let plain = self.without_query();
+        let at = |path: &str| Self {
+            path: path.to_string(),
+            ..plain.clone()
+        };
+        let page = plain
+            .path
+            .strip_suffix("/index.md")
+            .or_else(|| plain.path.strip_suffix(".md"));
+        let mut partners = match page {
+            Some(page) => vec![at(without_index(page))],
+            None => vec![
+                at(&format!("{}.md", plain.path)),
+                at(&format!("{}/index.md", plain.path)),
+            ],
+        };
+        if self.query.is_some() {
+            partners.push(plain);
+        }
+        partners
+    }
+}
+
+/// `path` without its trailing `/`s and index names.
+fn without_index(path: &str) -> &str {
+    let mut path = path.trim_end_matches('/');
+    while let Some(shorter) = ["/index.html", "/index.htm", "/index"]
+        .iter()
+        .find_map(|index| path.strip_suffix(index))
+    {
+        path = shorter.trim_end_matches('/');
+    }
+    path
 }
 
 /// One stored Page that a cited URL can match.
@@ -253,18 +291,21 @@ fn match_pages(
     after_index();
     let mut hits: BTreeMap<i64, (&StoredPage, BTreeSet<Citation>)> = BTreeMap::new();
     for (key, citations) in cited {
-        let found = index.get(key).or_else(|| {
+        let found = index.get_key_value(key).or_else(|| {
             key.query.as_ref()?;
-            index.get(&UrlKey {
-                query: None,
-                ..key.clone()
-            })
+            index.get_key_value(&key.without_query())
         });
-        let Some(found) = found else {
+        let Some((matched, found)) = found else {
             summary.not_in_vault += 1;
             continue;
         };
-        for page in found.values() {
+        for (source, page) in found {
+            // A Sync marks the copy it merged into another Page Stale: the document is
+            // still there.
+            let page = match page.verdict {
+                Verdict::Gone => live_partner(&index, matched, *source).unwrap_or(page),
+                _ => page,
+            };
             hits.entry(page.id)
                 .or_insert_with(|| (page, BTreeSet::new()))
                 .1
@@ -308,6 +349,19 @@ fn match_pages(
         affected.push(entry);
     }
     Ok(affected)
+}
+
+/// The active or Error Page of `source` that holds the document of the Stale one at `key`.
+fn live_partner<'a>(
+    index: &'a HashMap<UrlKey, BTreeMap<i64, StoredPage>>,
+    key: &UrlKey,
+    source: i64,
+) -> Option<&'a StoredPage> {
+    key.partners()
+        .iter()
+        .filter_map(|partner| index.get(partner)?.get(&source))
+        .filter(|page| page.verdict != Verdict::Gone)
+        .min_by_key(|page| preference(page.verdict))
 }
 
 /// The vault's Pages by URL, one per Source: URIs of one Source that compare equal are
@@ -551,6 +605,80 @@ mod tests {
         let report = f.run();
         assert!(report.pages.is_empty(), "{:?}", report.pages);
         assert_eq!(report.summary.current, 1);
+    }
+
+    #[test]
+    fn a_stale_copy_is_judged_by_the_live_page_of_the_same_document() {
+        // The URL cited, the Stale Page it matches, and the live Page of that document.
+        for (cited, stale, live) in [
+            ("/guide?version=2", "/guide?version=2", "/guide"),
+            ("/guide.md", "/guide.md", "/guide"),
+            ("/guide", "/guide", "/guide.md"),
+            ("/docs/index.md", "/docs/index.md", "/docs"),
+            ("/docs/", "/docs/", "/docs/index.md"),
+            ("/index.md", "/index.md", "/"),
+            ("/", "/", "/index.md"),
+            ("/a.html.md", "/a.html.md", "/a.html"),
+            ("/b/index.html.md", "/b/index.html.md", "/b"),
+            ("/guide.md?v=2", "/guide.md?v=2", "/guide"),
+            // Matched through the query fallback first, then to the twin.
+            ("/guide?v=3", "/guide", "/guide.md"),
+        ] {
+            for (status, verdict) in [("active", Verdict::Current), ("error", Verdict::Failing)] {
+                let f = Fixture::new();
+                f.page(1, &format!("https://ex.com{stale}"), "stale");
+                f.page(1, &format!("https://ex.com{live}"), status);
+                f.cite("a.md", &format!("https://ex.com{cited}"));
+                let s = f.run().summary;
+                assert_eq!(
+                    (s.gone, s.current, s.failing),
+                    (
+                        0,
+                        usize::from(verdict == Verdict::Current),
+                        usize::from(verdict == Verdict::Failing)
+                    ),
+                    "{cited} {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_partner_is_reported_as_itself_and_counted_once() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/guide.md", "stale");
+        let live = f.page(1, "https://ex.com/guide", "active");
+        f.change(live, "p", "@@ -1 +1 @@\n+x\n", RECENT);
+        f.cite("a.md", "https://ex.com/guide.md\nhttps://ex.com/guide");
+        let report = f.run();
+        assert_eq!(
+            found(&report),
+            [(Verdict::Changed, "https://ex.com/guide", "alpha")]
+        );
+        assert_eq!(lines(&report.pages[0].cited_at), [1, 2]);
+        assert_eq!(report.summary.changed, 1);
+    }
+
+    #[test]
+    fn a_stale_page_without_a_live_partner_stays_gone() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/a?v=2", "stale");
+        f.page(1, "https://ex.com/a", "stale");
+        f.page(1, "https://ex.com/a.md", "stale");
+        // Live, but another document, or the same one in another Source.
+        f.page(1, "https://ex.com/a?v=3", "active");
+        f.page(1, "https://ex.com/a.markdown", "active");
+        f.page(2, "https://ex.com/b", "active");
+        f.page(1, "https://ex.com/b.md", "stale");
+        f.cite("a.md", "https://ex.com/a?v=2 https://ex.com/b.md");
+        let report = f.run();
+        assert_eq!(
+            found(&report),
+            [
+                (Verdict::Gone, "https://ex.com/a?v=2", "alpha"),
+                (Verdict::Gone, "https://ex.com/b.md", "alpha"),
+            ]
+        );
     }
 
     #[test]

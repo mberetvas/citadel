@@ -323,8 +323,9 @@ citadel impact . --since 7d --check
 Limits:
 
 - `--since` is one window for the whole run; it does not know when each file was written.
-- `.gitignore` is not read. Hidden directories (except `.github`), `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__`, symlinks, binary files and files over 1 MiB are skipped (with a warning when `PATH` is that file); add more with `--exclude` (`*` also matches `/`).
+- `.gitignore` is not read. Hidden directories (except `.github`), `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__`, symlinks, binary files and files over 1 MiB are skipped (with a warning when `PATH` is that file); add more with `--exclude`, a glob relative to `PATH` (`*` also matches `/`; a leading `./` and a trailing `/` are ignored). It does not apply to a file given as `PATH`.
 - A file or directory that cannot be read is a warning and does not fail `--check`.
+- A page merged into another one (a query variant or Markdown twin) is judged by the live page. A redirect source cannot be recognised from the vault and is reported `gone`, as is a twin at another address. A page that only its query or Markdown form lost is not reported.
 - A URL is read as written: `&amp;` in an HTML attribute is not decoded.
 - Line counts of a diff cut at 64 KB are too low and are shown as `12+`.
 

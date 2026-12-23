@@ -164,7 +164,8 @@ pub enum Commands {
         #[arg(long, value_name = "DURATION", default_value = "30d")]
         since: String,
 
-        /// Glob of paths under PATH to skip (repeatable); `*` also matches `/`.
+        /// Glob of paths relative to PATH to skip (repeatable); `*` also matches `/`, and a
+        /// leading `./` or a trailing `/` is ignored.
         #[arg(long, value_name = "GLOB")]
         exclude: Vec<String>,
 

@@ -47,11 +47,7 @@ pub struct Scan {
 pub fn scan(root: &Path, excludes: &[String]) -> Result<Scan> {
     let excludes = excludes
         .iter()
-        .map(|raw| {
-            Pattern::new(raw).map_err(|err| {
-                VaultError::Validation(format!("invalid exclude pattern '{raw}': {err}"))
-            })
-        })
+        .map(|raw| exclude_pattern(raw))
         .collect::<Result<Vec<_>>>()?;
     // Follows a symlink: the user named this path.
     let metadata = fs::metadata(root).map_err(|err| {
@@ -74,6 +70,22 @@ pub fn scan(root: &Path, excludes: &[String]) -> Result<Scan> {
         )));
     }
     Ok(scan)
+}
+
+/// One `--exclude` value as a pattern over relative paths, which never start with `./` or
+/// end with `/`: shell completion writes both.
+fn exclude_pattern(raw: &str) -> Result<Pattern> {
+    let invalid =
+        |why: &str| VaultError::Validation(format!("invalid exclude pattern '{raw}': {why}"));
+    let mut pattern = raw;
+    while let Some(rest) = pattern.strip_prefix("./") {
+        pattern = rest.trim_start_matches('/');
+    }
+    let pattern = pattern.trim_end_matches('/');
+    if pattern.is_empty() {
+        return Err(invalid("it names nothing under PATH"));
+    }
+    Pattern::new(pattern).map_err(|err| invalid(&err.to_string()))
 }
 
 /// Scan `dir`, found at `relative` under `root` (`""` for `root` itself).
@@ -438,6 +450,40 @@ mod tests {
         fs::write(odd.join("a.md"), "https://ex.com/a").expect("write");
         let scan = scan(dir.path(), &[]).expect("scan");
         assert_eq!(scan.urls.len(), 1, "{:?}", scan.warnings);
+    }
+
+    #[test]
+    fn an_exclude_may_be_written_as_a_shell_completes_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for rel in ["docs/a.md", "sub/docs/b.md", "x/y/gen/c.md", "gen/d.md"] {
+            write(root, rel, "https://ex.com/a");
+        }
+        let all = ["docs/a.md", "gen/d.md", "sub/docs/b.md", "x/y/gen/c.md"];
+        for (pattern, gone) in [
+            ("docs/", &["docs/a.md"][..]),
+            ("./docs", &["docs/a.md"]),
+            ("././docs//", &["docs/a.md"]),
+            ("sub/docs/", &["sub/docs/b.md"]),
+            ("**/gen/", &["gen/d.md", "x/y/gen/c.md"]),
+        ] {
+            let kept = scan(root, &[pattern.to_string()]).expect(pattern);
+            let expected: Vec<_> = all.iter().filter(|f| !gone.contains(f)).copied().collect();
+            assert_eq!(files(&kept, root), expected, "{pattern}");
+        }
+        for empty in ["", "/", "./", "././"] {
+            let err = scan(root, &[empty.to_string()]).expect_err(empty);
+            assert!(err.to_string().contains("exclude"), "{err}");
+        }
+    }
+
+    #[test]
+    fn excludes_do_not_apply_to_a_file_given_as_the_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "a.md", "https://ex.com/a");
+        let file = dir.path().join("a.md");
+        let excludes = ["*".to_string(), "a.md".to_string(), "**/*.md".to_string()];
+        assert_eq!(scan(&file, &excludes).expect("scan").urls.len(), 1);
     }
 
     #[test]
