@@ -1239,4 +1239,76 @@ mod tests {
         check(&config, &answer);
         assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
     }
+
+    #[test]
+    fn a_hunk_the_cap_cut_short_is_not_applied() {
+        // The header promises two new lines; the cap left one.
+        let diff = "--- previous\n+++ current\n@@ -1,3 +1,2 @@\n keep one\n\
+                    -this was deleted here\n\n... [truncated at 64 KB]";
+        let (_dir, config) = revised("keep one\nthe following line stays\n", diff);
+        assert_eq!(
+            verdicts(
+                &config,
+                &[
+                    "this was deleted here",
+                    "this was deleted here the following line stays"
+                ]
+            ),
+            [Verdict::Removed, Verdict::Missing]
+        );
+    }
+
+    #[test]
+    fn every_named_source_is_searched() {
+        let (_dir, config) = vault(&[("beta", "b", "active", "only beta says these words")]);
+        for names in [["alpha", "beta"], ["beta", "alpha"]] {
+            let report = verify(
+                &config,
+                "> only beta says these words",
+                &names.map(str::to_string),
+                4,
+            )
+            .expect("verify");
+            assert_eq!(report.summary.verified, 1, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn a_stale_page_that_has_the_words_outranks_a_page_that_dropped_them() {
+        let (_dir, config) = changed("these words were once here\n", "gone\n");
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute(
+            "INSERT INTO pages (source_id, uri, content_md, content_hash, status)
+             VALUES (2, 's', 'these words were once here', 's', 'stale')",
+            [],
+        )
+        .expect("stale page");
+        assert_eq!(
+            one(&config, "these words were once here"),
+            Verdict::Outdated
+        );
+    }
+
+    #[test]
+    fn a_thousands_separator_keeps_a_number_whole() {
+        let (_dir, config) = vault(&[("alpha", "u", "active", "The limit is 1,000 requests.")]);
+        assert_eq!(one(&config, "The limit is 1"), Verdict::Missing);
+        assert_eq!(one(&config, "The limit is 1,000"), Verdict::Verified);
+    }
+
+    #[test]
+    fn a_pure_deletion_in_the_middle_of_a_page_is_put_back_where_it_was() {
+        let head = "one\n\ntwo\n\nthree\n\nfour\n\nthe line above it\n";
+        let tail = "the line below it\n\nfive\n\nsix\n";
+        let quote = "the line above it the deleted line the line below it";
+        let (_dir, config) = changed(
+            &format!("{head}the deleted line\n{tail}"),
+            &format!("{head}{tail}"),
+        );
+        assert_eq!(one(&config, quote), Verdict::Removed);
+        // Without context lines the header names the line before the gap.
+        let diff = "--- previous\n+++ current\n@@ -2 +1,0 @@\n-the deleted line\n";
+        let (_dir, config) = revised("the line above it\nthe line below it\n", diff);
+        assert_eq!(one(&config, quote), Verdict::Removed);
+    }
 }
