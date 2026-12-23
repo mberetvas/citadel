@@ -106,8 +106,12 @@ fn page_keys(uri: &str) -> Vec<String> {
     let decoded = decode_once(uri);
     let parsed = Url::parse(&decoded).map(String::from).unwrap_or_default();
     let linked = [decoded, parsed].into_iter().flat_map(|destination| {
-        // As fast_html2md chooses between the two forms of a destination.
-        let written = if destination.contains(' ') {
+        // As fast_html2md chooses between the two forms of a destination. Control characters
+        // count too: at safety level `none` the stored Markdown keeps them.
+        let written = if destination
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ')
+        {
             format!("[](<{destination}>)")
         } else {
             format!("[]({destination})")
@@ -958,6 +962,11 @@ mod tests {
             Some(GapKind::OutOfScope)
         );
         let including = web_source(500, &["/api"], &[]);
+        // A Sync crawls the Origin page for its links, but includes keep it from being stored.
+        assert_eq!(
+            kind_of(&including, "https://ex.com/docs"),
+            Some(GapKind::OutOfScope)
+        );
         assert_eq!(
             kind_of(&including, "https://ex.com/api/a"),
             Some(GapKind::Missed)
@@ -1157,7 +1166,18 @@ mod tests {
         assert_eq!(report.sources[0].pages, 3);
         let json = serde_json::to_value(&report).expect("json");
         assert!(json["sources"][0]["error"].is_string(), "{json}");
-        assert!(json["sources"][0]["hint"].is_null(), "{json}");
+        let mut unchecked = json["sources"][0].clone();
+        unchecked["error"] = serde_json::Value::Null;
+        assert_eq!(
+            unchecked,
+            serde_json::json!({
+                "name": "docs", "pages": 3, "active_pages": 0, "max_pages": 500,
+                "error": null, "missed": [], "out_of_scope": [], "external": [],
+                "totals": {"missed": 0, "out_of_scope": 0, "external": 0}, "hint": null,
+            })
+        );
+        assert_eq!(report.sources[0].out_of_scope_groups, 0);
+        assert_eq!(report.sources[0].external_groups, 0);
         assert_eq!(report.sources[1].error, None);
     }
 
@@ -1878,6 +1898,10 @@ mod tests {
 
     /// The links of the Markdown a Sync makes of a web page at `page` with one link to `href`.
     fn converted_links(page: &Url, href: &str) -> (String, Vec<Link>) {
+        converted_links_at(page, href, SafetyLevel::Medium)
+    }
+
+    fn converted_links_at(page: &Url, href: &str, level: SafetyLevel) -> (String, Vec<Link>) {
         use crate::ingest::safety::{sanitize_document, DocInput, DocKind};
         let body =
             format!(r#"<html><body><main><p><a href="{href}">t</a></p></main></body></html>"#);
@@ -1889,12 +1913,8 @@ mod tests {
             },
             fallback_title: "t",
         };
-        let doc = sanitize_document(
-            input,
-            &SafetyLevel::Medium.policy(),
-            &mut Default::default(),
-        )
-        .expect("convert");
+        let doc =
+            sanitize_document(input, &level.policy(), &mut Default::default()).expect("convert");
         let links = page_links(page.as_str(), &doc.content_md);
         (doc.content_md, links)
     }
@@ -2088,6 +2108,18 @@ mod tests {
                 ["0", "a", "broken", "old", "z"].map(|page| format!("https://ex.com/docs/{page}")),
                 "batch size {batch_size}"
             );
+        }
+    }
+
+    #[test]
+    fn a_control_character_kept_at_level_none_does_not_cut_the_link_short() {
+        let page = Url::parse("https://ex.com/docs/p").expect("url");
+        for href in ["a%01%29b", "/docs/a%7F%29b"] {
+            let uri = page.join(href).expect("target").to_string();
+            let (md, links) = converted_links_at(&page, href, SafetyLevel::None);
+            assert_eq!(links.len(), 1, "{md:?}");
+            let stored: BTreeSet<String> = page_keys(&uri).into_iter().collect();
+            assert!(!covering_keys(&links[0]).is_disjoint(&stored), "{md:?}");
         }
     }
 }
