@@ -174,7 +174,7 @@ pub enum Commands {
         json: bool,
     },
 
-    /// List the URLs a web Source's pages link to that the vault lacks. Reads only.
+    /// Report what web Sources' active pages link to and the vault lacks. Reads only.
     Gaps {
         /// Web Source name (every web Source when omitted).
         name: Option<String>,
@@ -1410,8 +1410,7 @@ fn write_left_out<W: Write>(out: &mut W, left: usize) -> std::io::Result<()> {
 }
 
 fn counted(n: usize, noun: &str) -> String {
-    let plural = if n == 1 { "" } else { "s" };
-    format!("{n} {noun}{plural}")
+    format!("{n} {noun}{}", plural(n))
 }
 
 /// The vault total line: the Sources' sum next to the database file size.

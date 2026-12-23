@@ -50,32 +50,38 @@ fn page_links(page_uri: &str, markdown: &str) -> Vec<Url> {
         .collect()
 }
 
-/// The key under which URLs count as one Page: `http` as `https`, without a fragment or an
-/// empty query, with the path of [`page_path`].
+/// The key under which URLs count as one Page: the host, port, path as [`page_path`] names
+/// it, and query. No scheme (`http` is `https`), credentials, fragment or empty query.
 fn coverage_key(url: &Url) -> String {
+    let host = host_label(url);
     let path = page_path(url);
-    let host = url.host_str().unwrap_or_default();
-    // `port` is `None` for the scheme's default, so 80 and 443 read alike.
-    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
     let query = url
         .query()
         .filter(|q| !q.is_empty())
         .map(|q| format!("?{}", normalize_escapes(q)))
         .unwrap_or_default();
-    format!("{host}{port}{path}{query}")
+    format!("{host}{path}{query}")
 }
 
-/// `url`'s path as one Page is named: without a trailing slash, an `index` segment or the
-/// `.md` of a Markdown twin, and with its percent-escapes normalized.
+/// `url`'s path as one Page is named: with its percent-escapes normalized, and without any
+/// trailing slash, `index` segment or `.md` of a Markdown twin.
 fn page_path(url: &Url) -> String {
-    let path = normalize_escapes(url.path());
-    // Slashes go first, so that `X.md/` is a twin too.
-    let path = path.trim_end_matches('/');
-    trim_index(path.strip_suffix(".md").unwrap_or(path)).to_string()
+    let normalized = normalize_escapes(url.path());
+    let mut path = normalized.as_str();
+    // Until nothing changes, so the endings may come in any order (`a.md/index.html`).
+    loop {
+        let trimmed = trim_index(path);
+        let shorter = trimmed.strip_suffix(".md").unwrap_or(trimmed);
+        if shorter == path {
+            return path.to_string();
+        }
+        path = shorter;
+    }
 }
 
-/// `text` with the hex digits of its percent-escapes in upper case and the escapes of
-/// unreserved characters (RFC 3986) decoded: two spellings of one URL.
+/// `text` with one spelling for its percent-escapes: the hex digits in upper case, the
+/// escapes of unreserved characters (RFC 3986) decoded, and a `%` that starts no escape
+/// written as `%25`.
 fn normalize_escapes(text: &str) -> String {
     let mut pieces = text.split('%');
     let mut out = pieces.next().unwrap_or_default().to_string();
@@ -84,20 +90,17 @@ fn normalize_escapes(text: &str) -> String {
             .get(..2)
             .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match byte {
-            Some(byte) if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) => {
-                out.push(char::from(byte));
-                out.push_str(&piece[2..]);
-            }
-            Some(byte) => {
-                out.push_str(&format!("%{byte:02X}"));
-                out.push_str(&piece[2..]);
-            }
-            None => {
-                out.push('%');
-                out.push_str(piece);
-            }
+        let Some(byte) = byte else {
+            out.push_str("%25");
+            out.push_str(piece);
+            continue;
+        };
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
         }
+        out.push_str(&piece[2..]);
     }
     out
 }
@@ -120,9 +123,11 @@ fn classify(scope: &WebScope, link: &Url) -> Option<(GapKind, Url)> {
         return None;
     }
     let mut url = link.clone();
-    // `http` and `https` name one Page, so the link is judged under the Origin's scheme.
+    // `http` and `https` name one Page, so a link with the Origin's port (both the default,
+    // or the same number) is judged under the Origin's scheme.
     if url.port() == scope.origin.port() {
-        // Both are special schemes with no explicit port to carry over: this cannot fail.
+        // Cannot fail: `url` refuses a scheme change only between `http`-like (special)
+        // schemes and others, or to `file`, and both of these are `http` or `https`.
         let _ = url.set_scheme(&scope.origin_scheme);
     }
     let kind = if !scope.same_authority(&url) {
@@ -148,7 +153,7 @@ struct Tally(HashMap<String, Gap>);
 
 impl Tally {
     /// Count the uncovered links of one Page. `stored` holds the coverage key of every Page
-    /// of the vault.
+    /// of the vault that is at a URL.
     fn add_page(
         &mut self,
         scope: &WebScope,
@@ -169,7 +174,8 @@ impl Tally {
                 linking_pages: HashSet::new(),
             });
             // Of the spellings of one Page, keep the one a Sync would store, then the
-            // shortest, so the result does not depend on the order Pages are read in.
+            // shortest, then the first by text, so the result does not depend on the order
+            // Pages are read in.
             if (kind, url.as_str().len(), url.as_str())
                 < (gap.kind, gap.url.as_str().len(), gap.url.as_str())
             {
@@ -290,6 +296,7 @@ fn first_segment(url: &Url) -> String {
     }
 }
 
+/// The host, with the port when it is not the scheme's default (so 80 and 443 read alike).
 fn host_label(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default();
     match url.port() {
@@ -396,12 +403,18 @@ fn hint(
     let mut hints = Vec::new();
     let name = &source.name;
     // A name may start with `-`, which the CLI reads as a name only after `--`.
-    let dashed = name.starts_with('-');
-    let separator = if dashed { "-- " } else { "" };
+    let command = |verb: &str, options: &str| {
+        if name.starts_with('-') {
+            format!("citadel {verb}{options} -- {name}")
+        } else {
+            format!("citadel {verb} {name}{options}")
+        }
+    };
     if totals.missed > 0 {
         if pages < u64::from(source.max_pages) {
             hints.push(format!(
-                "Run `citadel sync {separator}{name}`; its max depth or robots.txt may keep these pages out."
+                "Run `{}`; its max depth or robots.txt may keep these pages out.",
+                command("sync", "")
             ));
         } else if source.max_pages >= MAX_ALLOWED_PAGES {
             hints.push(
@@ -414,14 +427,9 @@ fn hint(
                 .div_ceil(100)
                 .saturating_mul(100)
                 .min(u64::from(MAX_ALLOWED_PAGES));
-            let settings = format!("--max-pages {budget} --sync");
-            let arguments = if dashed {
-                format!("{settings} -- {name}")
-            } else {
-                format!("{name} {settings}")
-            };
             hints.push(format!(
-                "The page budget is used up: `citadel edit {arguments}`."
+                "The page budget is used up: `{}`.",
+                command("edit", &format!(" --max-pages {budget} --sync"))
             ));
         }
     }
@@ -998,9 +1006,10 @@ mod tests {
         // An escaped reserved character is not the character itself.
         assert_ne!(key("https://ex.com/a%2Fb"), key("https://ex.com/a/b"));
         assert_ne!(key("https://ex.com/a%3Fb"), key("https://ex.com/a?b"));
-        // A lone or cut-off `%` stays as it is.
-        assert_eq!(key("https://ex.com/100%"), "ex.com/100%");
-        assert_eq!(key("https://ex.com/%zz%4"), "ex.com/%zz%4");
+        // A `%` that starts no escape stands for itself, so it cannot join what follows
+        // into a new one.
+        assert_eq!(key("https://ex.com/100%"), "ex.com/100%25");
+        assert_eq!(key("https://ex.com/%zz%4"), "ex.com/%25zz%254");
     }
 
     #[test]
@@ -1247,8 +1256,59 @@ mod tests {
         assert_eq!(key("https://ex.com/a%2Db%2Ec%5Fd"), "ex.com/a-b.c_d");
         assert_eq!(key("https://ex.com/a%2fb"), "ex.com/a%2Fb");
         // `+5` is not two hex digits, though an integer parser reads it.
-        assert_eq!(key("https://ex.com/%+5"), "ex.com/%+5");
+        assert_eq!(key("https://ex.com/%+5"), "ex.com/%25+5");
         // A twin with no name before its `.md`.
         assert_eq!(key("https://ex.com/a/.md"), key("https://ex.com/a"));
+    }
+
+    #[test]
+    fn twin_and_index_endings_in_any_order_name_the_same_page() {
+        const ENDINGS: [&str; 9] = [
+            "",
+            "/",
+            "/index",
+            "/index.html",
+            "/index.htm",
+            ".md",
+            ".md/",
+            "/index.md",
+            ".md/index.html",
+        ];
+        for (base, path) in [("ex.com/a", "/a"), ("ex.com", "")] {
+            for first in ENDINGS {
+                for second in ENDINGS {
+                    let url = format!("https://ex.com{path}{first}{second}");
+                    // At the root a bare `.md` would be read as part of the host.
+                    if path.is_empty() && !url.starts_with("https://ex.com/") {
+                        continue;
+                    }
+                    assert_eq!(key(&url), base, "{url}");
+                }
+            }
+        }
+        for root in [
+            "https://ex.com/",
+            "https://ex.com/.md",
+            "https://ex.com/index",
+        ] {
+            assert_eq!(key(root), "ex.com", "{root}");
+        }
+        assert_ne!(key("https://ex.com/a.mdx"), key("https://ex.com/a"));
+        assert_ne!(key("https://ex.com/a/indexes"), key("https://ex.com/a"));
+    }
+
+    #[test]
+    fn a_key_is_its_own_key() {
+        for url in [
+            "https://ex.com/a.md/index.html?q=%7e",
+            "https://ex.com:8443/a%2fb/index",
+            "https://ex.com/100%",
+            "https://ex.com/%%341",
+            "https://ex.com/%4%31",
+            "https://ex.com/a?%%341",
+        ] {
+            let once = key(url);
+            assert_eq!(key(&format!("https://{once}")), once, "{url}");
+        }
     }
 }

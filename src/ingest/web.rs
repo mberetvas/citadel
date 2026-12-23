@@ -419,7 +419,7 @@ impl WebScope {
         scheme_ok && host_ok && port_ok
     }
 
-    /// Whether `url` names a file that is never a Page, on any host.
+    /// Whether `url` names a file a web Sync never stores, on any host.
     fn is_static_asset(&self, url: &Url) -> bool {
         // The asset rule is the first of the deny set.
         self.deny_set.matches(url.as_str()).matched(0)
@@ -1764,7 +1764,8 @@ fn document_path(url: &Url) -> &str {
     trim_index(url.path())
 }
 
-/// `path` without a trailing slash or `/index`, `/index.html` or `/index.htm` segment.
+/// `path` without its trailing slashes and then without one last `/index`, `/index.html` or
+/// `/index.htm` segment.
 fn trim_index(path: &str) -> &str {
     let path = path.trim_end_matches('/');
     ["/index.html", "/index.htm", "/index"]
