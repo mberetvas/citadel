@@ -153,11 +153,9 @@ pub fn list_pages(config: &VaultConfig, query: &PageQuery) -> Result<Vec<PageLis
 fn query_pages(conn: &Connection, query: &PageQuery) -> Result<Vec<PageListItem>> {
     let st = query.statuses;
     let any = st.is_any();
-    let term = query
-        .search
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty());
+    // FTS5 and `LIKE` read a NUL as the end of the text, so it counts as a space.
+    let term = query.search.as_deref().map(|t| t.replace('\0', " "));
+    let term = term.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let search = term.map(|t| (fts_phrases(t), like_substring(t)));
     let mut binds: Vec<&dyn ToSql> = vec![&query.source_id, &any, &st.active, &st.stale, &st.error];
     if let Some((phrases, pattern)) = &search {
@@ -204,7 +202,8 @@ fn page_list_sql(with_search: bool, order: PageOrder) -> String {
 }
 
 /// Quote each word as an FTS5 phrase, so no user input is parsed as FTS5 syntax.
-/// A trailing `*` on a word keeps its prefix meaning.
+/// A trailing `*` on a word keeps its prefix meaning. `term` holds no NUL: FTS5 would read
+/// it as the end of the query.
 pub(crate) fn fts_phrases(term: &str) -> String {
     term.split_whitespace()
         .map(|word| match word.strip_suffix('*') {
@@ -851,6 +850,30 @@ mod tests {
             uris(&found),
             vec!["https://alpha.example.com/api/v2/missing"]
         );
+    }
+
+    #[test]
+    fn a_nul_in_a_search_reads_as_a_space() {
+        let (_dir, config) = seeded_vault();
+        let find = |term: &str| {
+            let pages = list_pages(&config, &search(term))
+                .unwrap_or_else(|err| panic!("search {term:?} failed: {err}"));
+            uris(&pages)
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        assert!(!find("tokio").is_empty());
+        for (with_nul, plain) in [
+            ("tokio\0", "tokio"),
+            ("tokio\0runtime", "tokio runtime"),
+            ("tok\0*", "tok *"),
+            // FTS5 would end the query here, and `LIKE` the pattern: `%a` is not `%a b%`.
+            ("missing\0zzz", "missing zzz"),
+            ("\0", ""),
+        ] {
+            assert_eq!(find(with_nul), find(plain), "{with_nul:?}");
+        }
     }
 
     #[test]
