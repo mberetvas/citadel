@@ -1891,6 +1891,10 @@ mod tests {
             assert!(text.contains(needle), "{needle}: {text}");
         }
         assert!(!text.contains("https://ex.com/docs/c"), "{text}");
+        assert!(
+            text.ends_with("\n\nquiet: 1 page stored (max_pages 500)\n  no gaps\n"),
+            "{text}"
+        );
         let after = std::fs::read(vault.path().join("vault.db")).expect("db bytes");
         assert_eq!(before, after, "gaps never writes");
     }
@@ -2012,6 +2016,28 @@ mod tests {
         let one = gap_text(&gap_report("a", 1));
         assert!(one.contains("missed (1 URL;"), "{one}");
         assert!(!one.contains("more"), "{one}");
+    }
+
+    #[test]
+    fn gaps_says_no_gaps_only_when_every_list_is_empty() {
+        for kept in 0..3 {
+            let mut report = gap_report("a", 1);
+            let source = &mut report.sources[0];
+            if kept != 0 {
+                source.missed.clear();
+            }
+            if kept != 1 {
+                source.out_of_scope.clear();
+            }
+            if kept != 2 {
+                source.external.clear();
+            }
+            let text = gap_text(&report);
+            assert!(!text.contains("no gaps"), "{text}");
+        }
+        let mut report = gap_report("a", 1);
+        report.sources[0].pages = 0;
+        assert!(gap_text(&report).starts_with("docs: 0 pages stored"));
     }
 
     #[test]

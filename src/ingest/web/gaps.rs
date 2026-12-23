@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+use rusqlite::Connection;
 use serde::Serialize;
 use url::Url;
 
@@ -182,15 +183,9 @@ impl Tally {
 
 /// A Page with a query is also covered by the Page without it.
 fn is_covered(stored: &HashSet<String>, link: &Url) -> bool {
-    if stored.contains(&coverage_key(link)) {
-        return true;
-    }
-    if link.query().is_none() {
-        return false;
-    }
     let mut bare = link.clone();
     bare.set_query(None);
-    stored.contains(&coverage_key(&bare))
+    stored.contains(&coverage_key(link)) || stored.contains(&coverage_key(&bare))
 }
 
 /// The report of `citadel gaps`.
@@ -338,11 +333,12 @@ fn source_gaps(
     let prefixes = group(&outside, first_segment);
     let hosts = group(&external, host_label);
 
+    // Assets never get this far, so a URL the scope denies is an excluded one.
     let top_is_excluded = prefixes.first().is_some_and(|top| {
         outside
             .iter()
             .filter(|gap| first_segment(&gap.url) == top.name)
-            .all(|gap| scope.is_excluded(&gap.url))
+            .all(|gap| scope.deny_set.is_match(gap.url.as_str()))
     });
 
     SourceGaps {
@@ -456,9 +452,6 @@ const URI_BATCH: u32 = 5_000;
 /// `limit`. Never writes, never fetches, and never creates a missing vault.
 pub fn coverage_gaps(config: &VaultConfig, name: Option<&str>, limit: usize) -> Result<GapReport> {
     let sources = web_sources(config, name)?;
-    if sources.is_empty() {
-        return Ok(GapReport::default());
-    }
     let stored = stored_keys(config, URI_BATCH)?;
     let sources = sources
         .iter()
@@ -482,34 +475,55 @@ fn web_sources(config: &VaultConfig, name: Option<&str>) -> Result<Vec<SourceRec
     Ok(vec![source])
 }
 
+/// Hand `visit` every batch `read` returns, each read starting after the last id of the
+/// one before, until a batch is empty.
+fn for_each_batch<T>(
+    mut read: impl FnMut(i64) -> Result<Vec<T>>,
+    id: impl Fn(&T) -> i64,
+    mut visit: impl FnMut(Vec<T>),
+) -> Result<()> {
+    let mut after = 0;
+    loop {
+        let batch = read(after)?;
+        let Some(last) = batch.last() else {
+            return Ok(());
+        };
+        after = id(last);
+        visit(batch);
+    }
+}
+
+/// The ids and URIs of the next Pages after Page id `after`, at most `limit` of them.
+fn uris_after(conn: &Connection, after: i64, limit: u32) -> Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare("SELECT id, uri FROM pages WHERE id > ?1 ORDER BY id LIMIT ?2")?;
+    let rows = stmt
+        .query_map((after, limit), |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// The coverage key of every Page of the vault, whatever its Source and status.
 fn stored_keys(config: &VaultConfig, batch_size: u32) -> Result<HashSet<String>> {
     let mut keys = HashSet::new();
-    let mut after = 0;
-    loop {
-        let batch: Vec<(i64, String)> = read_vault(
-            config,
-            || Ok(Vec::new()),
-            |conn| {
-                let mut stmt =
-                    conn.prepare("SELECT id, uri FROM pages WHERE id > ?1 ORDER BY id LIMIT ?2")?;
-                let rows = stmt
-                    .query_map((after, batch_size), |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
-            },
-        )?;
-        let Some((last, _)) = batch.last() else {
-            return Ok(keys);
-        };
-        after = *last;
-        keys.extend(
-            batch
-                .iter()
-                .filter_map(|(_, uri)| Url::parse(uri).ok())
-                .map(|url| coverage_key(&url)),
-        );
-    }
+    for_each_batch(
+        |after| {
+            read_vault(
+                config,
+                || Ok(Vec::new()),
+                |conn| uris_after(conn, after, batch_size),
+            )
+        },
+        |(id, _)| *id,
+        |batch| {
+            keys.extend(
+                batch
+                    .iter()
+                    .filter_map(|(_, uri)| Url::parse(uri).ok())
+                    .map(|url| coverage_key(&url)),
+            );
+        },
+    )?;
+    Ok(keys)
 }
 
 struct PageText {
@@ -520,32 +534,26 @@ struct PageText {
 
 /// The next active Pages of a Source after Page id `after`, at most `limit` of them.
 fn active_pages_after(
-    config: &VaultConfig,
+    conn: &Connection,
     source_id: i64,
     after: i64,
     limit: u32,
 ) -> Result<Vec<PageText>> {
-    read_vault(
-        config,
-        || Ok(Vec::new()),
-        |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, uri, content_md FROM pages
-                 WHERE id > ?1 AND source_id = ?2 AND status = 'active'
-                 ORDER BY id LIMIT ?3",
-            )?;
-            let rows = stmt
-                .query_map((after, source_id, limit), |row| {
-                    Ok(PageText {
-                        id: row.get(0)?,
-                        uri: row.get(1)?,
-                        markdown: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        },
-    )
+    let mut stmt = conn.prepare(
+        "SELECT id, uri, content_md FROM pages
+         WHERE id > ?1 AND source_id = ?2 AND status = 'active'
+         ORDER BY id LIMIT ?3",
+    )?;
+    let rows = stmt
+        .query_map((after, source_id, limit), |row| {
+            Ok(PageText {
+                id: row.get(0)?,
+                uri: row.get(1)?,
+                markdown: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 fn page_count(config: &VaultConfig, source_id: i64) -> Result<u64> {
@@ -580,19 +588,23 @@ fn check_source(
         }
     };
     let mut tally = Tally::default();
-    let mut after = 0;
-    loop {
-        let batch = active_pages_after(config, source.id, after, CONTENT_BATCH)?;
-        let Some(last) = batch.last() else {
-            break;
-        };
-        after = last.id;
+    for_each_batch(
+        |after| {
+            read_vault(
+                config,
+                || Ok(Vec::new()),
+                |conn| active_pages_after(conn, source.id, after, CONTENT_BATCH),
+            )
+        },
+        |page| page.id,
         // Parsed outside the timed read; the text is dropped with the batch.
-        for page in &batch {
-            let links = page_links(&page.uri, &page.markdown);
-            tally.add_page(&scope, stored, page.id, links);
-        }
-    }
+        |batch| {
+            for page in &batch {
+                let links = page_links(&page.uri, &page.markdown);
+                tally.add_page(&scope, stored, page.id, links);
+            }
+        },
+    )?;
     Ok(source_gaps(source, &scope, pages, tally, limit))
 }
 
@@ -611,7 +623,7 @@ mod tests {
 
     #[test]
     fn inline_reference_and_autolinks_resolve_against_the_page() {
-        let md = "[a](a#top) [r][ref] <https://x.io/auto> [root](/root)\n\n[ref]: ../ref \"t\"\n";
+        let md = "[a](a#top) [r][ref] <https://x.io/auto> [root](/root) [h](http://y.io/h)\n\n[ref]: ../ref \"t\"\n";
         assert_eq!(
             links("https://ex.com/docs/page", md),
             [
@@ -619,6 +631,7 @@ mod tests {
                 "https://ex.com/ref",
                 "https://x.io/auto",
                 "https://ex.com/root",
+                "http://y.io/h",
             ]
         );
     }
@@ -937,8 +950,6 @@ mod tests {
             )
             .expect("page");
         }
-        let batch = active_pages_after(&config, 1, 0, CONTENT_BATCH).expect("batch");
-        assert_eq!(batch.len(), CONTENT_BATCH as usize);
         let report = coverage_gaps(&config, Some("docs"), 1).expect("gaps");
         // `gone` from the seed and one link per extra Page.
         assert_eq!(report.sources[0].totals.missed, extra as usize + 1);
@@ -1100,6 +1111,9 @@ mod tests {
             let gaps = report(&plain, &[], 1, &[(1, md)], 10);
             assert_eq!(gaps.missed[0].url, "https://ex.com/docs/b", "{md}");
         }
+        // `b.md` sorts before `b/`, which is shorter.
+        let gaps = report(&plain, &[], 1, &[(1, "[1](b.md) [2](b/)")], 10);
+        assert_eq!(gaps.missed[0].url, "https://ex.com/docs/b/");
         // The shorter spelling is excluded, so the longer one a Sync stores wins.
         let excluding = web_source(500, &[], &["docs/b"]);
         let gaps = report(&excluding, &[], 1, &[(1, "[1](b) [2](b.md)")], 10);
@@ -1187,5 +1201,51 @@ mod tests {
             .map(|g| (g.host.as_str(), g.urls))
             .collect();
         assert_eq!(hosts, [("ex.com:8443", 1), ("ex.com:9000", 2)]);
+    }
+
+    #[test]
+    fn a_batch_is_bounded_and_in_id_order_whatever_order_sqlite_would_pick() {
+        let (_dir, _config, conn) = seeded_vault();
+        // Makes SQLite return rows in reverse wherever a query asks for no order.
+        conn.execute_batch(
+            "PRAGMA reverse_unordered_selects = ON;
+             INSERT INTO pages (source_id, uri, content_md, content_hash)
+             VALUES (1, 'https://ex.com/docs/b', '', 'h');",
+        )
+        .expect("seed");
+        let uris = uris_after(&conn, 1, 2).expect("uris");
+        let ids: Vec<i64> = uris.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [2, 3]);
+        let pages = active_pages_after(&conn, 1, 0, 2).expect("pages");
+        let ids: Vec<i64> = pages.iter().map(|page| page.id).collect();
+        assert_eq!(ids, [1, 6]);
+        assert_eq!(active_pages_after(&conn, 1, 0, 1).expect("pages").len(), 1);
+    }
+
+    #[test]
+    fn each_batch_starts_after_the_last_id_of_the_one_before() {
+        let (mut cursors, mut seen) = (Vec::new(), Vec::new());
+        for_each_batch(
+            |after| {
+                cursors.push(after);
+                Ok((1..=5).filter(|id| *id > after).take(2).collect())
+            },
+            |id| *id,
+            |batch| seen.extend(batch),
+        )
+        .expect("batches");
+        assert_eq!(cursors, [0, 2, 4, 5]);
+        assert_eq!(seen, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn escapes_compare_as_rfc_3986_spells_them() {
+        // Unreserved characters are decoded; a reserved one stays escaped, in upper case.
+        assert_eq!(key("https://ex.com/a%2Db%2Ec%5Fd"), "ex.com/a-b.c_d");
+        assert_eq!(key("https://ex.com/a%2fb"), "ex.com/a%2Fb");
+        // `+5` is not two hex digits, though an integer parser reads it.
+        assert_eq!(key("https://ex.com/%+5"), "ex.com/%+5");
+        // A twin with no name before its `.md`.
+        assert_eq!(key("https://ex.com/a/.md"), key("https://ex.com/a"));
     }
 }
