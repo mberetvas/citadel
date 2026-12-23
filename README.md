@@ -297,7 +297,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel list [--json] [--totals]` | List configured sources, page counts, health status, safety level (`SAFETY`), pages with stripped content (`STRIPS`), and the storage size of each source (`SIZE` column, an estimate in B/KB/MB/GB), with a total line under the table: `Sources: 412.0 MB · database file: 530.4 MB`. `--json` adds `size_bytes` per source; `--totals` prints only the total line (`--totals --json`: `sources_bytes`, `database_file_bytes`). |
 | `citadel show <NAME> [--json]` | Inspect source details, safety level (pages pending re-sanitization, pages with strips), size breakdown (page text, sections, search index, last changes), recent sync runs, and stale/error pages. |
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
-| `citadel gaps [NAME] [--limit N] [--json]` | List URLs that a web Source's stored pages link to and the vault lacks. Reads only; see [Coverage gaps](#coverage-gaps). |
+| `citadel gaps [NAME] [--limit N] [--json]` | Report what web Sources' active pages link to and the vault lacks. Reads only; see [Coverage gaps](#coverage-gaps). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
 | `citadel ui [--port PORT] [--no-open]` | Launch the embedded local Web UI server on `127.0.0.1` (default port 4317; falls back to a free port if 4317 is taken). |
@@ -327,7 +327,7 @@ docs: 2 pages stored (max_pages 2)
 
 - `missed`: the Source's scope would store it, but the vault does not have it. `out of scope`: same host and port, but the path prefix or a pattern keeps it out. `external`: another host or port.
 - `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
-- Only links that survived extraction are seen. Navigation menus are stripped before storage, so a page linked only from a menu is not found.
+- Only links in the stored text are seen. Converting a web page removes its `<nav>` and `<footer>`, so a page linked only from there can be missed.
 
 ### Update checks
 
