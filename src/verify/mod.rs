@@ -4,12 +4,10 @@ pub mod text;
 
 use std::cell::LazyCell;
 use std::io::Read;
-use std::sync::LazyLock;
 
-use regex::Regex;
 use serde::Serialize;
 
-use self::text::{extract_quotes, is_unspaced, normalize, plain_text, Normalized, Quote};
+use self::text::{extract_quotes, is_html_element, normalize, plain_text, Quote};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
@@ -105,7 +103,7 @@ pub fn verify(
         }
     }
     if !quotes.is_empty() {
-        for_each_stored(config, PAGES_SQL, scope.as_deref(), |page| {
+        for_each_stored(config, PAGES_SQL, &scope, |page| {
             let body = Readings::of(&page.body);
             for quote in &mut quotes {
                 if quote.found_in(&body) {
@@ -121,7 +119,7 @@ pub fn verify(
     }
     // The previous version only matters for a quote that no stored content has.
     if quotes.iter().any(Search::unstored) {
-        for_each_stored(config, REVISIONS_SQL, scope.as_deref(), |revision| {
+        for_each_stored(config, REVISIONS_SQL, &scope, |revision| {
             let texts = previous_texts(&revision.current, &revision.body);
             let previous: Vec<Readings<'_>> = texts.iter().map(|text| Readings::of(text)).collect();
             for quote in quotes.iter_mut().filter(|q| q.unstored()) {
@@ -146,39 +144,39 @@ pub fn verify(
     Ok(report)
 }
 
-/// The ids of the named Sources as a JSON array, or `None` for every Source.
-fn source_scope(config: &VaultConfig, names: &[String]) -> Result<Option<String>> {
-    if names.is_empty() {
-        return Ok(None);
-    }
+/// The ids of the named Sources, or of every Source when none is named.
+fn source_scope(config: &VaultConfig, names: &[String]) -> Result<Vec<i64>> {
     let known = all_sources(config)?;
-    let ids = names
+    if names.is_empty() {
+        return Ok(known.iter().map(|source| source.id).collect());
+    }
+    names
         .iter()
         .map(|name| {
             known
                 .iter()
                 .find(|source| source.name == *name)
-                .map(|source| source.id.to_string())
+                .map(|source| source.id)
                 .ok_or_else(|| VaultError::NotFound(format!("source '{name}' not found")))
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some(format!("[{}]", ids.join(","))))
+        .collect()
 }
 
-// Both reads page by row id. `CROSS JOIN` keeps the id table outermost and `+` keeps the
-// Source index out, so a batch stops at its last row instead of sorting the whole vault.
+// Both read one Source at a time, paging by (status, row id): the order of
+// `idx_pages_source_status`, so a batch is an index search that stops at its last row.
+// `CROSS JOIN` keeps `pages` outermost.
 const PAGES_SQL: &str = "SELECT p.id, s.name, p.uri, p.status, p.last_changed_at, p.content_md, ''
      FROM pages p CROSS JOIN sources s ON s.id = p.source_id
-     WHERE p.id > ?1 AND (?2 IS NULL OR +p.source_id IN (SELECT value FROM json_each(?2)))
-     ORDER BY p.id";
+     WHERE p.source_id = ?1 AND (p.status, p.id) > (?2, ?3)
+     ORDER BY p.status, p.id";
 
 const REVISIONS_SQL: &str =
-    "SELECT r.page_id, s.name, p.uri, p.status, r.changed_at, r.unified_diff, p.content_md
-     FROM page_revisions r
-     CROSS JOIN pages p ON p.id = r.page_id
+    "SELECT p.id, s.name, p.uri, p.status, r.changed_at, r.unified_diff, p.content_md
+     FROM pages p
+     CROSS JOIN page_revisions r ON r.page_id = p.id
      CROSS JOIN sources s ON s.id = p.source_id
-     WHERE r.page_id > ?1 AND (?2 IS NULL OR +p.source_id IN (SELECT value FROM json_each(?2)))
-     ORDER BY r.page_id";
+     WHERE p.source_id = ?1 AND (p.status, p.id) > (?2, ?3)
+     ORDER BY p.status, p.id";
 
 /// One Page, or its last change, as read from the vault.
 struct Stored {
@@ -193,38 +191,41 @@ struct Stored {
     current: String,
 }
 
-/// Hand every row of `sql` to `on`, one batch per timed read, so that neither memory nor the
-/// read timeout grows with the vault; `on` runs outside the read.
+/// Hand every row of `sql` for the Sources in `scope` to `on`, one batch per timed read, so
+/// that neither memory nor the read timeout grows with the vault; `on` runs outside it.
 fn for_each_stored(
     config: &VaultConfig,
     sql: &str,
-    scope: Option<&str>,
+    scope: &[i64],
     mut on: impl FnMut(&Stored),
 ) -> Result<()> {
-    let mut after = i64::MIN;
-    loop {
-        let batch = read_batch(config, sql, scope, after)?;
-        let Some(last) = batch.last() else {
-            return Ok(());
-        };
-        after = last.id;
-        batch.iter().for_each(&mut on);
+    for &source in scope {
+        let mut after = (String::new(), 0);
+        loop {
+            let batch = read_batch(config, sql, source, &after)?;
+            let Some(last) = batch.last() else {
+                break;
+            };
+            after = (last.status.clone(), last.id);
+            batch.iter().for_each(&mut on);
+        }
     }
+    Ok(())
 }
 
-/// The rows of `sql` after row id `after`, up to the batch limits.
+/// The rows of `sql` for one Source after `(status, id)`, up to the batch limits.
 fn read_batch(
     config: &VaultConfig,
     sql: &str,
-    scope: Option<&str>,
-    after: i64,
+    source: i64,
+    after: &(String, i64),
 ) -> Result<Vec<Stored>> {
     read_vault(
         config,
         || Ok(Vec::new()),
         |conn| {
             let mut stmt = conn.prepare(sql)?;
-            let mut rows = stmt.query(rusqlite::params![after, scope])?;
+            let mut rows = stmt.query(rusqlite::params![source, after.0, after.1])?;
             let (mut batch, mut bytes) = (Vec::new(), 0);
             while batch.len() < BATCH_PAGES && bytes < BATCH_BYTES {
                 let Some(row) = rows.next()? else {
@@ -277,18 +278,18 @@ impl Found {
     }
 }
 
-/// Stored Markdown as it is compared: without its syntax, and as written.
+/// The words of stored Markdown: without its syntax, and as written.
 struct Readings<'a> {
-    plain: Normalized,
+    plain: Vec<String>,
     /// Only a quote that its words alone did not find needs this.
-    source: LazyCell<Normalized, Box<dyn FnOnce() -> Normalized + 'a>>,
+    source: LazyCell<Vec<String>, Box<dyn FnOnce() -> Vec<String> + 'a>>,
 }
 
 impl<'a> Readings<'a> {
     fn of(markdown: &'a str) -> Self {
         Self {
-            plain: normalize(&plain_text(markdown)),
-            source: LazyCell::new(Box::new(move || normalize(markdown))),
+            plain: words(&plain_text(markdown)),
+            source: LazyCell::new(Box::new(move || words(markdown))),
         }
     }
 }
@@ -296,11 +297,11 @@ impl<'a> Readings<'a> {
 /// A quote being looked for.
 struct Search {
     text: String,
-    /// The quote's words.
-    fragments: Vec<String>,
+    /// The quote's words, one list for each part between ellipses.
+    fragments: Vec<Vec<String>>,
     /// The quote's Markdown: syntax that needs the rest of its Page (a footnote mark, a
     /// table row without its header) reads the same only as written.
-    source_fragments: Option<Vec<String>>,
+    source_fragments: Option<Vec<Vec<String>>>,
     active: Option<Found>,
     inactive: Option<Found>,
     removed: Option<Found>,
@@ -346,118 +347,163 @@ impl Search {
     }
 }
 
-/// The quote split at `...`, `…`, `[...]` and `[…]`, with the punctuation at each end
-/// dropped; an en or em dash still differs from a hyphen here.
-fn pieces(quote: &str) -> Vec<String> {
+/// The words of `text`, as they are compared.
+fn words(text: &str) -> Vec<String> {
+    normalize(text)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The quote's words, split at `...`, `…`, `[...]` and `[…]`, less the words at the ends of
+/// each part that are only punctuation or a free-standing `-`.
+fn fragments(quote: &str) -> Vec<Vec<String>> {
+    let droppable = |word: &String| matches!(word.trim_matches(is_punctuation), "" | "-");
     quote
-        // The other hyphens and the minus sign, which would else be trimmed as punctuation.
-        .replace(['\u{2010}', '\u{2011}', '\u{2212}'], "-")
         .replace("[...]", "...")
         .replace("[…]", "...")
         .replace('…', "...")
         .split("...")
-        .map(|piece| trim_punctuation(piece).to_string())
+        .filter_map(|part| {
+            let words = words(part);
+            let first = words.iter().position(|word| !droppable(word))?;
+            let last = words.iter().rposition(|word| !droppable(word))?;
+            Some(words[first..=last].to_vec())
+        })
         .collect()
 }
 
-/// The quote as the texts to find in order.
-fn fragments(quote: &str) -> Vec<String> {
-    pieces(quote)
+/// How many words the quote holds: those with a letter or a digit.
+fn words_of(quote: &str) -> usize {
+    fragments(quote)
         .iter()
-        .map(|piece| normalize(piece).text)
-        .filter(|fragment| !fragment.is_empty())
-        .collect()
+        .flatten()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .count()
 }
 
-/// A sign that changes what a value next to it says: `-1`, `c++`, `50%`, `$HOME`.
-fn is_sign(c: char) -> bool {
+/// Sentence punctuation, quote marks and brackets: what a word may wear at the outer end of
+/// a quote. Every other sign (`-`, `%`, `$`, `+`, `/`, `*`, `<`, …) is part of the word.
+fn is_punctuation(c: char) -> bool {
     matches!(
         c,
-        '-' | '+'
-            | '%'
-            | '#'
-            | '@'
-            | '&'
-            | '*'
-            | '/'
-            | '\\'
-            | '$'
-            | '€'
-            | '£'
-            | '¥'
-            | '<'
-            | '>'
-            | '='
-            | '~'
-            | '^'
-            | '|'
-            | '°'
-            | '‰'
+        '.' | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | '…'
+            | '"'
+            | '\''
+            | '«'
+            | '»'
+            | '‹'
+            | '›'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '。'
+            | '，'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '．'
+            | '＂'
+            | '＇'
+            | '（'
+            | '）'
+            | '［'
+            | '］'
+            | '｛'
+            | '｝'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '【'
+            | '】'
+            | '〔'
+            | '〕'
+            | '〈'
+            | '〉'
+            | '《'
+            | '》'
     )
 }
 
-/// Every sign stays; so does the point of `.5`; other punctuation at an end goes.
-fn trim_punctuation(mut text: &str) -> &str {
-    let drop = |c: char| c.is_whitespace() || (!is_sign(c) && is_punctuation(c));
-    loop {
-        let start = text
-            .char_indices()
-            .find(|&(at, c)| {
-                let decimal_point =
-                    c == '.' && text[at + 1..].starts_with(|next: char| next.is_ascii_digit());
-                decimal_point || !drop(c)
-            })
-            .map_or(text.len(), |(at, _)| at);
-        let trimmed = &text[start..];
-        // A free-standing hyphen is punctuation; an attached one is part of `-1` or `--force`.
-        let trimmed = match trimmed.strip_prefix('-') {
-            Some(rest) if rest.is_empty() || rest.starts_with(' ') => rest,
-            _ => trimmed,
-        };
-        let trimmed = trimmed.trim_end_matches(|c: char| c == '-' || drop(c));
-        if trimmed == text {
-            return text;
+/// `word` without the punctuation before it; the point of `.5` belongs to the number.
+fn trim_front(word: &str) -> &str {
+    let mut chars = word.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let decimal_point = c == '.' && chars.peek().is_some_and(|(_, next)| next.is_ascii_digit());
+        if decimal_point || !is_punctuation(c) {
+            return &word[at..];
         }
-        text = trimmed;
     }
+    ""
 }
 
-/// Unicode punctuation, `_` aside: that one is part of a name.
-fn is_punctuation(c: char) -> bool {
-    static PUNCTUATION: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\p{P}$").ok());
-    c != '_'
-        && PUNCTUATION
-            .as_ref()
-            .is_some_and(|punctuation| punctuation.is_match(c.encode_utf8(&mut [0; 4])))
+/// Whether `tag`, the inside of a `<…>`, is one element HTML does not have.
+fn is_unknown_tag(tag: &str) -> bool {
+    let name = tag.strip_prefix('/').unwrap_or(tag);
+    let name = name.strip_suffix('/').unwrap_or(name);
+    name.starts_with(|c: char| c.is_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_.:".contains(c))
+        && !is_html_element(name)
 }
 
-/// How many words the quote holds: runs between spaces and dashes that hold a letter or
-/// digit, and each character of a script written without spaces.
-fn words_of(quote: &str) -> usize {
-    pieces(quote)
+/// The two forms a word can take at the outer end of a quote: without its punctuation, and
+/// also without the non-HTML tags (`<Note>The`, `today.</Note>`) it wears there.
+fn outer_forms(word: &str, front: bool, back: bool) -> [&str; 2] {
+    let mut trimmed = word;
+    if front {
+        trimmed = trim_front(trimmed);
+    }
+    if back {
+        trimmed = trimmed.trim_end_matches(is_punctuation);
+    }
+    let mut bare = trimmed;
+    if front {
+        while let Some((tag, rest)) = bare.strip_prefix('<').and_then(|w| w.split_once('>')) {
+            if !is_unknown_tag(tag) {
+                break;
+            }
+            bare = trim_front(rest);
+        }
+    }
+    if back {
+        while let Some((rest, tag)) = bare.strip_suffix('>').and_then(|w| w.rsplit_once('<')) {
+            if !(tag.starts_with('/') && is_unknown_tag(tag)) {
+                break;
+            }
+            bare = rest.trim_end_matches(is_punctuation);
+        }
+    }
+    [trimmed, bare]
+}
+
+/// Whether two words are the same once their outer ends are loosened.
+fn same_at_end(quote: &[&str; 2], page: &str, front: bool, back: bool) -> bool {
+    let page = outer_forms(page, front, back);
+    quote
         .iter()
-        .flat_map(|piece| piece.split(|c: char| c.is_whitespace() || matches!(c, '–' | '—')))
-        .map(|token| {
-            let unspaced = token
-                .chars()
-                .filter(|c| is_unspaced(*c) && c.is_alphanumeric())
-                .count();
-            let spaced = token
-                .split(is_unspaced)
-                .filter(|run| run.chars().any(char::is_alphanumeric))
-                .count();
-            unspaced + spaced
-        })
-        .sum()
+        .any(|form| !form.is_empty() && page.contains(form))
 }
 
-/// Whether every fragment occurs in `body`, in order, each on word boundaries.
-fn contains(body: &Normalized, fragments: &[String]) -> bool {
+/// Whether every fragment occurs in `page`, in order.
+fn contains(page: &[String], fragments: &[Vec<String>]) -> bool {
     let mut from = 0;
     !fragments.is_empty()
         && fragments
             .iter()
-            .all(|fragment| match find_whole(body, fragment, from) {
+            .all(|fragment| match find(page, fragment, from) {
                 Some(end) => {
                     from = end;
                     true
@@ -466,85 +512,63 @@ fn contains(body: &Normalized, fragments: &[String]) -> bool {
             })
 }
 
-/// Where the first occurrence of `needle` at or after `from` that cuts no word ends.
-fn find_whole(body: &Normalized, needle: &str, from: usize) -> Option<usize> {
-    let haystack = &body.text[from..];
-    let whole = |start: usize| {
-        let end = start + needle.len();
-        (is_boundary(body, start) && is_boundary(body, end)).then_some(end)
+/// Where the first run of words equal to `quote`, at or after word `from`, ends. Its inner
+/// words are equal as they are; only its two outer ends are looser. Linear in the page.
+fn find(page: &[String], quote: &[String], from: usize) -> Option<usize> {
+    let (first, rest) = quote.split_first()?;
+    let Some((last, inner)) = rest.split_last() else {
+        let word = outer_forms(first, true, true);
+        let at = page
+            .get(from..)?
+            .iter()
+            .position(|candidate| same_at_end(&word, candidate, true, true))?;
+        return Some(from + at + 1);
     };
-    let first = haystack.find(needle)?;
-    if let Some(end) = whole(from + first) {
-        return Some(end);
+    let (first, last) = (
+        outer_forms(first, true, false),
+        outer_forms(last, false, true),
+    );
+    // Whether the quote's ends fit around inner words that start at word `at`.
+    let ends_fit = |at: usize| {
+        same_at_end(&first, &page[at - 1], true, false)
+            && same_at_end(&last, &page[at + inner.len()], false, true)
+    };
+    // Inner words need one word of the page before them and one after.
+    let (start, stop) = (from + 1, page.len().checked_sub(1)?);
+    if start + inner.len() > stop {
+        return None;
     }
-    // The first one cut a word. Searching again from one byte later each time would be
-    // quadratic on repetitive text, so walk every occurrence, overlaps included, in one
-    // pass (Knuth-Morris-Pratt).
-    let needle = needle.as_bytes();
-    let mut fallback = vec![0; needle.len()];
+    if inner.is_empty() {
+        // Here `at` is where the last word sits.
+        return (start..page.len())
+            .find(|&at| ends_fit(at))
+            .map(|at| at + 1);
+    }
+    // Knuth-Morris-Pratt over words, so that repetitive text costs one pass too.
+    let mut fallback = vec![0; inner.len()];
     let mut matched = 0;
-    for at in 1..needle.len() {
-        while matched > 0 && needle[at] != needle[matched] {
+    for at in 1..inner.len() {
+        while matched > 0 && inner[at] != inner[matched] {
             matched = fallback[matched - 1];
         }
-        matched += usize::from(needle[at] == needle[matched]);
+        matched += usize::from(inner[at] == inner[matched]);
         fallback[at] = matched;
     }
     matched = 0;
-    for (at, &byte) in haystack.as_bytes().iter().enumerate().skip(first) {
-        while matched > 0 && byte != needle[matched] {
+    for (at, word) in page.iter().enumerate().take(stop).skip(start) {
+        while matched > 0 && *word != inner[matched] {
             matched = fallback[matched - 1];
         }
-        matched += usize::from(byte == needle[matched]);
-        if matched == needle.len() {
-            if let Some(end) = whole(from + at + 1 - needle.len()) {
-                return Some(end);
+        matched += usize::from(*word == inner[matched]);
+        if matched == inner.len() {
+            let inner_at = at + 1 - inner.len();
+            if ends_fit(inner_at) {
+                return Some(at + 2);
             }
             matched = fallback[matched - 1];
         }
     }
     None
-}
-
-/// Whether the byte offset `at` does not cut a word or a value. A sign belongs to what it
-/// touches (`-1`, `50%`, `read-only`), an apostrophe or `.` between letters joins them
-/// (`can't`, `file.rs`), and `,` joins digits (`1,000`): a quote that stops there would say
-/// something else than the Page.
-fn is_boundary(body: &Normalized, at: usize) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut before = body.text[..at].char_indices().rev();
-    let mut after = body.text[at..].char_indices();
-    let (Some((prev_at, prev)), Some((_, next))) = (before.next(), after.next()) else {
-        return true;
-    };
-    let before_prev = before.next().map(|(_, c)| c);
-    // A dash that stands for an en or em dash separates words; it is no sign.
-    let sign = |at: usize, c: char| is_sign(c) && body.dashes.binary_search(&at).is_err();
-    let (sign_before, sign_after) = (sign(prev_at, prev), sign(at, next));
-    if (sign_before || sign_after) && (sign_before || word(prev)) && (sign_after || word(next)) {
-        return false;
-    }
-    // `.5`
-    if prev == '.' && next.is_ascii_digit() && before_prev.is_none_or(char::is_whitespace) {
-        return false;
-    }
-    if is_unspaced(prev) || is_unspaced(next) {
-        return true;
-    }
-    if word(prev) && word(next) {
-        return false;
-    }
-    let joins = |mark: char, left: char, right: char| match mark {
-        '\'' => word(left) && word(right),
-        '.' => word(left) && word(right) && !is_unspaced(left) && !is_unspaced(right),
-        ',' => left.is_ascii_digit() && right.is_ascii_digit(),
-        _ => false,
-    };
-    let cut_after_mark = before_prev.is_some_and(|left| joins(prev, left, next));
-    let cut_before_mark = after
-        .next()
-        .is_some_and(|(_, right)| joins(next, prev, right));
-    !cut_after_mark && !cut_before_mark
 }
 
 /// What a Page's last change took away, as texts to search: the previous version, rebuilt
@@ -1047,7 +1071,7 @@ mod tests {
             "\u{bb}store it in the vault\u{ab}",
             "store it in the vault\u{ff0c}",
             "{store it in the vault}",
-            "store it in the vault --",
+            "store it in the vault \u{2014}",
             "(by default in c++)",
         ] {
             assert_eq!(one(&config, quote), Verdict::Verified, "{quote}");
@@ -1124,14 +1148,14 @@ mod tests {
             ("alpha", "b", "active", &body),
             ("alpha", "c", "active", "only the third page says this"),
         ]);
-        let ids = |after| -> Vec<i64> {
-            read_batch(&config, PAGES_SQL, None, after)
+        let ids = |after: i64| -> Vec<i64> {
+            read_batch(&config, PAGES_SQL, 1, &("active".to_string(), after))
                 .expect("batch")
                 .iter()
                 .map(|stored| stored.id)
                 .collect()
         };
-        assert_eq!(ids(i64::MIN), [1, 2]);
+        assert_eq!(ids(0), [1, 2]);
         assert_eq!(ids(2), [3]);
         assert_eq!(
             one(&config, "only the third page says this"),
@@ -1310,5 +1334,148 @@ mod tests {
         let diff = "--- previous\n+++ current\n@@ -2 +1,0 @@\n-the deleted line\n";
         let (_dir, config) = revised("the line above it\nthe line below it\n", diff);
         assert_eq!(one(&config, quote), Verdict::Removed);
+    }
+
+    /// Each case: what the Page says, and a quote that says something else.
+    #[test]
+    fn a_word_is_whole_or_it_does_not_match() {
+        for (page, quote) in [
+            (
+                "The essay got an A- from the examiner.",
+                "The essay got an A",
+            ),
+            (
+                "Then the loop does i-- on every pass.",
+                "Then the loop does i",
+            ),
+            ("It takes (.5 seconds) to start up.", "It takes 5 seconds"),
+            (
+                "Shift the box by -.7 pixels to the left.",
+                ".7 pixels to the left",
+            ),
+            (
+                "That mode is un[supported on every host.",
+                "supported on every host",
+            ),
+            (
+                "It falls to &minus;9 degrees at night.",
+                "9 degrees at night",
+            ),
+            (
+                "Meet at the cafe\u{301} near the station.",
+                "Meet at the cafe",
+            ),
+            (
+                "Read the input/output guide before lunch.",
+                "output guide before lunch",
+            ),
+            ("We pay $5 for each of them.", "5 for each of them"),
+            ("Match it with a.*b in the filter.", "Match it with a."),
+            ("Use a Vec<String> for the list.", "Use a Vec for the"),
+        ] {
+            let (_dir, config) = vault(&[("alpha", "u", "active", page)]);
+            assert_eq!(one(&config, quote), Verdict::Missing, "{page} / {quote}");
+        }
+    }
+
+    #[test]
+    fn sentence_punctuation_and_unknown_tags_are_ignored_at_the_ends_of_a_quote() {
+        for (page, quote) in [
+            ("It takes (.5 seconds) to start up.", ".5 seconds) to start"),
+            ("It falls to &minus;9 degrees at night.", "falls to -9 degrees"),
+            ("<Note>The port is 4317 today.</Note>", "The port is 4317 today."),
+            ("Intro <Tip>the port is fixed</Tip>, always.", "the port is fixed"),
+            (
+                "They said: \u{ab}[{(the port is fixed)}]\u{bb}!?;",
+                "the port is fixed",
+            ),
+            ("\u{300c}the port is fixed\u{300d}\u{3002}", "the port is fixed"),
+            ("The vault\u{2014}then the rest.", "vault \u{2013} then the"),
+            ("\u{39f}\u{394}\u{39f}\u{3a3} \u{39a}\u{391}\u{399} \u{3a4}\u{395}\u{39b}\u{39f}\u{3a3}", "\u{3bf}\u{3b4}\u{3bf}\u{3c3} \u{3ba}\u{3b1}\u{3b9} \u{3c4}\u{3b5}\u{3bb}\u{3bf}\u{3c2}"),
+        ] {
+            let (_dir, config) = vault(&[("alpha", "u", "active", page)]);
+            let report = verify(&config, &format!("> {quote}"), &[], 3).expect("verify");
+            assert_eq!(report.summary.verified, 1, "{page} / {quote}");
+        }
+    }
+
+    #[test]
+    fn a_source_that_lost_words_is_not_compared() {
+        // The answer's source is one word, its text four; the Page holds that word in code.
+        let (_dir, config) = vault(&[("alpha", "u", "active", "`one&#32;two&#32;three&#32;four`")]);
+        let report = check(&config, "\"one&#32;two&#32;three&#32;four\"");
+        assert_eq!(report.summary.missing, 1, "{report:?}");
+    }
+
+    #[test]
+    fn a_scoped_read_searches_the_source_index_without_sorting() {
+        let (_dir, config) = vault(&[]);
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        for sql in [PAGES_SQL, REVISIONS_SQL] {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare");
+            let mut rows = stmt.raw_query();
+            let mut plan = String::new();
+            while let Some(row) = rows.next().expect("row") {
+                plan.push_str(&row.get::<_, String>(3).expect("detail"));
+                plan.push('\n');
+            }
+            assert!(plan.contains("idx_pages_source_status"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+    }
+
+    /// Every start, word by word: what `find` must agree with.
+    fn reference(page: &[String], quote: &[String], from: usize) -> Option<usize> {
+        let bare = |word: &str, front: bool, back: bool| {
+            let mut word = word.to_string();
+            if front {
+                word = word.trim_start_matches(['(', '.']).replace("<x>", "");
+                word = word.trim_start_matches(['(', '.']).to_string();
+            }
+            if back {
+                word = word.trim_end_matches([')', '.']).replace("</x>", "");
+                word = word.trim_end_matches([')', '.']).to_string();
+            }
+            word
+        };
+        let n = quote.len();
+        (from..(page.len() + 1).saturating_sub(n))
+            .find(|&at| {
+                (0..n).all(|i| {
+                    let (front, back) = (i == 0, i + 1 == n);
+                    bare(&page[at + i], front, back) == bare(&quote[i], front, back)
+                })
+            })
+            .map(|at| at + n)
+    }
+
+    #[test]
+    fn the_matcher_agrees_with_trying_every_start() {
+        const WORDS: [&str; 8] = ["a", "a", "b", "a.", "(a", "a-", "<x>a", "a</x>"];
+        let mut seed = 7u64;
+        let mut roll = move |below: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % below
+        };
+        let mut found = 0;
+        for _ in 0..20_000 {
+            let page: Vec<String> = (0..roll(14)).map(|_| WORDS[roll(8)].to_string()).collect();
+            // Few distinct words in the quote, so that long partial matches are common.
+            let few = 1 + roll(8);
+            let quote: Vec<String> = (0..1 + roll(5))
+                .map(|_| WORDS[roll(few)].to_string())
+                .collect();
+            let from = roll(4).min(page.len());
+            let expected = reference(&page, &quote, from);
+            assert_eq!(
+                find(&page, &quote, from),
+                expected,
+                "{page:?} {quote:?} {from}"
+            );
+            found += usize::from(expected.is_some());
+        }
+        assert!((2_000..18_000).contains(&found), "{found}");
     }
 }
