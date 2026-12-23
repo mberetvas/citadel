@@ -4,12 +4,14 @@
 mod scan;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
 use std::path::Path;
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use url::Url;
 
+use crate::cli::escape::format_terminal_escaped;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
@@ -27,6 +29,17 @@ pub enum Verdict {
     /// An active Page with a change recorded inside the window.
     Changed,
     Current,
+}
+
+impl Verdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Gone => "gone",
+            Self::Failing => "failing",
+            Self::Changed => "changed",
+            Self::Current => "current",
+        }
+    }
 }
 
 /// One place that cites a Page.
@@ -70,6 +83,70 @@ pub struct Report {
     pub pages: Vec<AffectedPage>,
     pub summary: Summary,
     pub warnings: Vec<String>,
+}
+
+impl Report {
+    /// The text form: one block per affected Page, then the counts and the warnings. Remote
+    /// text and file names are escaped for the terminal.
+    pub fn write_text<W: Write>(&self, out: &mut W) -> std::io::Result<()> {
+        for page in &self.pages {
+            write!(
+                out,
+                "{:<8} {}  {}",
+                page.verdict.as_str(),
+                format_terminal_escaped(&page.source),
+                format_terminal_escaped(&page.uri)
+            )?;
+            if let Some(changed_at) = &page.changed_at {
+                write!(out, "  ({}", format_terminal_escaped(changed_at))?;
+                if let (Some(added), Some(removed)) = (page.lines_added, page.lines_removed) {
+                    // A `+` after a count marks a diff that was cut: there is more.
+                    let more = if page.diff_truncated { "+" } else { "" };
+                    write!(out, ", {added}{more} added, {removed}{more} removed")?;
+                }
+                write!(out, ")")?;
+            }
+            writeln!(out)?;
+            for citation in &page.cited_at {
+                writeln!(
+                    out,
+                    "           {}:{}",
+                    format_terminal_escaped(&citation.file),
+                    citation.line
+                )?;
+            }
+        }
+        if !self.pages.is_empty() {
+            writeln!(out)?;
+        }
+        let s = &self.summary;
+        writeln!(
+            out,
+            "Scanned {} file{}, {} distinct URL{}. Pages: {} gone, {} failing, {} changed, \
+             {} current. URLs not in the vault: {}.",
+            s.files_scanned,
+            plural(s.files_scanned),
+            s.urls,
+            plural(s.urls),
+            s.gone,
+            s.failing,
+            s.changed,
+            s.current,
+            s.not_in_vault
+        )?;
+        for warning in &self.warnings {
+            writeln!(out, "Warning: {}", format_terminal_escaped(warning))?;
+        }
+        Ok(())
+    }
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
+    }
 }
 
 /// The parts of a URL that decide which Page it cites.
@@ -521,6 +598,29 @@ mod tests {
         let omitted = &report.pages[1];
         assert_eq!((omitted.lines_added, omitted.lines_removed), (None, None));
         assert!(omitted.changed_at.is_some());
+    }
+
+    #[test]
+    fn text_output_marks_cut_counts_and_escapes_remote_text() {
+        let f = Fixture::new();
+        let cut = f.page(1, "https://ex.com/a?q=\u{202e}", "active");
+        let diff = format!("@@ -1 +1 @@\n+x{DIFF_TRUNCATION_SUFFIX}");
+        f.change(cut, "p", &diff, RECENT);
+        f.page(1, "https://ex.com/b\u{1b}[2J", "stale");
+        f.cite(
+            "a.md",
+            "https://ex.com/a?q=%E2%80%AE https://ex.com/b%1B[2J",
+        );
+        let mut report = f.run();
+        report.warnings.push("could not read a\u{7}b".into());
+        let mut out = Vec::new();
+        report.write_text(&mut out).expect("write");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains(", 1+ added, 0+ removed)"), "{text}");
+        assert!(text.contains("https://ex.com/b\\x1b[2J"), "{text}");
+        assert!(text.contains("?q=\\u{202E}"), "{text}");
+        assert!(text.contains("could not read a\\x07b"), "{text}");
+        assert!(!text.contains(['\u{1b}', '\u{202e}', '\u{7}']), "{text}");
     }
 
     #[test]
