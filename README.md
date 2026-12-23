@@ -329,6 +329,7 @@ Limits:
 - A page merged into another one (a query variant or Markdown twin) is judged by the live page. A redirect source cannot be recognised from the vault and is reported `gone`, as is a twin at another address. A query variant or twin that really vanished is judged by the live page.
 - A URL ends at whitespace, quotes and typographic marks such as `“ ” …`; write such characters percent-encoded if they belong to it.
 - A URL is read as written: `&amp;` in an HTML attribute is not decoded.
+- The vault keeps one change per page, so the change time and line counts are those of the most recent recorded change, not of everything that changed within the window.
 - Line counts of a diff cut at 64 KB are too low and are shown as `12+`.
 
 ### Update checks
