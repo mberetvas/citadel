@@ -2112,6 +2112,6 @@ mod tests {
         assert_eq!(count("@@ -1,2 +1,3 @@\n x\n-b\n+ha"), (0, 0));
         assert_eq!(count("@@ -1,3 +1,1 @@\n x\n-a\n-b\n"), (0, 1));
         // Context after the removal closes the change.
-        assert_eq!(count("@@ -1,3 +1,2 @@\n-a\n x\n+n"), (0, 1));
+        assert_eq!(count("@@ -1,3 +1,2 @@\n-a\n x\n+n\n+ha"), (1, 1));
     }
 }
