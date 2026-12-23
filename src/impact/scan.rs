@@ -47,7 +47,7 @@ pub struct Scan {
 pub fn scan(root: &Path, excludes: &[String]) -> Result<Scan> {
     let excludes = excludes
         .iter()
-        .map(|raw| exclude_pattern(raw))
+        .map(|raw| Exclude::parse(raw))
         .collect::<Result<Vec<_>>>()?;
     // Follows a symlink: the user named this path.
     let metadata = fs::metadata(root).map_err(|err| {
@@ -72,24 +72,39 @@ pub fn scan(root: &Path, excludes: &[String]) -> Result<Scan> {
     Ok(scan)
 }
 
-/// One `--exclude` value as a pattern over relative paths, which never start with `./` or
-/// end with `/`: shell completion writes both.
-fn exclude_pattern(raw: &str) -> Result<Pattern> {
-    let invalid =
-        |why: &str| VaultError::Validation(format!("invalid exclude pattern '{raw}': {why}"));
-    let mut pattern = raw;
-    while let Some(rest) = pattern.strip_prefix("./") {
-        pattern = rest.trim_start_matches('/');
+/// One `--exclude` value: a glob over relative paths, which never start with `./` or end
+/// with `/`.
+struct Exclude {
+    pattern: Pattern,
+    /// Written with a trailing `/`: as in `.gitignore`, it names directories only.
+    directories_only: bool,
+}
+
+impl Exclude {
+    fn parse(raw: &str) -> Result<Self> {
+        let invalid =
+            |why: &str| VaultError::Validation(format!("invalid exclude pattern '{raw}': {why}"));
+        let mut relative = raw;
+        while let Some(rest) = relative.strip_prefix("./") {
+            relative = rest.trim_start_matches('/');
+        }
+        let pattern = relative.trim_end_matches('/');
+        if pattern.is_empty() {
+            return Err(invalid("it names nothing under PATH"));
+        }
+        Ok(Self {
+            pattern: Pattern::new(pattern).map_err(|err| invalid(&err.to_string()))?,
+            directories_only: pattern.len() < relative.len(),
+        })
     }
-    let pattern = pattern.trim_end_matches('/');
-    if pattern.is_empty() {
-        return Err(invalid("it names nothing under PATH"));
+
+    fn matches(&self, relative: &str, is_dir: bool) -> bool {
+        (is_dir || !self.directories_only) && self.pattern.matches(relative)
     }
-    Pattern::new(pattern).map_err(|err| invalid(&err.to_string()))
 }
 
 /// Scan `dir`, found at `relative` under `root` (`""` for `root` itself).
-fn walk(root: &Path, dir: &Path, relative: &str, excludes: &[Pattern], scan: &mut Scan) {
+fn walk(root: &Path, dir: &Path, relative: &str, excludes: &[Exclude], scan: &mut Scan) {
     let shown = shown_path(root, relative);
     let mut entries = Vec::new();
     match fs::read_dir(dir) {
@@ -113,7 +128,8 @@ fn walk(root: &Path, dir: &Path, relative: &str, excludes: &[Pattern], scan: &mu
         } else {
             format!("{relative}/{name}")
         };
-        if excludes.iter().any(|p| p.matches(&child)) {
+        let is_dir = kind.as_ref().is_ok_and(fs::FileType::is_dir);
+        if excludes.iter().any(|e| e.matches(&child, is_dir)) {
             continue;
         }
         // The path as the file system spells it; `child` is lossy for a non-UTF-8 name.
@@ -459,13 +475,48 @@ mod tests {
         for rel in ["docs/a.md", "sub/docs/b.md", "x/y/gen/c.md", "gen/d.md"] {
             write(root, rel, "https://ex.com/a");
         }
-        let all = ["docs/a.md", "gen/d.md", "sub/docs/b.md", "x/y/gen/c.md"];
+        // Files whose names the directory patterns also spell.
+        for rel in ["x/docs", "gen.md", "top.md"] {
+            write(root, rel, "https://ex.com/a");
+        }
+        let all = [
+            "docs/a.md",
+            "gen/d.md",
+            "gen.md",
+            "sub/docs/b.md",
+            "top.md",
+            "x/docs",
+            "x/y/gen/c.md",
+        ];
         for (pattern, gone) in [
             ("docs/", &["docs/a.md"][..]),
             ("./docs", &["docs/a.md"]),
             ("././docs//", &["docs/a.md"]),
             ("sub/docs/", &["sub/docs/b.md"]),
             ("**/gen/", &["gen/d.md", "x/y/gen/c.md"]),
+            // A trailing `/` names directories only; without it, files too.
+            ("**/docs/", &["docs/a.md", "sub/docs/b.md"]),
+            ("**/docs", &["docs/a.md", "sub/docs/b.md", "x/docs"]),
+            (
+                "*/",
+                &[
+                    "docs/a.md",
+                    "gen/d.md",
+                    "sub/docs/b.md",
+                    "x/docs",
+                    "x/y/gen/c.md",
+                ],
+            ),
+            (
+                "**/",
+                &[
+                    "docs/a.md",
+                    "gen/d.md",
+                    "sub/docs/b.md",
+                    "x/docs",
+                    "x/y/gen/c.md",
+                ],
+            ),
         ] {
             let kept = scan(root, &[pattern.to_string()]).expect(pattern);
             let expected: Vec<_> = all.iter().filter(|f| !gone.contains(f)).copied().collect();

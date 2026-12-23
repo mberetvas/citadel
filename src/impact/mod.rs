@@ -175,18 +175,14 @@ impl UrlKey {
         })
     }
 
-    fn without_query(&self) -> Self {
-        Self {
+    /// The addresses a Page this URL cites may be stored at, best first: the URL itself,
+    /// without its query, then the other form of a Markdown twin (`X` for `X.md` or
+    /// `X/index.md`, else both of those). A Sync stores a twin at the HTML page's URL.
+    fn candidates(&self) -> Vec<Self> {
+        let plain = Self {
             query: None,
             ..self.clone()
-        }
-    }
-
-    /// The other addresses a Sync may have merged this document from or into: the URL
-    /// without its query, and the Markdown twin (`X.md`, `X/index.md`) of a page `X`, or
-    /// the page of a twin.
-    fn partners(&self) -> Vec<Self> {
-        let plain = self.without_query();
+        };
         let at = |path: &str| Self {
             path: path.to_string(),
             ..plain.clone()
@@ -195,17 +191,19 @@ impl UrlKey {
             .path
             .strip_suffix("/index.md")
             .or_else(|| plain.path.strip_suffix(".md"));
-        let mut partners = match page {
+        let twins = match page {
             Some(page) => vec![at(without_index(page))],
             None => vec![
                 at(&format!("{}.md", plain.path)),
                 at(&format!("{}/index.md", plain.path)),
             ],
         };
+        let mut candidates = vec![self.clone()];
         if self.query.is_some() {
-            partners.push(plain);
+            candidates.push(plain);
         }
-        partners
+        candidates.extend(twins);
+        candidates
     }
 }
 
@@ -291,11 +289,8 @@ fn match_pages(
     after_index();
     let mut hits: BTreeMap<i64, (&StoredPage, BTreeSet<Citation>)> = BTreeMap::new();
     for (key, citations) in cited {
-        let found = index.get_key_value(key).or_else(|| {
-            key.query.as_ref()?;
-            index.get_key_value(&key.without_query())
-        });
-        let Some((matched, found)) = found else {
+        let candidates = key.candidates();
+        let Some(found) = candidates.iter().find_map(|at| index.get(at)) else {
             summary.not_in_vault += 1;
             continue;
         };
@@ -303,7 +298,11 @@ fn match_pages(
             // A Sync marks the copy it merged into another Page Stale: the document is
             // still there.
             let page = match page.verdict {
-                Verdict::Gone => live_partner(&index, matched, *source).unwrap_or(page),
+                Verdict::Gone => candidates
+                    .iter()
+                    .filter_map(|at| index.get(at)?.get(source))
+                    .find(|live| live.verdict != Verdict::Gone)
+                    .unwrap_or(page),
                 _ => page,
             };
             hits.entry(page.id)
@@ -349,19 +348,6 @@ fn match_pages(
         affected.push(entry);
     }
     Ok(affected)
-}
-
-/// The active or Error Page of `source` that holds the document of the Stale one at `key`.
-fn live_partner<'a>(
-    index: &'a HashMap<UrlKey, BTreeMap<i64, StoredPage>>,
-    key: &UrlKey,
-    source: i64,
-) -> Option<&'a StoredPage> {
-    key.partners()
-        .iter()
-        .filter_map(|partner| index.get(partner)?.get(&source))
-        .filter(|page| page.verdict != Verdict::Gone)
-        .min_by_key(|page| preference(page.verdict))
 }
 
 /// The vault's Pages by URL, one per Source: URIs of one Source that compare equal are
@@ -679,6 +665,53 @@ mod tests {
                 (Verdict::Gone, "https://ex.com/b.md", "alpha"),
             ]
         );
+    }
+
+    #[test]
+    fn a_url_with_no_page_of_its_own_finds_the_twin_or_the_page() {
+        // The URL cited and the only Page stored.
+        for (cited, stored) in [
+            ("/guide.md", "/guide"),
+            ("/docs/index.md", "/docs"),
+            ("/index.md", "/"),
+            ("/a.html.md", "/a.html"),
+            ("/guide.md?v=1", "/guide"),
+            ("/guide", "/guide.md"),
+            ("/docs/", "/docs/index.md"),
+            ("/", "/index.md"),
+            ("/guide?v=1", "/guide.md"),
+        ] {
+            let f = Fixture::new();
+            f.page(1, &format!("https://ex.com{stored}"), "stale");
+            f.cite("a.md", &format!("https://ex.com{cited}"));
+            let report = f.run();
+            assert_eq!(report.summary.not_in_vault, 0, "{cited}");
+            assert_eq!(report.summary.gone, 1, "{cited}");
+        }
+    }
+
+    #[test]
+    fn a_url_is_looked_up_at_the_first_address_that_has_a_page() {
+        // The URL cited, the Pages stored, and the one that answers.
+        for (cited, stored, answers) in [
+            ("/a?v=1", ["/a?v=1", "/a"], "/a?v=1"),
+            ("/a?v=1", ["/a.md", "/a"], "/a"),
+            ("/a.md", ["/a", "/a.md"], "/a.md"),
+            ("/a", ["/a/index.md", "/a.md"], "/a.md"),
+        ] {
+            let f = Fixture::new();
+            for path in stored {
+                f.page(1, &format!("https://ex.com{path}"), "error");
+            }
+            f.cite("a.md", &format!("https://ex.com{cited}"));
+            let report = f.run();
+            let uri = format!("https://ex.com{answers}");
+            assert_eq!(
+                found(&report),
+                [(Verdict::Failing, uri.as_str(), "alpha")],
+                "{cited} {stored:?}"
+            );
+        }
     }
 
     #[test]
