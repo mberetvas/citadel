@@ -775,7 +775,6 @@ fn unnamed(candidates: BTreeSet<String>, text: &str) -> BTreeSet<String> {
         while previous != 0 {
             let next = states[previous].shorter as usize;
             let hit = unsettled(&mut states, &named, next);
-            states[previous].shorter = hit as u32;
             if hit != 0 {
                 let index = states[hit].ends as usize;
                 named[index] = starts(index);
