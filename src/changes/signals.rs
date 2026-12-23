@@ -1467,6 +1467,7 @@ mod tests {
             ("<i x= \"a>b\">c", "c"),
             ("</i>c<!x>d", "cd"),
             ("tail <i", "tail <i"),
+            ("<a x=\"<b>", "<a x=\"<b>"),
         ] {
             assert_eq!(strip_markup(html), text, "{html:?}");
         }
