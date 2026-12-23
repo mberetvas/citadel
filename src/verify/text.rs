@@ -35,6 +35,8 @@ enum Piece<'a> {
     Tag(HtmlTag<'a>),
     /// The title of the link or image that starts here, as one word.
     Title(String),
+    /// Bytes with a comment mark that are not shown: a comment, or syntax that holds one.
+    Hidden,
 }
 
 /// An HTML tag, or what only looks like one (`<Note>`, `Vec<String>`).
@@ -154,22 +156,36 @@ fn walk(body: &str, links: Option<&RefDefs<'_>>, on: &mut dyn FnMut(Piece<'_>, R
         Parser::new_with_broken_link_callback(body, OPTIONS, Some(&mut defined)).into_offset_iter();
     let mut code_block = false;
     // An HTML block arrives line by line.
-    let mut html = String::new();
+    let mut html = HtmlBlock::default();
+    // How far the parser has shown what `body` says.
+    let mut shown = 0;
     while let Some((event, at)) = events.next() {
-        let at = if links.is_some() { 0..0 } else { at };
+        if matches!(
+            event,
+            Event::Text(_) | Event::Code(_) | Event::InlineHtml(_) | Event::Html(_)
+        ) {
+            let skipped = body.get(shown..at.start);
+            if skipped.is_some_and(|text| text.contains(COMMENT)) {
+                on(Piece::Hidden, shown..at.start);
+            }
+            shown = at.end;
+        }
         match event {
             Event::Text(text) if code_block => on(Piece::Code(&text), at),
             Event::Text(text) => on(Piece::Prose(&text), at),
             Event::Code(text) => on(Piece::Code(&text), at),
             Event::SoftBreak | Event::HardBreak => on(Piece::Prose("\n"), at),
             Event::InlineHtml(raw) => {
+                if raw.contains(COMMENT) {
+                    on(Piece::Hidden, at.clone());
+                }
                 if let Some(tag) = HtmlTag::of(&raw) {
                     on(Piece::Tag(tag), at);
                 }
             }
             // `without_html_blocks` leaves none; should one remain, it is not read again.
             Event::Html(line) if links.is_some() => on(Piece::Prose(&line), at),
-            Event::Html(line) => html.push_str(&line),
+            Event::Html(line) => html.push(&line, at),
             Event::Rule => on(Piece::Boundary, at),
             Event::Start(Tag::BlockQuote(_)) => on(Piece::QuoteStart, at),
             Event::End(TagEnd::BlockQuote(_)) => on(Piece::QuoteEnd, at),
@@ -183,15 +199,53 @@ fn walk(body: &str, links: Option<&RefDefs<'_>>, on: &mut dyn FnMut(Piece<'_>, R
                 on(Piece::Boundary, at);
             }
             Event::End(end) if !is_inline(&end) => {
-                if end == TagEnd::HtmlBlock && !html.is_empty() {
-                    let markdown = without_html_blocks(&std::mem::take(&mut html));
-                    walk(&markdown, Some(events.reference_definitions()), on);
+                if end == TagEnd::HtmlBlock && !html.text.is_empty() {
+                    let html = std::mem::take(&mut html);
+                    let (markdown, hidden) = without_html_blocks(&html.text);
+                    for range in hidden {
+                        on(Piece::Hidden, html.source(range));
+                    }
+                    let links = Some(events.reference_definitions());
+                    walk(&markdown, links, &mut |piece, _| {
+                        // Where in the block this one is cannot be told: none of it is shown.
+                        let hidden = matches!(piece, Piece::Hidden);
+                        on(piece, if hidden { at.clone() } else { 0..0 });
+                    });
                 }
                 code_block &= end != TagEnd::CodeBlock;
                 on(Piece::Boundary, at);
             }
             _ => {}
         }
+    }
+    if body[shown..].contains(COMMENT) {
+        on(Piece::Hidden, shown..body.len());
+    }
+}
+
+const COMMENT: &str = "<!--";
+
+/// The text of an HTML block, and where each piece of it starts and was read from.
+#[derive(Default)]
+struct HtmlBlock {
+    text: String,
+    sources: Vec<(usize, Range<usize>)>,
+}
+
+impl HtmlBlock {
+    fn push(&mut self, line: &str, source: Range<usize>) {
+        self.sources.push((self.text.len(), source));
+        self.text.push_str(line);
+    }
+
+    /// The bytes that `text[range]`, a tag or a comment, was read from.
+    fn source(&self, range: Range<usize>) -> Range<usize> {
+        let place = |at: usize| {
+            let next = self.sources.partition_point(|(start, _)| *start <= at);
+            let (start, source) = &self.sources[next - 1];
+            source.start + at - start
+        };
+        place(range.start)..place(range.end)
     }
 }
 
@@ -204,8 +258,10 @@ fn is_inline(end: &TagEnd) -> bool {
 
 /// The text of an HTML block as Markdown with the same tags, links and code, but in which no
 /// HTML block starts, so that all of it is read. The Markdown parser finds the tags. Comments
-/// go, and the text of a literal element is escaped.
-fn without_html_blocks(block: &str) -> String {
+/// go, and the text of a literal element is escaped. With it, the ranges of `block` that are
+/// not shown and hold a comment mark.
+fn without_html_blocks(block: &str) -> (String, Vec<Range<usize>>) {
+    let mut hidden = Vec::new();
     let block = &block.replace('\r', " ");
     // On one line, a list or quote marker inside a tag or a comment does not end it. The
     // backticks and backslashes go because a literal element is found before those in it.
@@ -243,6 +299,9 @@ fn without_html_blocks(block: &str) -> String {
         }
         from = at.end;
         let raw = block[at.clone()].replace('\n', " ");
+        if raw.contains(COMMENT) {
+            hidden.push(at.clone());
+        }
         let Some(tag) = HtmlTag::of(&raw) else {
             continue;
         };
@@ -256,7 +315,7 @@ fn without_html_blocks(block: &str) -> String {
         out.push_str(&raw);
     }
     out.push_str(&block[from..]);
-    without_shared_indentation(&out)
+    (without_shared_indentation(&out), hidden)
 }
 
 /// `text` with each run of lines from one tag to the next moved to the left margin as a
@@ -557,7 +616,10 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
     // The tags of literal elements, and where they stand in the text.
     let mut literal_tags: Vec<(String, usize)> = Vec::new();
     walk(body, None, &mut |piece, at| {
-        if !matches!(piece, Piece::Boundary | Piece::QuoteStart | Piece::QuoteEnd) {
+        if !matches!(
+            piece,
+            Piece::Boundary | Piece::QuoteStart | Piece::QuoteEnd | Piece::Hidden
+        ) {
             answer.sources.push((answer.text.len(), at.clone()));
         }
         match piece {
@@ -598,6 +660,7 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
                 answer.push_tag(&title);
                 answer.text.push(' ');
             }
+            Piece::Hidden => {}
         }
     });
     let tags = || {
@@ -734,48 +797,41 @@ fn pair_marks(body: &str, answer: &Answer, block: Range<usize>, found: &mut Vec<
 /// `markdown`, a Page's text, without its syntax: link and image text kept, URLs dropped.
 /// A block-level tag leaves a gap. With `tags`, every other one, and each link title, stays
 /// as a word of its own; without, it goes. The frontmatter is stored text too, kept as written.
-pub fn plain_text(markdown: &str, tags: bool) -> String {
+///
+/// The second text is the Page as written, but for its comments: a word that no text has
+/// stands for each, so that the words around it are not read as neighbours either.
+pub fn plain_text(markdown: &str, tags: bool) -> (String, String) {
     let markdown = &*visible(markdown);
     let mut out = String::with_capacity(markdown.len());
-    let body = match split_yaml_frontmatter(markdown) {
-        Some(frontmatter) => {
-            out.push_str(frontmatter.inner);
-            out.push('\n');
-            &markdown[frontmatter.body_start..]
-        }
-        None => markdown,
-    };
-    walk(
-        &with_whole_fences(body),
-        None,
-        &mut |piece, _| match piece {
-            Piece::Prose(text) | Piece::Code(text) => out.push_str(text),
-            Piece::Boundary | Piece::QuoteStart | Piece::QuoteEnd => out.push('\n'),
-            Piece::Tag(tag) if tag.is_block() => out.push('\n'),
-            Piece::Tag(tag) if tags => out.push_str(&format!(" {} ", tag.word())),
-            Piece::Title(title) if tags => out.push_str(&format!(" {title} ")),
-            Piece::Tag(_) | Piece::Title(_) => {}
-        },
-    );
-    out
-}
+    let body_start = split_yaml_frontmatter(markdown).map_or(0, |frontmatter| {
+        out.push_str(frontmatter.inner);
+        out.push('\n');
+        frontmatter.body_start
+    });
+    let mut written = markdown[..body_start].to_string();
+    let body = &with_whole_fences(&markdown[body_start..]);
+    let mut hidden = Vec::new();
+    walk(body, None, &mut |piece, at| match piece {
+        Piece::Prose(text) | Piece::Code(text) => out.push_str(text),
+        Piece::Boundary | Piece::QuoteStart | Piece::QuoteEnd => out.push('\n'),
+        Piece::Tag(tag) if tag.is_block() => out.push('\n'),
+        Piece::Tag(tag) if tags => out.push_str(&format!(" {} ", tag.word())),
+        Piece::Title(title) if tags => out.push_str(&format!(" {title} ")),
+        Piece::Tag(_) | Piece::Title(_) => {}
+        Piece::Hidden => hidden.push(at),
+    });
 
-/// `markdown` as written, but for its comments: a word that no text has stands for each, so
-/// that the words around it are not read as neighbours either.
-pub fn written_text(markdown: &str) -> String {
-    let markdown = &*visible(markdown);
-    let Some((closed, rest)) = markdown.rsplit_once("-->") else {
-        return markdown.to_string();
-    };
-    let mut out: String = closed
-        .split("-->")
-        .map(|part| match part.split_once("<!--") {
-            Some((before, _)) => format!("{before} \u{1} "),
-            None => format!("{part}-->"),
-        })
-        .collect();
-    out.push_str(rest);
-    out
+    hidden.sort_by_key(|range| range.start);
+    let mut from = 0;
+    for range in hidden {
+        if range.start >= from {
+            written.push_str(&body[from..range.start]);
+            written.push_str(" \u{1} ");
+        }
+        from = from.max(range.end);
+    }
+    written.push_str(&body[from..]);
+    (out, written)
 }
 
 /// The words of `text`, joined by single spaces, in the form two words are compared in:
@@ -960,7 +1016,7 @@ mod tests {
 
     #[test]
     fn html_keeps_inline_text_together_and_decodes_entities() {
-        let plain = |html: &str| normalize(&plain_text(html, false));
+        let plain = |html: &str| normalize(&plain_text(html, false).0);
         assert_eq!(
             plain("<div>Fast, <b>simple</b>, and Tom &amp; Jerry &#38; co &lt;b&gt;</div>"),
             "fast, simple, and tom & jerry & co <b>"
@@ -977,11 +1033,11 @@ mod tests {
     fn every_tag_is_a_word_or_is_gone_and_code_keeps_its_text() {
         let page = "Pass <name> to Vec<String> in `a <path>`.\n\n<Callout type=\"info\">The **end**</Callout>";
         assert_eq!(
-            normalize(&plain_text(page, false)),
+            normalize(&plain_text(page, false).0),
             "pass to vec in a <path>. the end"
         );
         assert_eq!(
-            normalize(&plain_text(page, true)),
+            normalize(&plain_text(page, true).0),
             "pass <name> to vec <string> in a <path>. <callout\u{1}type=\"info\"> the end </callout>"
         );
         let found = extract_quotes("> you must <never> do this");
@@ -991,7 +1047,7 @@ mod tests {
 
     #[test]
     fn the_text_of_an_html_block_is_markdown_outside_its_code() {
-        let plain = |html: &str| normalize(&plain_text(html, false));
+        let plain = |html: &str| normalize(&plain_text(html, false).0);
         assert_eq!(
             plain("<Note>\n    The **daemon** reads every [Source](u) once.\n</Note>"),
             "the daemon reads every source once."
@@ -1023,7 +1079,7 @@ mod tests {
     fn markdown_syntax_is_removed_from_plain_text() {
         let page = "---\ntitle: T\n---\n\nUse **bold** and [a link](https://e.example/x)\nwith `code` ![an image](i.png) <b>tag</b><!-- hidden -->.";
         assert_eq!(
-            normalize(&plain_text(page, false)),
+            normalize(&plain_text(page, false).0),
             "title: t use bold and a link with code an image tag."
         );
     }
@@ -1031,7 +1087,7 @@ mod tests {
     #[test]
     fn html_blocks_and_table_cells_keep_their_words_apart() {
         let page = "<div>\n<p>one</p><p>two</p>\n<!-- gone\nstill gone -->\n</div>\n\n| x | y |\n|---|---|\n| 3 | 4 |";
-        assert_eq!(normalize(&plain_text(page, false)), "one two x y 3 4");
+        assert_eq!(normalize(&plain_text(page, false).0), "one two x y 3 4");
     }
 
     #[test]
@@ -1188,7 +1244,7 @@ mod tests {
     }
 
     fn plain(markdown: &str) -> String {
-        normalize(&plain_text(markdown, false))
+        normalize(&plain_text(markdown, false).0)
     }
 
     #[test]

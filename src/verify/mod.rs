@@ -10,7 +10,7 @@ use std::slice::from_ref;
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 
-use self::text::{collapsed, extract_quotes, normalize, plain_text, written_text, Quote};
+use self::text::{collapsed, extract_quotes, normalize, plain_text, Quote};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
@@ -298,10 +298,11 @@ struct Readings<'a> {
 
 impl<'a> Readings<'a> {
     fn of(markdown: &'a str) -> Self {
+        let (plain, written) = plain_text(markdown, false);
         Self {
-            plain: words(&plain_text(markdown, false)),
-            tagged: LazyCell::new(Box::new(move || words(&plain_text(markdown, true)))),
-            written: LazyCell::new(Box::new(move || words(&written_text(markdown)))),
+            plain: words(&plain),
+            tagged: LazyCell::new(Box::new(move || words(&plain_text(markdown, true).0))),
+            written: LazyCell::new(Box::new(move || words(&written))),
         }
     }
 }
@@ -2793,12 +2794,154 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_comment_mark_in_code_does_not_hide_the_raw_text() {
+        let row = "| `<!-- prettier-ignore -->` | Skips the next node only |";
+        let table = "| key | value |\n|---|---|\n";
+        let marks = format!(
+            "Open with `<!--` first.\n\n{table}| retries | three attempts only |\n\n\
+             Close it with `-->` last."
+        );
+        let fence = "The port[^1] is fixed.\n\n```html\n<!-- a -->\nb\n```";
+        let html = "The port[^1] is fixed.\n\n<Tab>\n```html\n<!-- a -->\n\nb\n```\n</Tab>";
+        let block = "The port[^1] is fixed.\n\n<Tab>\n\nUse `<!-- a -->` or `<!--` now.\n</Tab>";
+        for (page, quote, old, new) in [
+            (format!("{table}{row}"), row, "next", "last"),
+            (format!("{table}{row}"), row, "prettier", "eslint"),
+            (marks, "| retries | three attempts only |", "three", "four"),
+            (format!("{fence}\n\n[^1]: a"), fence, "\nb", "\nc"),
+            (format!("{fence}\n\n[^1]: a"), fence, "-- a", "-- c"),
+            (format!("{html}\n\n[^1]: a"), html, "\nb", "\nc"),
+            (format!("{html}\n\n[^1]: a"), html, "-- a", "-- c"),
+            (format!("{block}\n\n[^1]: a"), block, "-- a", "-- c"),
+        ] {
+            for (quote, verdict) in [
+                (quote.to_string(), Verdict::Verified),
+                (quote.replace(old, new), Verdict::Missing),
+            ] {
+                let answer: String = quote.lines().map(|line| format!("> {line}\n")).collect();
+                assert_eq!(verdict_on(&page, &answer), verdict, "{answer}\n{page}");
+            }
+        }
+    }
+
+    #[test]
+    fn frontmatter_is_found_as_written() {
+        let front = "---\ntitle: The <!-- a --> port\nis: \"fixed\" now\n---";
+        let answer: String = front.lines().map(|line| format!("> {line}\n")).collect();
+        let page = format!("{front}\n\nText.");
+        assert_eq!(verdict_on(&page, &answer), Verdict::Verified);
+    }
+
+    #[test]
+    fn the_text_of_a_comment_is_not_found_as_written_either() {
+        for page in [
+            "a <!-- the port is fixed --> b",
+            "a <!-- so\nthe port is fixed\n--> b",
+            "<!-- the port is fixed -->",
+            "<!-- so\n\nthe port is fixed\n\n-->\n\nb",
+            "<!--\n```\na\n\nthe port is fixed\n```\n-->",
+            "> <!-- so\n> the port is fixed\n> --> b",
+            "- <div>\n  a <!-- so\n  the port is fixed --> b\n  </div>",
+            "-\t<div>\n\t\ta <!-- the port is fixed --> b\n\t</div>",
+            "<div>\n`<!--` <!-- the port is fixed --> `-->`\n</div>",
+            "<pre>\na <!-- the port is fixed --> b\n</pre>",
+            "<textarea>\n`a\n\n<!-- the port is fixed --> `\n</textarea>",
+            "<div>\\`a <!-- the port is fixed --> `</div>",
+            "`<!--` a <!-- the port is fixed --> `-->`",
+            "\\<!-- a <!-- the port is fixed --> b",
+            "# a <!-- the port is fixed -->",
+            "| a | b |\n|---|---|\n| <!-- the port is fixed --> | d |",
+            // A cell that the table has no column for is not shown at all.
+            "| a | b |\n|---|---|\n| c | d | <!-- the port is fixed --> |",
+            "[a <!-- the port is fixed --> b](u)",
+            // No comments, but not shown to a reader either.
+            "a [b](u \"<!-- the port is fixed -->\") c",
+            "<div>a [b](u \"<!-- the port is fixed -->\") c</div>",
+            "a <a title=\"<!-- the port is fixed -->\">b</a> c",
+            "<div>a <a title=\"<!-- the port is fixed -->\">b</a> c</div>",
+            "[a]: u \"<!-- the port is fixed -->\"",
+            "```<!-- the port is fixed -->\na\n```",
+        ] {
+            for answer in [
+                "> the port is fixed",
+                "\"the port is fixed\"",
+                "> so the port is fixed",
+            ] {
+                assert_eq!(verdict_on(page, answer), Verdict::Missing, "{page}");
+            }
+        }
+        // One that is never closed is text, as read and as written.
+        for page in [
+            "a <!-- the port[^1] is fixed",
+            "<!-- so\n\nthe port[^1] is fixed",
+        ] {
+            let page = format!("{page}\n\n[^1]: b");
+            assert_eq!(
+                verdict_on(&page, "> the port[^1] is fixed"),
+                Verdict::Verified,
+                "{page}"
+            );
+        }
+    }
+
+    /// Comment marks anywhere: as written, the words behind one are there when a reader sees
+    /// them, and only then.
+    #[test]
+    fn a_comment_mark_hides_as_written_what_it_hides_as_read() {
+        #[rustfmt::skip]
+        const TOKENS: [&str; 32] = [
+            "\t", "\r\n", "<!-- @ --> ", "<!-- @ --> ", "` <!-- @ --> `", "` <!-- @ --> `", "```\n<!-- @ -->\n```\n",
+            "<!--", "--> ", "<!-- @\n", "@ --> ", "[@](u \"<!-- @ -->\") ", "<b t=\"<!-- @ -->\">",
+            "```<!-- @ -->\n", "| ", "| ", "\n|---|\n", "\n[r]: u '<!-- @ -->'\n", "@ ", "@ ",
+            "`", "```\n", "> ", "- ", "<div>\n", "</div>\n", "<pre>", "</pre>", "\n", "\n\n", "    ",
+            "\\",
+        ];
+        let mut roll = dice(31);
+        let (mut shown, mut hidden, mut lost) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let template: String = (0..2 + roll(14))
+                .map(|_| TOKENS[roll(TOKENS.len())])
+                .collect();
+            let mut page = String::new();
+            for (id, part) in template.split('@').enumerate() {
+                page += &if id > 0 {
+                    format!("w{id}x{part}")
+                } else {
+                    part.to_string()
+                };
+            }
+            let readings = Readings::of(&page);
+            let has = |words: &[String], id: &str| words.iter().any(|word| word.contains(id));
+            for id in 1..template.split('@').count() {
+                let id = format!("w{id}x");
+                let read = has(&readings.plain, &id);
+                let before = &page[..page.find(&id).unwrap_or(0)];
+                let behind = before.rfind("<!--") > before.rfind("-->");
+                if behind {
+                    let written = has(&readings.written, &id);
+                    assert!(read || !written, "{id}\n{page}");
+                    // An HTML block is left out whole where its comments cannot be placed.
+                    let html = page.lines().any(|line| {
+                        line.trim_start_matches([' ', '\t', '>', '-'])
+                            .starts_with('<')
+                    });
+                    assert!(written || !read || html, "{id}\n{page}");
+                    lost += usize::from(read && !written);
+                    *(if read { &mut shown } else { &mut hidden }) += 1;
+                }
+            }
+        }
+        assert!(shown > 10_000 && hidden > 10_000, "{shown} {hidden}");
+        assert!(lost < shown / 15, "{lost} of {shown}");
+    }
+
     /// Markdown without sense, so that no kind of block or marker was forgotten.
     #[test]
     fn whatever_is_quoted_as_it_stands_is_found() {
         #[rustfmt::skip]
-        const TOKENS: [&str; 26] = [
-            "a ", "b ", "c", "`", "```\n", "~~~\n", "> ", ">", "- ", "1. ", "<b>", "</b>",
+        const TOKENS: [&str; 29] = [
+            "`<!-- a -->`", "`<!--` ", "`-->` ", "a ", "b ", "c", "`", "```\n", "~~~\n", "> ", ">", "- ", "1. ", "<b>", "</b>",
             "<br>", "<div>\n", "</div>\n", "\n", "\n", "\n\n", "    ", "| ", "\n|---|---|\n",
             "[x](u \"t\") ", "[^1]", "\\", "**", "\n***\n",
         ];
@@ -2818,8 +2961,12 @@ mod tests {
                     let raw = quote.source.as_deref().map(normalize);
                     assert_eq!(raw, Some(normalize(&page)), "{answer}");
                     let quote = Search::of(quote);
-                    if quote.words.count() > 0 {
-                        assert!(quote.found_in(&[Readings::of(&page)]).is_some(), "{answer}");
+                    // With the note, a mark for it reads differently in Page and quote.
+                    let page = format!("{page}\n\n[^1]: note");
+                    let stored = Readings::of(&page);
+                    let comment = stored.written.iter().any(|word| word == "\u{1}");
+                    if quote.words.count() > 0 && !comment {
+                        assert!(quote.found_in(&[stored]).is_some(), "{answer}");
                         checked += 1;
                     }
                 }
