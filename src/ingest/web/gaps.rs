@@ -1594,4 +1594,15 @@ mod tests {
     fn telephone_and_data_links_are_not_links() {
         assert!(links("https://ex.com/", "[t](tel:+3212) [d](data:text/plain,x)").is_empty());
     }
+
+    #[test]
+    fn a_relative_link_of_a_page_with_a_trailing_slash_is_read_from_x_md_too() {
+        // At `/docs/p/` the Page's URI reads `x` as `/docs/p/x`, and `p.md` as `/docs/x`.
+        let scope = scope_of(&web_source(500, &[], &[]));
+        let stored = HashSet::from([key("https://ex.com/docs/x")]);
+        let mut tally = Tally::default();
+        let links = page_links("https://ex.com/docs/p/", "[x](x)");
+        tally.add_page(&scope, &stored, 1, links);
+        assert!(tally.0.is_empty());
+    }
 }
