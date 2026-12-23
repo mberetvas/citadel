@@ -1020,4 +1020,11 @@ mod tests {
         assert!(out.signals.is_empty());
         assert_eq!(super::analyze("", "same\n").diff, DiffState::Complete);
     }
+
+    #[test]
+    fn inside_code_a_backslash_is_a_character() {
+        for new in ["`conf\\_key`\n", "```\nconf\\_key\n```\n"] {
+            assert_eq!(code("`conf_key`\n", new), ["conf_key"], "{new:?}");
+        }
+    }
 }
