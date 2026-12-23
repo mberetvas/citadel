@@ -165,7 +165,8 @@ pub enum Commands {
         since: String,
 
         /// Glob of paths relative to PATH to skip (repeatable); `*` also matches `/`, a
-        /// leading `./` is ignored and a trailing `/` matches directories only.
+        /// leading `./` is ignored and a trailing `/` matches directories only. A leading or
+        /// doubled `/` and a `.` or `..` part are errors.
         #[arg(long, value_name = "GLOB")]
         exclude: Vec<String>,
 

@@ -86,11 +86,18 @@ impl Exclude {
             |why: &str| VaultError::Validation(format!("invalid exclude pattern '{raw}': {why}"));
         let mut relative = raw;
         while let Some(rest) = relative.strip_prefix("./") {
-            relative = rest.trim_start_matches('/');
+            relative = rest;
         }
-        let pattern = relative.trim_end_matches('/');
-        if pattern.is_empty() {
-            return Err(invalid("it names nothing under PATH"));
+        let pattern = relative.strip_suffix('/').unwrap_or(relative);
+        // No path under PATH has such a segment, so the pattern would exclude nothing.
+        if pattern
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(invalid(
+                "patterns are relative to PATH, without a leading `/` or an empty, `.` or \
+                 `..` segment",
+            ));
         }
         Ok(Self {
             pattern: Pattern::new(pattern).map_err(|err| invalid(&err.to_string()))?,
@@ -223,6 +230,10 @@ fn extract_urls(line: &str) -> Vec<&str> {
     urls
 }
 
+/// Delimiters, and the typographic marks prose puts around a link; a URL holds them only
+/// percent-encoded.
+const NOT_IN_URLS: &str = "<>\"'`\\{}|^“”‘’«»…";
+
 /// How much of `rest` (what follows `://`) belongs to the URL: up to a character no URL
 /// holds, or the first `)` or `]` it did not open. Cutting there, not only at the end, keeps
 /// the two URLs of a Markdown link `[url](url)` apart.
@@ -232,7 +243,7 @@ fn url_length(rest: &str) -> usize {
         let (depth, opens) = match ch {
             '(' | ')' => (&mut parens, ch == '('),
             '[' | ']' => (&mut brackets, ch == '['),
-            _ => return ch.is_whitespace() || ch.is_control() || "<>\"'`\\{}|^".contains(ch),
+            _ => return ch.is_whitespace() || ch.is_control() || NOT_IN_URLS.contains(ch),
         };
         if opens {
             *depth += 1;
@@ -300,6 +311,22 @@ mod tests {
         // Brackets are counted apart from parentheses.
         assert_eq!(extract_urls("https://ex.com/a(]b)"), ["https://ex.com/a("]);
         assert_eq!(extract_urls("https://ex.com/a[)b]"), ["https://ex.com/a["]);
+    }
+
+    #[test]
+    fn a_url_ends_at_typographic_punctuation() {
+        for end in ["\u{201c}", "\u{201d}", "‘", "’", "«", "»", "…", "\u{2009}"] {
+            assert_eq!(
+                extract_urls(&format!("{end}https://ex.com/a.{end}b")),
+                ["https://ex.com/a"],
+                "{end:?}"
+            );
+        }
+        // Letters of any script stay part of the path.
+        assert_eq!(
+            extract_urls("https://ex.com/café/日本"),
+            ["https://ex.com/café/日本"]
+        );
     }
 
     #[test]
@@ -491,7 +518,10 @@ mod tests {
         for (pattern, gone) in [
             ("docs/", &["docs/a.md"][..]),
             ("./docs", &["docs/a.md"]),
-            ("././docs//", &["docs/a.md"]),
+            ("././docs/", &["docs/a.md"]),
+            // A class is not the segment it spells.
+            ("docs/a[.]md", &["docs/a.md"]),
+            ("sub/**/b.md", &["sub/docs/b.md"]),
             ("sub/docs/", &["sub/docs/b.md"]),
             ("**/gen/", &["gen/d.md", "x/y/gen/c.md"]),
             // A trailing `/` names directories only; without it, files too.
@@ -522,9 +552,28 @@ mod tests {
             let expected: Vec<_> = all.iter().filter(|f| !gone.contains(f)).copied().collect();
             assert_eq!(files(&kept, root), expected, "{pattern}");
         }
-        for empty in ["", "/", "./", "././"] {
-            let err = scan(root, &[empty.to_string()]).expect_err(empty);
-            assert!(err.to_string().contains("exclude"), "{err}");
+        // None of these can match a path relative to PATH.
+        for never in [
+            "",
+            "/",
+            "./",
+            "././",
+            ".",
+            "./.",
+            "..",
+            "../p",
+            "/docs",
+            "./docs/..",
+            ".//docs",
+            "docs/.",
+            "docs//",
+            "docs//a.md",
+        ] {
+            let err = scan(root, &[never.to_string()]).expect_err(never);
+            assert!(
+                err.to_string().contains("relative to PATH"),
+                "{never}: {err}"
+            );
         }
     }
 
