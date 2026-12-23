@@ -1707,4 +1707,27 @@ mod tests {
         // The rooted link has one reading, the relative one has more.
         assert_eq!(uncovered.len(), 2);
     }
+
+    #[test]
+    fn only_the_sources_own_pages_are_read_again() {
+        let (_dir, config, conn) = seeded_vault();
+        let stored_before = stored_keys(&config, None, URI_BATCH).expect("keys");
+        // A Sync of the `other` Source stores a Page `docs` links to. The docs list this
+        // as a limit of a run during a Sync.
+        conn.execute(
+            "INSERT INTO pages (source_id, uri, content_md, content_hash)
+             VALUES (2, 'https://ex.com/docs/gone', '', 'h')",
+            [],
+        )
+        .expect("a Sync commits");
+        let source = find_source_by_name(&config, "docs").expect("source");
+        let gaps = check_source(&config, &source, &stored_before, 10).expect("gaps");
+        assert!(
+            gaps.missed
+                .iter()
+                .any(|gap| gap.url.ends_with("/docs/gone")),
+            "{:?}",
+            gaps.missed
+        );
+    }
 }
