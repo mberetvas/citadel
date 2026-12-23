@@ -290,7 +290,7 @@ fn a_bad_or_hostile_file_is_a_clear_error_and_prints_no_raw_control_characters()
 
     let hostile = concat!(
         "<!-- citadel-pack v1\n",
-        r#"{"terms":"merge","sources":["x\u001b' OR 1=1"],"max_words":5,"body_sha256":"","#,
+        r#"{"terms":"merge","sources":["x\u001b' OR 1=1"],"max_words":5,"pack_sha256":"","#,
         r#""sections":[{"source":"s\u001b","uri":"u\u202e","heading_path":"h\nx","#,
         r#""ordinal":0,"last_changed_at":"","sha256":""}]}"#,
         "\n-->\n"
@@ -303,4 +303,141 @@ fn a_bad_or_hostile_file_is_a_clear_error_and_prints_no_raw_control_characters()
     );
     let err = fails(&vault, &["pack", "refresh", &file, "--force"]);
     assert!(err.contains("source 'x\\x1b' OR 1=1' not found"), "{err}");
+}
+
+#[test]
+fn refresh_keeps_the_budget_the_manifest_records() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    ok(
+        &vault,
+        &[
+            "pack",
+            "build",
+            "merge",
+            "--max-words",
+            "2",
+            "--output",
+            &file,
+        ],
+    );
+    let out = ok(&vault, &["pack", "refresh", &file]);
+    assert_eq!(out, format!("{file} is already up to date.\n"));
+}
+
+#[test]
+fn check_looks_up_a_page_in_its_own_source() {
+    let vault = Vault::new();
+    vault.source("first", &[("same.md", "# A\n\nshared other text\n")]);
+    vault.source("second", &[("same.md", "# A\n\nshared packed text\n")]);
+    let file = path(&vault, "pack.md");
+    ok(
+        &vault,
+        &[
+            "pack", "build", "shared", "--source", "second", "--output", &file,
+        ],
+    );
+    ok(&vault, &["pack", "check", &file]);
+
+    ok(&vault, &["rm", "second", "--yes"]);
+    let (report, result) = vault.run(&["pack", "check", &file]);
+    assert!(result.is_err());
+    assert!(
+        report.contains("missing  second | A | same.md\n"),
+        "{report}"
+    );
+}
+
+/// A replaced file is a new one: a hard link to the old file keeps the old text.
+#[test]
+fn build_and_refresh_replace_the_file_instead_of_writing_into_it() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    std::fs::write(&file, "mine").expect("seed");
+    let kept = path(&vault, "kept-build.md");
+    std::fs::hard_link(&file, &kept).expect("link");
+    ok(
+        &vault,
+        &["pack", "build", "merge", "--output", &file, "--force"],
+    );
+    assert_eq!(std::fs::read_to_string(&kept).expect("old"), "mine");
+
+    let built = std::fs::read_to_string(&file).expect("pack");
+    let kept = path(&vault, "kept-refresh.md");
+    std::fs::hard_link(&file, &kept).expect("link");
+    vault.write("notes", "n.md", "# Note\n\nmerge rewritten\n");
+    ok(&vault, &["sync", "notes"]);
+    ok(&vault, &["pack", "refresh", &file]);
+    assert_eq!(std::fs::read_to_string(&kept).expect("old"), built);
+}
+
+#[test]
+fn a_write_that_cannot_happen_names_the_path() {
+    let vault = two_sources();
+    let folder = path(&vault, "docs");
+    for extra in [&["--force"][..], &[]] {
+        let mut args = vec!["pack", "build", "merge", "--output", folder.as_str()];
+        args.extend_from_slice(extra);
+        let err = fails(&vault, &args);
+        assert!(
+            err.contains(&format!("{folder} is not a regular file")),
+            "{err}"
+        );
+    }
+    let orphan = path(&vault, "no-such-folder/pack.md");
+    let err = fails(&vault, &["pack", "build", "merge", "--output", &orphan]);
+    assert!(err.contains(&format!("cannot write {orphan}")), "{err}");
+}
+
+#[test]
+fn a_summary_of_one_is_singular() {
+    let vault = Vault::new();
+    vault.source("docs", &[("a.md", "# A\n\nsolo\n")]);
+    let file = path(&vault, "pack.md");
+    let summary = ok(&vault, &["pack", "build", "solo", "--output", &file]);
+    assert_eq!(
+        summary,
+        format!("Wrote {file}: 1 Section, 1 word from docs.\n")
+    );
+}
+
+#[test]
+fn a_pack_is_never_written_inside_the_data_directory() {
+    let vault = two_sources();
+    let data = vault.config().data_dir;
+    let db = data.join("vault.db");
+    let before = db_hash(&vault);
+    let mut targets = vec![
+        db.clone(),
+        data.join("new.md"),
+        vault.dir.path().join("docs/../vault/vault.db"),
+    ];
+    #[cfg(unix)]
+    {
+        let link = vault.dir.path().join("linked");
+        std::os::unix::fs::symlink(&data, &link).expect("symlink");
+        targets.push(link.join("vault.db"));
+    }
+    // Only a case-insensitive filesystem has this second name.
+    let upper = vault.dir.path().join("VAULT");
+    if upper.exists() {
+        targets.push(upper.join("vault.db"));
+    }
+    for target in targets {
+        let target = target.to_string_lossy().into_owned();
+        let err = fails(
+            &vault,
+            &["pack", "build", "merge", "--output", &target, "--force"],
+        );
+        assert!(err.contains("inside the Citadel data directory"), "{err}");
+    }
+    assert!(!data.join("new.md").exists());
+
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    let inside = data.join("copy.md");
+    std::fs::copy(&file, &inside).expect("copy");
+    let err = fails(&vault, &["pack", "refresh", &inside.to_string_lossy()]);
+    assert!(err.contains("inside the Citadel data directory"), "{err}");
+    assert_eq!(db_hash(&vault), before);
 }

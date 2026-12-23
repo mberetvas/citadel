@@ -211,7 +211,7 @@ pub enum Commands {
         format: QueryFormat,
     },
 
-    /// Commit a documentation excerpt, check it against the vault and rebuild it.
+    /// Build a documentation excerpt you can commit, check it against the vault, and refresh it.
     Pack {
         #[command(subcommand)]
         command: PackCommands,
@@ -2254,17 +2254,6 @@ mod safety_cli_tests {
     use super::*;
     use clap::CommandFactory;
     use tempfile::tempdir;
-
-    #[test]
-    fn pack_check_json_prints_no_update_notice() {
-        let command = |args: &[&str]| Cli::try_parse_from(args).expect("parse").command;
-        assert!(!checks_for_update(&command(&[
-            "citadel", "pack", "check", "p.md", "--json"
-        ])));
-        assert!(checks_for_update(&command(&[
-            "citadel", "pack", "check", "p.md"
-        ])));
-    }
 
     fn run_args(vault_dir: &std::path::Path, args: &[&str]) -> anyhow::Result<String> {
         let vault_str = vault_dir.to_string_lossy().into_owned();

@@ -1,4 +1,4 @@
-//! Filesystem helpers shared by `skill`, `setup` and `update`.
+//! Filesystem helpers shared by `skill`, `setup`, `update` and `pack`.
 
 use std::path::{Path, PathBuf};
 

@@ -40,12 +40,18 @@ impl Built {
     fn summary(&self) -> String {
         let sources: Vec<&str> = self.sources.iter().map(String::as_str).collect();
         format!(
-            "{} Sections, {} words from {}",
-            self.sections,
-            self.words,
+            "{}, {} from {}",
+            counted(self.sections as u64, "Section"),
+            counted(self.words, "word"),
             format_terminal_escaped(&sources.join(", "))
         )
     }
+}
+
+/// `n` of `noun`, in the singular for one.
+fn counted(n: u64, noun: &str) -> String {
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{n} {noun}{plural}")
 }
 
 fn assemble(
@@ -90,7 +96,7 @@ pub fn build<W: Write>(
         out.write_all(built.text.as_bytes())?;
         return Ok(());
     };
-    refuse_symlink(path)?;
+    refuse_target(config, path)?;
     if !force && path.exists() {
         return Err(VaultError::Validation(format!(
             "{} exists; pass --force to replace it",
@@ -98,7 +104,7 @@ pub fn build<W: Write>(
         )));
     }
     let built = assemble(config, terms, sources, max_words)?;
-    write_file_atomic(path, &built.text)?;
+    write_pack(path, &built.text)?;
     writeln!(out, "Wrote {}: {}.", shown(path), built.summary())?;
     Ok(())
 }
@@ -186,7 +192,7 @@ fn write_report<W: Write>(out: &mut W, file: &Path, report: &Report) -> Result<(
         )?;
     }
     if report.edited {
-        writeln!(out, "edited   the text below the manifest was changed")?;
+        writeln!(out, "edited   the file was changed after it was built")?;
     }
     let s = &report.summary;
     writeln!(
@@ -209,7 +215,7 @@ pub fn refresh<W: Write>(
     force: bool,
     out: &mut W,
 ) -> Result<()> {
-    refuse_symlink(file)?;
+    refuse_target(config, file)?;
     let (old, pack) = read_pack(file)?;
     if pack.edited && !force {
         return Err(VaultError::Validation(format!(
@@ -228,7 +234,7 @@ pub fn refresh<W: Write>(
         writeln!(out, "{} is already up to date.", shown(file))?;
         return Ok(());
     }
-    write_file_atomic(file, &built.text)?;
+    write_pack(file, &built.text)?;
     writeln!(out, "Refreshed {}: {}.", shown(file), built.summary())?;
     Ok(())
 }
@@ -237,15 +243,65 @@ fn shown(path: &Path) -> String {
     format_terminal_escaped(&path.to_string_lossy())
 }
 
-/// A write through a symlink would replace a file the path does not name.
-fn refuse_symlink(path: &Path) -> Result<()> {
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(VaultError::Validation(format!(
-            "{} is a symlink; name the file itself",
-            shown(path)
-        )));
+/// Refuse a path no pack may be written to: a write through a symlink would replace a
+/// file the path does not name, and the data directory holds the vault.
+fn refuse_target(config: &VaultConfig, path: &Path) -> Result<()> {
+    let refuse = |why: &str| Err(VaultError::Validation(format!("{} {why}", shown(path))));
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return refuse("is a symlink; name the file itself")
+        }
+        Ok(meta) if !meta.is_file() => return refuse("is not a regular file"),
+        _ => {}
+    }
+    if lands_inside(path, &config.data_dir) {
+        return refuse("is inside the Citadel data directory; write the pack elsewhere");
     }
     Ok(())
+}
+
+/// Whether a write to `path` would land under `dir`. Folders are compared as files on
+/// disk, so a symlinked parent, `..` and another letter case are all seen. A folder that
+/// does not resolve holds nothing, and nothing can be written through it.
+fn lands_inside(path: &Path, dir: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let (Ok(parent), Ok(dir)) = (std::fs::canonicalize(parent), std::fs::canonicalize(dir)) else {
+        return false;
+    };
+    parent
+        .ancestors()
+        .any(|ancestor| same_folder(ancestor, &dir))
+}
+
+#[cfg(unix)]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
+fn write_pack(path: &Path, text: &str) -> Result<()> {
+    write_file_atomic(path, text).map_err(|e| {
+        VaultError::Validation(format!(
+            "cannot write {}: {}",
+            shown(path),
+            format_terminal_escaped(&e.to_string())
+        ))
+    })
 }
 
 /// The text of a pack file and what it parses to.

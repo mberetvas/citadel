@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use rusqlite::{params, Connection};
 
+use super::counted;
 use super::format::PackSection;
 use crate::cli::escape::format_terminal_escaped;
 use crate::config::VaultConfig;
@@ -13,7 +14,8 @@ use crate::ingest::{fts_phrases, read_vault, sha256_hex};
 /// Most ranked matches looked at for one pack.
 const MAX_CANDIDATES: u32 = 200;
 
-/// Sections of active Pages matching every term, best first, while they fit `max_words`.
+/// Sections with text, of active Pages, matching every term, best first, while they fit
+/// `max_words`.
 /// `sources` limits the Sources; empty means every Source.
 pub fn select_sections(
     config: &VaultConfig,
@@ -79,7 +81,7 @@ fn ranked_candidates(
          JOIN sections sec ON sec.id = m.section_id
          JOIN pages p ON p.id = sec.page_id
          JOIN sources s ON s.id = p.source_id
-         WHERE p.status = 'active'
+         WHERE p.status = 'active' AND sec.word_count > 0
            AND (?2 IS NULL OR s.name IN (SELECT value FROM json_each(?2)))
          ORDER BY m.rank, s.name, p.uri, sec.ordinal
          LIMIT ?3",
@@ -105,7 +107,7 @@ fn ranked_candidates(
 fn fit_to_budget(candidates: Vec<PackSection>, max_words: u64) -> Result<Vec<PackSection>> {
     if candidates.is_empty() {
         return Err(VaultError::NotFound(
-            "no Section of an active Page matches every term".to_string(),
+            "no Section with text, on an active Page, matches every term".to_string(),
         ));
     }
     let mut left = max_words;
@@ -122,7 +124,8 @@ fn fit_to_budget(candidates: Vec<PackSection>, max_words: u64) -> Result<Vec<Pac
     }
     if taken.is_empty() {
         return Err(VaultError::NotFound(format!(
-            "Sections match, but none fits in {max_words} words; raise --max-words"
+            "no matching Section fits in {}; raise --max-words",
+            counted(max_words, "word")
         )));
     }
     Ok(taken)
@@ -254,7 +257,7 @@ mod tests {
             "the best match does not fit; the next one does"
         );
         let err = pick(&vault, "token", &[], 1).expect_err("one").to_string();
-        assert!(err.contains("none fits in 1 words"), "{err}");
+        assert!(err.contains("fits in 1 word;"), "{err}");
         let err = pick(&vault, "token", &[], 0).expect_err("zero").to_string();
         assert!(err.contains("at least 1"), "{err}");
     }
@@ -267,6 +270,30 @@ mod tests {
             .collect();
         vault.source("docs", &[("a.md", body.as_str())]);
         assert_eq!(pick(&vault, "word", &[], 10_000).expect("all").len(), 200);
+    }
+
+    #[test]
+    fn sections_without_text_are_never_candidates() {
+        let vault = Vault::new();
+        vault.source("docs", &[("a.md", "# Snapshots\n\n## One\n\na b c d e\n")]);
+        assert_eq!(
+            pick(&vault, "snapshots", &[], 100).expect("select"),
+            ["docs/a.md#Snapshots > One"]
+        );
+        let err = pick(&vault, "snapshots", &[], 2)
+            .expect_err("nothing fits")
+            .to_string();
+        assert!(err.contains("fits in 2 words"), "{err}");
+        let err = pick(&vault, "snapshots", &[], 1)
+            .expect_err("nothing fits")
+            .to_string();
+        assert!(err.contains("fits in 1 word;"), "{err}");
+
+        vault.source("bare", &[("h.md", "# Heading only\n")]);
+        let err = pick(&vault, "heading", &[], 100)
+            .expect_err("no text")
+            .to_string();
+        assert!(err.contains("no Section"), "{err}");
     }
 
     #[test]

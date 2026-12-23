@@ -21,8 +21,8 @@ pub struct Manifest {
     /// The Sources the build was limited to, sorted; empty means every Source.
     pub sources: Vec<String>,
     pub max_words: u64,
-    /// Hash of everything after the manifest's closing line.
-    pub body_sha256: String,
+    /// Hash of the manifest line, written with this field empty, and the body.
+    pub pack_sha256: String,
     pub sections: Vec<ManifestSection>,
 }
 
@@ -54,7 +54,7 @@ pub struct PackSection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedPack {
     pub manifest: Manifest,
-    /// The text below the manifest no longer matches `body_sha256`.
+    /// The manifest or the text below it is not what `pack_sha256` was taken of.
     pub edited: bool,
 }
 
@@ -66,11 +66,11 @@ pub fn render(
     sections: &[PackSection],
 ) -> Result<String> {
     let body = render_body(sections);
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         terms: terms.to_string(),
         sources: sources.to_vec(),
         max_words,
-        body_sha256: sha256_hex(&body),
+        pack_sha256: String::new(),
         sections: sections
             .iter()
             .map(|s| ManifestSection {
@@ -83,10 +83,20 @@ pub fn render(
             })
             .collect(),
     };
+    manifest.pack_sha256 = pack_hash(&manifest, &body)?;
     Ok(format!(
         "{HEADER_PREFIX}{VERSION}\n{}\n-->\n{body}",
         manifest_json(&manifest)?
     ))
+}
+
+/// The SHA-256 of the manifest line with `pack_sha256` empty, a newline and the body.
+fn pack_hash(manifest: &Manifest, body: &str) -> Result<String> {
+    let unsigned = Manifest {
+        pack_sha256: String::new(),
+        ..manifest.clone()
+    };
+    Ok(sha256_hex(format!("{}\n{body}", manifest_json(&unsigned)?)))
 }
 
 /// The manifest as one line that cannot close the comment: `<`, `>` and `-` become `\u`
@@ -141,7 +151,15 @@ pub fn parse(text: &str) -> Result<ParsedPack> {
             format_terminal_escaped(&e.to_string())
         ))
     })?;
-    let edited = sha256_hex(body) != manifest.body_sha256;
+    if manifest.sections.is_empty() {
+        return Err(VaultError::Validation(
+            "invalid pack manifest: it lists no Section".to_string(),
+        ));
+    }
+    // The line must also be the one Citadel writes: the hash is taken of the values, so it
+    // alone would miss added keys or spacing.
+    let edited =
+        manifest_json(&manifest)? != json || pack_hash(&manifest, body)? != manifest.pack_sha256;
     Ok(ParsedPack { manifest, edited })
 }
 
@@ -249,6 +267,35 @@ mod tests {
                 .edited
         );
         assert!(parse(&format!("{text}more\n")).expect("parse").edited);
+    }
+
+    #[test]
+    fn any_change_to_the_manifest_is_edited() {
+        let sections = [section("A", "one two"), section("B", "three")];
+        let text = render("a", &[], 10, &sections).expect("render");
+        let line = text.lines().nth(1).expect("manifest");
+        let first_end = line.find("},{").expect("two entries") + 1;
+        let first_start = line.find("[{").expect("entries") + 1;
+        let without_first = format!("{}{}", &line[..first_start], &line[first_end + 1..]);
+        for changed in [
+            without_first,
+            line.replacen("\"max_words\":10", "\"max_words\":11", 1),
+            line.replacen("\"terms\":\"a\"", "\"terms\":\"b\"", 1),
+            line.replacen("\"ordinal\":1", "\"ordinal\":2", 1),
+            line.replacen("{\"terms\"", "{\"extra\":0,\"terms\"", 1),
+            format!("{line} "),
+        ] {
+            assert_ne!(changed, line);
+            let parsed = parse(&text.replacen(line, &changed, 1)).expect("parse");
+            assert!(parsed.edited, "{changed}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_without_sections_is_invalid() {
+        let text = render("a", &[], 10, &[]).expect("render");
+        let err = parse(&text).expect_err("empty").to_string();
+        assert!(err.contains("lists no Section"), "{err}");
     }
 
     #[test]
