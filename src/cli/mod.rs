@@ -392,7 +392,7 @@ pub enum DaemonCommands {
 pub enum PackCommands {
     /// Write the best-matching Sections as one Markdown file.
     Build {
-        /// Words every Section must match (a trailing * is a prefix).
+        /// Words every Section must match, each with a letter or digit (a trailing * is a prefix).
         #[arg(value_name = "TERMS")]
         terms: String,
 

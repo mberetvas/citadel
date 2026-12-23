@@ -1130,3 +1130,21 @@ fn a_budget_of_0_is_advised_like_any_other() {
     let err = fails(&vault, &["pack", "build", "merge", "--max-words", "0"]);
     assert!(err.ends_with("at least 1; raise --max-words"), "{err}");
 }
+
+/// `refresh` searches for the manifest's terms; `check` searches for nothing.
+#[test]
+fn a_manifest_term_without_a_letter_stops_refresh_only() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    let edited = read(&file).replacen("\"terms\":\"merge\"", "\"terms\":\"merge &\"", 1);
+    std::fs::write(&file, edited).expect("edit");
+    let err = fails(&vault, &["pack", "refresh", &file, "--force"]);
+    assert!(err.contains(&format!("cannot refresh {file}")), "{err}");
+    assert!(
+        err.contains("the search term '&' has no letter or digit"),
+        "{err}"
+    );
+    let (report, _) = vault.run(&["pack", "check", &file]);
+    assert!(report.contains("3 current"), "{report}");
+}

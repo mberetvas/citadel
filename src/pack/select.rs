@@ -67,6 +67,15 @@ pub fn select_sections(
             "the search terms are too long: at most {MAX_TERM_WORDS} words"
         )));
     }
+    // FTS5 drops an empty phrase, so a term it reads nothing in would match everything.
+    for term in terms.split_whitespace() {
+        if count_tokens(term)? == 0 {
+            return Err(VaultError::Validation(format!(
+                "the search term '{}' has no letter or digit",
+                format_terminal_escaped(term)
+            )));
+        }
+    }
     if max_words == 0 {
         return Err(VaultError::Validation(format!(
             "the word budget must be at least 1; raise {budget}"
@@ -417,6 +426,30 @@ mod tests {
             pick(&vault, "word", &[], 10_000).expect("select"),
             ["docs/real.md#Real"]
         );
+    }
+
+    /// FTS5 drops a phrase without a token, so such a term would match everything.
+    #[test]
+    fn a_term_without_a_letter_or_digit_is_refused_by_name() {
+        let vault = Vault::new();
+        vault.source("docs", &[("a.md", "# A\n\nc x foo merge\n")]);
+        for (terms, named) in [
+            ("merge -", "'-'"),
+            ("merge & x", "'&'"),
+            ("***", "'***'"),
+            ("*", "'*'"),
+            ("\"", "'\"'"),
+            ("merge \u{1b}", "'\\x1b'"),
+        ] {
+            let err = pick(&vault, terms, &[], 100).expect_err(terms).to_string();
+            assert!(
+                err.contains(&format!("the search term {named} has no letter or digit")),
+                "{terms:?}: {err}"
+            );
+        }
+        for terms in ["c++", "-x", "foo*", "\"merge", "x\0merge"] {
+            assert_eq!(pick(&vault, terms, &[], 100).expect(terms).len(), 1);
+        }
     }
 
     #[test]
