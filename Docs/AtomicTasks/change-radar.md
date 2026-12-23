@@ -40,7 +40,7 @@ After a week of Syncs the change list holds typo fixes, new nav entries and, som
 - Names are looked for in the source of the current content, markup included: `foo_<wbr>bar` or `foo&#95;bar` does not name `foo_bar` (a removal can be reported that is none), and a name in an HTML comment still counts as named (a removal can be missed).
 - A deprecation phrase wrapped over two lines is missed.
 - Because a leading `.` is dropped, `.env` is looked for as `env`: its removal can be missed, never invented.
-- Memory: a 2 MB Page with 100,000 names takes roughly 50 times its size.
+- Memory: a 2 MB Page with 100,000 names takes roughly 50 to 100 times its size.
 
 ## Tasks (one Conventional Commit each)
 1. Diff reading and the three signals, with unit tests.
