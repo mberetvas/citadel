@@ -1919,4 +1919,27 @@ mod tests {
         }
         assert_eq!(deprecations("x\n", "édeprecated 2sunset sunset_\n"), NONE);
     }
+
+    #[test]
+    fn evidence_is_cut_only_past_the_limit_and_never_through_its_phrase() {
+        let exact = format!("<b>was removed</b> {}", "é".repeat(101));
+        assert_eq!(exact.chars().count(), 120);
+        assert_eq!(deprecations("x\n", &format!("{exact}\n")), [exact.as_str()]);
+        // A phrase that starts before the cut and ends after it.
+        let across = format!("{} was removed {}\n", "é".repeat(114), "ü".repeat(200));
+        let found = deprecations("x\n", &across);
+        assert!(found[0].contains(" was removed "), "{found:?}");
+        // Names and headings keep their start.
+        let long = "é".repeat(200);
+        let out = analyze(&format!("# {long}\n\n`a_{long}`\n"), "gone\n");
+        for signal in &out.signals {
+            assert_eq!(signal.evidence[0].chars().count(), 120, "{:?}", signal.kind);
+        }
+        assert_eq!(out.signals.len(), 2);
+    }
+
+    #[test]
+    fn a_self_closing_inline_tag_joins_words() {
+        assert_eq!(strip_markup("a<b/>c<wbr />d"), "acd");
+    }
 }
