@@ -738,6 +738,8 @@ mod tests {
                 ["/a/index.htm.md", "/a/index.html.md"],
                 "/a/index.html.md",
             ),
+            // Without its query before the page of a Markdown address.
+            ("/a.md?v=1", ["/a", "/a.md"], "/a.md"),
             // The page before its other Markdown forms.
             ("/a.md", ["/a/index.md", "/a"], "/a"),
         ] {
