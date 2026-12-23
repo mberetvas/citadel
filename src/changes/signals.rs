@@ -412,12 +412,15 @@ impl Document {
                     doc.code.push(range);
                     collect_names(text, true, &mut doc.names);
                 }
-                Event::Text(text) => {
-                    if let Some(buf) = block.as_mut() {
+                Event::Text(text) => match block.as_mut() {
+                    Some(buf) => {
                         buf.push_str(text);
+                        doc.add_plain(line, text);
                     }
-                    doc.add_plain(line, text);
-                }
+                    // Outside a code block a text stands on one line: a line break in it was
+                    // written as an entity and is white space there.
+                    None => doc.add_plain(line, &text.replace('\n', " ")),
+                },
                 Event::Start(MdTag::HtmlBlock) => html = Some((line, String::new())),
                 Event::Html(raw) => {
                     if let Some((_, buf)) = html.as_mut() {
@@ -541,7 +544,7 @@ fn strip_markup(html: &str) -> String {
 
 /// The length of the markup `html` starts with, or else how much of it is text. Comments,
 /// processing instructions, declarations and CDATA sections end where CommonMark ends
-/// them: `<!-->` and `<!--->` are whole comments.
+/// them: `<!-->` and `<!--->` are whole comments. Any other `<!` ends at `>`, as in browsers.
 fn markup_len(html: &str) -> std::result::Result<usize, usize> {
     let closed_by = |from: usize, mark: &str| {
         html[from..]
@@ -555,7 +558,7 @@ fn markup_len(html: &str) -> std::result::Result<usize, usize> {
         closed_by("<![CDATA[".len(), "]]>")
     } else if html.starts_with("<?") {
         closed_by("<?".len(), "?>")
-    } else if html.starts_with("<!") && html[2..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+    } else if html.starts_with("<!") {
         closed_by("<!".len(), ">")
     } else {
         tag_len(html)
@@ -564,7 +567,7 @@ fn markup_len(html: &str) -> std::result::Result<usize, usize> {
 
 /// The length of the tag `html` starts with, or else how much of it is text.
 fn tag_len(html: &str) -> std::result::Result<usize, usize> {
-    let opens = |c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!');
+    let opens = |c: char| c.is_ascii_alphabetic() || c == '/';
     if !html[1..].starts_with(opens) {
         return Err(1);
     }
@@ -589,7 +592,7 @@ fn tag_len(html: &str) -> std::result::Result<usize, usize> {
     Err(html.len())
 }
 
-/// The element a tag is for, lower case; empty for `<!…>`.
+/// The element a tag is for, lower case.
 fn tag_name(tag: &str) -> String {
     tag.trim_start_matches(['<', '/'])
         .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
@@ -1051,6 +1054,8 @@ mod tests {
             code(old, "Nothing.\n"),
             ["$HOME", "a/b", "k:v", "load", "maxPages", "utf8", "x-y"]
         );
+        // Capitals after the first letter are inner ones.
+        assert_eq!(code("```sql\nSelect a FROM b\n```\n", "x\n"), ["FROM"]);
         // A whole code span counts even when it looks like a plain word.
         assert_eq!(code("Use `verbose`.\n", "Use it.\n"), ["verbose"]);
         assert_eq!(
@@ -1733,6 +1738,9 @@ mod tests {
             let out = analyze(&old, &new);
 
             assert_eq!(out.diff, DiffState::Complete, "{old:?} {new:?}");
+            let current: Vec<&str> = new.lines().collect();
+            let rebuilt = Versions::rebuild(&current, &hunks(&unified_diff(&old, &new)));
+            assert_eq!(rebuilt.unwrap().old, old, "{old:?} {new:?}");
             assert_eq!(
                 (out.lines_added, out.lines_removed),
                 (
@@ -2020,6 +2028,10 @@ mod tests {
             deprecations(&format!("{head}| 1 | 2 |\n"), &rows),
             ["| `old` | is deprecated |"]
         );
+        // A task's box is no text.
+        let task = format!("- [x] was removed {}\n", "é".repeat(200));
+        let found = deprecations("x\n", &task);
+        assert!(found[0].starts_with("was removed é"), "{found:?}");
         let diff = "@@ -1,1 +1,1 @@\n-| `gone_name` | was removed |\n+| was | removed |\n";
         let out = read(diff, "zzz");
         assert_eq!(evidence(&out, SignalKind::RemovedCode), ["gone_name"]);
@@ -2136,6 +2148,11 @@ mod tests {
             ("a<![CDATA[ > ]] ]]>b", "ab"),
             ("a<?x>\n<br>", "a<?x>\n<br>"),
             ("a<![CDATA[x>b", "a<![CDATA[x>b"),
+            // Any other `<!` is a comment up to `>`, as in browsers.
+            ("a<!>b", "ab"),
+            ("a<!1 <x>b", "ab"),
+            ("a<! x=\">\">b", "a\">b"),
+            ("a<![if x]>b", "ab"),
         ] {
             assert_eq!(strip_markup(html), text, "{html:?}");
         }
@@ -2164,5 +2181,44 @@ mod tests {
             .expect("the list in SPEC.md");
         let (list, _) = after.split_once('`').expect("its end");
         assert_eq!(list.split_whitespace().collect::<Vec<_>>(), INLINE);
+    }
+
+    #[test]
+    fn white_space_written_as_an_entity_separates_words_on_its_line() {
+        for entity in ["&#10;", "&#13;", "&#x0A;", "&NewLine;", "&Tab;"] {
+            for (before, after) in [("", ""), ("plain\n", "\nplain"), ("- [", "](/x)")] {
+                let line = |word: &str| format!("{before}{word}{after}\n");
+                let apart = line(&format!("Run it. sun{entity}set"));
+                assert_eq!(deprecations("x\n", &apart), NONE, "{apart:?}");
+                let phrase = line(&format!("was{entity}removed"));
+                assert_eq!(deprecations("x\n", &phrase).len(), 1, "{phrase:?}");
+            }
+        }
+        // In code it is no entity.
+        assert_eq!(deprecations("x\n", "`was&#10;removed`\n"), NONE);
+    }
+
+    #[test]
+    fn a_diff_is_complete_up_to_64_kb() {
+        // Written out, not taken from the constant. One ASCII character a byte.
+        let diff = |n: usize| unified_diff("x\n", &"y".repeat(n));
+        let header = diff(1).len() - 1;
+        assert_eq!(diff(65_536 - header).len(), 65_536);
+        let state = |n: usize| analyze("x\n", &"y".repeat(n)).diff;
+        assert_eq!(state(65_536 - header), DiffState::Complete);
+        assert_eq!(state(65_537 - header), DiffState::Truncated);
+    }
+
+    #[test]
+    fn a_phrase_wrapped_over_two_lines_is_missed() {
+        for new in ["It was\nremoved.\n", "<div>\nIt was\nremoved.\n</div>\n"] {
+            assert_eq!(deprecations("x\n", new), NONE, "{new:?}");
+        }
+    }
+
+    #[test]
+    fn code_and_headings_written_as_html_are_not_read() {
+        let old = "<h2>Old title</h2>\n\nUse <code>old_name</code>.\n\n<pre>\nold_name\n</pre>\n";
+        assert!(analyze(old, "x\n").signals.is_empty());
     }
 }
