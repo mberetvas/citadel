@@ -2426,4 +2426,33 @@ mod tests {
     fn only_words_with_a_letter_or_a_digit_count() {
         assert_eq!(words_of("a + b = 5 \u{2014} ok | <b>"), 5);
     }
+
+    /// What the answer's only quote gets from a vault with this one Page.
+    fn verdict_on(page: &str, answer: &str) -> Verdict {
+        let (_dir, config) = vault(&[("alpha", "u", "active", page)]);
+        let report = verify(&config, answer, &[], 2).expect("verify");
+        assert_eq!(report.quotes.len(), 1, "{answer}: {report:?}");
+        report.quotes[0].verdict
+    }
+
+    #[test]
+    fn characters_that_ingestion_removes_do_not_hide_a_quote() {
+        let clean = "The port is fixed for every user.";
+        let covert = "The\u{feff} po\u{ad}rt is\u{200b} fixed\u{202e} for every user\u{1}.";
+        for page in [clean, covert] {
+            for quote in [clean, covert] {
+                for answer in [format!("> {quote}"), format!("\"{quote}\"")] {
+                    assert_eq!(
+                        verdict_on(page, &answer),
+                        Verdict::Verified,
+                        "{page:?} {quote:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            verdict_on(clean, &format!("\u{feff}> {clean}")),
+            Verdict::Verified
+        );
+    }
 }

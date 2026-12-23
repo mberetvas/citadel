@@ -2786,7 +2786,7 @@ mod verify_cli_tests {
         );
         let (out, _) = verify(
             &vault,
-            b"> stored words are right here\n\n> an \x1b[2J escape in the quote",
+            b"> stored words are right here\n\n> an &#27;[2J escape in the quote",
             &[],
         );
         assert!(!out.contains('\u{1b}'), "{out:?}");

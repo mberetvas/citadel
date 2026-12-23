@@ -1,6 +1,7 @@
 //! Pull quotes out of a Markdown document, and reduce both a quote and a Page to the same
 //! plain text so that they can be compared literally.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -9,6 +10,7 @@ use pulldown_cmark::{
 };
 
 use crate::ingest::normalize::{split_yaml_frontmatter, strip_bom};
+use crate::ingest::safety::{sanitize_covert_chars, SafetyLevel, SafetyReport};
 
 /// One quote of an answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,10 +476,17 @@ impl Answer {
     }
 }
 
+/// `text` without the characters that ingestion removes from a Page. A Source at the `none`
+/// level keeps them, so Pages are read through this too.
+fn visible(text: &str) -> Cow<'_, str> {
+    let policy = SafetyLevel::Low.policy();
+    sanitize_covert_chars(text, &policy, &mut SafetyReport::default())
+}
+
 /// The quotes of `markdown`, in document order: one per outermost block quote, and one per
 /// `"…"` or `“…”` span in prose elsewhere. An answer has no frontmatter.
 pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
-    let body = &with_whole_fences(strip_bom(markdown));
+    let body = &with_whole_fences(&visible(strip_bom(markdown)));
     let mut answer = Answer::default();
     // The quotes still open. They are marked when they close, so an unclosed one changes
     // nothing.
@@ -677,6 +686,7 @@ fn pair_marks(body: &str, answer: &Answer, block: Range<usize>, found: &mut Vec<
 /// With `tags`, each tag outside code stays as a word of its own; without, it goes, and
 /// only a block element leaves a gap. The frontmatter is stored text too, kept as written.
 pub fn plain_text(markdown: &str, tags: bool) -> String {
+    let markdown = &*visible(markdown);
     let mut out = String::with_capacity(markdown.len());
     let body = match split_yaml_frontmatter(markdown) {
         Some(frontmatter) => {
@@ -684,7 +694,7 @@ pub fn plain_text(markdown: &str, tags: bool) -> String {
             out.push('\n');
             &markdown[frontmatter.body_start..]
         }
-        None => strip_bom(markdown),
+        None => markdown,
     };
     walk(
         &with_whole_fences(body),
@@ -707,6 +717,7 @@ pub fn plain_text(markdown: &str, tags: bool) -> String {
 /// `markdown` as written, but for its comments: a word that no text has stands for each, so
 /// that the words around it are not read as neighbours either.
 pub fn written_text(markdown: &str) -> String {
+    let markdown = &*visible(markdown);
     let Some((closed, rest)) = markdown.rsplit_once("-->") else {
         return markdown.to_string();
     };
