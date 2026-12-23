@@ -1941,8 +1941,8 @@ mod tests {
                 "out_of_scope": [{"prefix": "/api/", "urls": 1, "linked_from": 1}],
                 "external": [{"host": "gh.io", "urls": 1, "linked_from": 1}],
                 "totals": {"missed": 2, "out_of_scope": 1, "external": 1},
-                "hint": "Run `citadel sync docs`; its max depth or robots.txt may keep these \
-                         pages out. A new Source or --include patterns would cover the top \
+                "hint": "Run `citadel sync docs`; max depth or robots.txt may keep these \
+                         pages out, and a URL read from a relative link may not exist. A new Source or --include patterns would cover the top \
                          out-of-scope group. --include patterns replace the path prefix, so list \
                          that too.",
             }]})

@@ -22,7 +22,10 @@ mod connect;
 pub(crate) mod gaps;
 
 pub(crate) use collected::extract_html_markdown_and_title;
-use collected::{fetched_ok, Collected, CollectedPages, LaterCrawl, PageCounts, NAVIGATED_AWAY};
+use collected::{
+    fetched_ok, markdown_twin_urls, Collected, CollectedPages, LaterCrawl, PageCounts,
+    NAVIGATED_AWAY,
+};
 
 const DEFAULT_CONCURRENCY: usize = 4;
 const DEFAULT_CRAWL_DELAY_MS: u64 = 100;
@@ -4903,6 +4906,68 @@ new MutationObserver(function () {{
                 },
             )
             .await
+        }
+
+        /// A twin's relative links are stored under the HTML page's URI, so `citadel gaps`
+        /// has to read them from where the twin was.
+        #[tokio::test]
+        async fn relative_links_of_a_twin_are_read_from_the_twins_address() {
+            let state = FixtureState::default();
+            state.set_text("/robots.txt", StatusCode::OK, "User-agent: *\nAllow: /\n");
+            // (page, twin, the twin's relative link, where it leads, a page that does not exist)
+            let pages = [
+                ("/docs/a/", "/docs/a.md", "./ta", "/docs/ta", "gone-a"),
+                ("/docs/b", "/docs/b/index.md", "tb", "/docs/b/tb", "gone-b"),
+                ("/docs/c/", "/docs/c/index.md", "tc", "/docs/c/tc", "gone-c"),
+                ("/docs/d", "/docs/d.md", "td", "/docs/td", "gone-d"),
+            ];
+            let anchors: Vec<&str> = pages
+                .iter()
+                .flat_map(|(page, twin, _, target, _)| [*page, *twin, *target])
+                .collect();
+            state.set_html(
+                "/docs/",
+                StatusCode::OK,
+                &html_page("Home", None, &anchors, "Welcome."),
+            );
+            for (page, twin, href, target, gone) in pages {
+                state.set_html(page, StatusCode::OK, &html_page(page, None, &[twin], page));
+                state.set_markdown(
+                    twin,
+                    StatusCode::OK,
+                    &markdown_page(page, &format!("[t]({href}) [g]({gone})")),
+                );
+                state.set_html(
+                    target,
+                    StatusCode::OK,
+                    &html_page(target, None, &[], target),
+                );
+            }
+            let site = add_unsynced_docs_source(&state, AddSourceParams::default()).await;
+            sync(&site, false).await;
+            site.server.abort();
+
+            let stored = active_uris(&site);
+            assert_eq!(stored.len(), 9, "one Page per pair: {stored:?}");
+            let report =
+                crate::ingest::web::gaps::coverage_gaps(&site.cfg, None, 50).expect("gaps");
+            let base = format!("http://{}", site.addr);
+            let mut missed: Vec<&str> = report.sources[0]
+                .missed
+                .iter()
+                .map(|gap| gap.url.trim_start_matches(&base))
+                .collect();
+            missed.sort_unstable();
+            // Only the links to pages that do not exist, each read from its Page's URI.
+            assert_eq!(
+                missed,
+                [
+                    "/docs/a/gone-a",
+                    "/docs/c/gone-c",
+                    "/docs/gone-b",
+                    "/docs/gone-d"
+                ]
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

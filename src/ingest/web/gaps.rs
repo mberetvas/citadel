@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use url::Url;
 
-use super::{trim_index, web_origin_and_scope, WebScope};
+use super::{markdown_twin_urls, trim_index, web_origin_and_scope, WebScope};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::split_yaml_frontmatter;
@@ -20,13 +20,24 @@ use crate::sources::MAX_ALLOWED_PAGES;
 /// The host an older version of the converter resolved relative links against.
 const PLACEHOLDER_HOST: &str = "example.net";
 
-/// The http(s) URLs a Page's Markdown links to, without fragments or credentials.
-/// pulldown-cmark reads no link inside code. An image is not a link, and its alt text is
-/// plain text (CommonMark), so nothing in it is one either.
-fn page_links(page_uri: &str, markdown: &str) -> Vec<Url> {
+/// One link of a Page's Markdown, under every URL it can have meant.
+struct Link {
+    /// The link resolved against the Page's URI: what the report shows.
+    url: Url,
+    /// The link resolved against the addresses a Markdown twin of the Page can have had. A
+    /// Sync stores a twin's text, relative links and all, under the HTML page's URI. Only a
+    /// relative link reads differently there.
+    twin_readings: Vec<Url>,
+}
+
+/// The http(s) links of a Page's Markdown, without fragments or credentials. pulldown-cmark
+/// reads no link inside code. An image is not a link, and its alt text is plain text
+/// (CommonMark), so nothing in it is one either.
+fn page_links(page_uri: &str, markdown: &str) -> Vec<Link> {
     let Ok(page) = Url::parse(page_uri) else {
         return Vec::new();
     };
+    let twins = markdown_twin_urls(&page);
     // Only a block at the very start is frontmatter: pulldown-cmark's own metadata option
     // takes any pair of `---` lines, and the links between them with it.
     let body = split_yaml_frontmatter(markdown).map_or(markdown, |fm| &markdown[fm.body_start..]);
@@ -47,18 +58,40 @@ fn page_links(page_uri: &str, markdown: &str) -> Vec<Url> {
                 link_type,
                 dest_url,
                 ..
-            }) if images == 0 && link_type != LinkType::Email => page.join(&dest_url).ok(),
+            }) if images == 0 && link_type != LinkType::Email => {
+                let url = page.join(&dest_url).ok()?;
+                let twin_readings = twins
+                    .iter()
+                    .filter_map(|twin| twin.join(&dest_url).ok())
+                    .collect();
+                Some(Link { url, twin_readings })
+            }
             _ => None,
         })
-        .filter(|url| matches!(url.scheme(), "http" | "https"))
-        .filter(|url| url.host_str() != Some(PLACEHOLDER_HOST) || page.host_str() == url.host_str())
-        .map(|mut url| {
-            url.set_fragment(None);
+        .filter(|link| matches!(link.url.scheme(), "http" | "https"))
+        .filter(|link| {
+            link.url.host_str() != Some(PLACEHOLDER_HOST) || page.host_str() == link.url.host_str()
+        })
+        .map(|mut link| {
+            link.url.set_fragment(None);
             // Credentials name no other Page, and have no place in the output. An http(s)
             // URL has a host, so clearing them cannot fail.
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
-            url
+            let _ = link.url.set_username("");
+            let _ = link.url.set_password(None);
+            link
+        })
+        .collect()
+}
+
+/// The coverage keys of every Page that would cover `link`: one at any of its readings, or,
+/// for a reading with a query, at that URL without it.
+fn covering_keys(link: &Link) -> HashSet<String> {
+    std::iter::once(&link.url)
+        .chain(&link.twin_readings)
+        .flat_map(|url| {
+            let mut bare = url.clone();
+            bare.set_query(None);
+            [coverage_key(url), coverage_key(&bare)]
         })
         .collect()
 }
@@ -162,6 +195,8 @@ struct Gap {
     url: Url,
     /// Whether an exclude pattern matches every linked spelling.
     excluded: bool,
+    /// The keys of the Pages that would cover every link counted here.
+    covering: HashSet<String>,
     linking_pages: HashSet<i64>,
 }
 
@@ -172,7 +207,7 @@ struct Tally(HashMap<String, Gap>);
 impl Tally {
     /// Forget the gaps that a Page with one of these coverage keys covers.
     fn drop_covered(&mut self, stored: &HashSet<String>) {
-        self.0.retain(|_, gap| !is_covered(stored, &gap.url));
+        self.0.retain(|_, gap| gap.covering.is_disjoint(stored));
     }
 
     /// Count the uncovered links of one Page. `stored` holds the coverage key of every Page
@@ -182,21 +217,24 @@ impl Tally {
         scope: &WebScope,
         stored: &HashSet<String>,
         page_id: i64,
-        links: Vec<Url>,
+        links: Vec<Link>,
     ) {
         for link in links {
-            if is_covered(stored, &link) {
+            let covering = covering_keys(&link);
+            if !covering.is_disjoint(stored) {
                 continue;
             }
-            let Some((kind, url)) = classify(scope, &link) else {
+            let Some((kind, url)) = classify(scope, &link.url) else {
                 continue;
             };
             let gap = self.0.entry(coverage_key(&url)).or_insert_with(|| Gap {
                 kind,
                 url: url.clone(),
                 excluded: true,
+                covering: covering.clone(),
                 linking_pages: HashSet::new(),
             });
+            gap.covering.retain(|key| covering.contains(key));
             // Assets never get this far, so a URL the scope denies is an excluded one.
             gap.excluded &= scope.deny_set.is_match(url.as_str());
             // Of the spellings of one Page, keep the one a Sync would store, then the
@@ -211,13 +249,6 @@ impl Tally {
             gap.linking_pages.insert(page_id);
         }
     }
-}
-
-/// A Page with a query is also covered by the Page without it.
-fn is_covered(stored: &HashSet<String>, link: &Url) -> bool {
-    let mut bare = link.clone();
-    bare.set_query(None);
-    stored.contains(&coverage_key(link)) || stored.contains(&coverage_key(&bare))
 }
 
 /// The report of `citadel gaps`.
@@ -432,7 +463,8 @@ fn hint(
     if totals.missed > 0 {
         if pages < u64::from(source.max_pages) {
             hints.push(format!(
-                "Run `{}`; its max depth or robots.txt may keep these pages out.",
+                "Run `{}`; max depth or robots.txt may keep these pages out, and a URL read \
+                 from a relative link may not exist.",
                 command("sync", "")
             ));
         } else if source.max_pages >= MAX_ALLOWED_PAGES {
@@ -669,7 +701,10 @@ mod tests {
     use crate::ingest::SafetyLevel;
 
     fn links(uri: &str, md: &str) -> Vec<String> {
-        page_links(uri, md).iter().map(Url::to_string).collect()
+        page_links(uri, md)
+            .iter()
+            .map(|link| link.url.to_string())
+            .collect()
     }
 
     fn key(url: &str) -> String {
@@ -992,6 +1027,9 @@ mod tests {
         let error = report.sources[0].error.as_deref().expect("error");
         assert!(error.contains("pattern"), "{error}");
         assert_eq!(report.sources[0].pages, 3);
+        let json = serde_json::to_value(&report).expect("json");
+        assert!(json["sources"][0]["error"].is_string(), "{json}");
+        assert!(json["sources"][0]["hint"].is_null(), "{json}");
         assert_eq!(report.sources[1].error, None);
     }
 
@@ -1407,6 +1445,8 @@ mod tests {
             hint.contains("--include patterns replace the path prefix, so list that too"),
             "{hint}"
         );
+        // A remark, with no ready command and no text from the Pages.
+        assert!(!hint.contains('`') && !hint.contains("/api"), "{hint}");
     }
 
     #[test]
@@ -1450,5 +1490,108 @@ mod tests {
         )
         .expect("break the list");
         coverage_gaps(&config, None, 10).expect_err("unreadable list");
+    }
+
+    #[test]
+    fn a_relative_link_is_covered_by_any_base_its_body_can_have_had() {
+        // At `/docs/p`: `p.md` reads `x` as `/docs/x`, `p/index.md` as `/docs/p/x`.
+        let plain = web_source(500, &[], &[]);
+        for stored in ["https://ex.com/docs/x", "https://ex.com/docs/p/x"] {
+            let gaps = report(&plain, &[stored], 1, &[(1, "[x](x)")], 10);
+            assert_eq!(gaps.totals.missed, 0, "{stored}");
+        }
+        let gaps = report(&plain, &[], 1, &[(1, "[x](x)")], 10);
+        assert_eq!(gaps.totals.missed, 1);
+        assert_eq!(gaps.missed[0].url, "https://ex.com/docs/x");
+        // A rooted link, or one with a host, means one thing.
+        for md in [
+            "[x](/docs/x)",
+            "[x](https://ex.com/docs/x)",
+            "[x](//ex.com/docs/x)",
+        ] {
+            let gaps = report(&plain, &["https://ex.com/docs/p/x"], 1, &[(1, md)], 10);
+            assert_eq!(gaps.totals.missed, 1, "{md}");
+        }
+    }
+
+    #[test]
+    fn a_base_element_is_not_recorded_so_its_relative_links_can_read_wrong() {
+        // The site's `<base href="/docs/">` made `other` mean `/docs/other`.
+        let scope = scope_of(&web_source(500, &[], &[]));
+        let stored = HashSet::from([key("https://ex.com/docs/other")]);
+        let mut tally = Tally::default();
+        let links = page_links("https://ex.com/docs/deep/page", "[o](other)");
+        tally.add_page(&scope, &stored, 1, links);
+        let gaps = source_gaps(&web_source(500, &[], &[]), 1, tally, 10);
+        assert_eq!(gaps.missed[0].url, "https://ex.com/docs/deep/other");
+        let hint = gaps.hint.expect("hint");
+        assert!(hint.contains("relative link may not exist"), "{hint}");
+    }
+
+    #[test]
+    fn a_later_page_drops_a_gap_only_if_it_covers_every_link_to_it() {
+        let (_dir, config, conn) = seeded_vault();
+        let stored_before = stored_keys(&config, None, URI_BATCH).expect("keys");
+        // Page `a` also links to `deep`, which `a/index.md` would read as `a/deep`.
+        conn.execute_batch(
+            "UPDATE pages SET content_md = '[g](deep)' WHERE uri = 'https://ex.com/docs/a';
+             INSERT INTO pages (source_id, uri, content_md, content_hash)
+                 VALUES (1, 'https://ex.com/docs/a/deep', '', 'h');",
+        )
+        .expect("a Sync commits");
+        let source = find_source_by_name(&config, "docs").expect("source");
+        let gaps = check_source(&config, &source, &stored_before, 10).expect("gaps");
+        assert_eq!(gaps.totals.missed, 0, "{:?}", gaps.missed);
+        // An absolute link to the same URL has no other reading.
+        conn.execute(
+            "UPDATE pages SET content_md = '[g](deep) [h](/docs/deep)'
+             WHERE uri = 'https://ex.com/docs/a'",
+            [],
+        )
+        .expect("edit");
+        let gaps = check_source(&config, &source, &stored_before, 10).expect("gaps");
+        assert_eq!(gaps.totals.missed, 1, "{:?}", gaps.missed);
+    }
+
+    #[test]
+    fn the_budget_hint_counts_every_stored_page_past_the_budget() {
+        let md: &[(i64, &str)] = &[(1, "[a](a) [b](b)")];
+        let gaps = report(&web_source(200, &[], &[]), &[], 300, md, 10);
+        let hint = gaps.hint.expect("hint");
+        assert!(
+            hint.contains("`citadel edit docs --max-pages 400 --sync`"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn both_schemes_name_one_page_on_the_same_other_port() {
+        assert_eq!(key("http://ex.com:8080/a"), key("https://ex.com:8080/a"));
+    }
+
+    #[test]
+    fn an_http_link_to_an_excluded_page_gets_the_exclude_remark() {
+        let excluding = web_source(500, &[], &["private"]);
+        let md = "[a](http://ex.com/docs/private/a)";
+        let hint = report(&excluding, &[], 1, &[(1, md)], 10)
+            .hint
+            .expect("hint");
+        assert!(hint.contains("--exclude pattern keeps"), "{hint}");
+    }
+
+    #[test]
+    fn a_source_with_an_unparsable_origin_does_not_stop_the_others() {
+        let (_dir, config, conn) = seeded_vault();
+        conn.execute("UPDATE sources SET origin = 'nope' WHERE name = 'docs'", [])
+            .expect("break the origin");
+        let report = coverage_gaps(&config, None, 10).expect("gaps");
+        let error = report.sources[0].error.as_deref().expect("error");
+        assert!(error.contains("invalid web source URL"), "{error}");
+        assert_eq!(report.sources[1].error, None);
+    }
+
+    #[test]
+    fn telephone_and_data_links_are_not_links() {
+        assert!(links("https://ex.com/", "[t](tel:+3212) [d](data:text/plain,x)").is_empty());
     }
 }
