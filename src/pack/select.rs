@@ -71,7 +71,7 @@ pub fn select_sections(
     for term in terms.split_whitespace() {
         if count_tokens(term)? == 0 {
             return Err(VaultError::Validation(format!(
-                "the search term '{}' has no letter or digit",
+                "the search term '{}' holds nothing the index can search for",
                 format_terminal_escaped(term)
             )));
         }
@@ -430,7 +430,7 @@ mod tests {
 
     /// FTS5 drops a phrase without a token, so such a term would match everything.
     #[test]
-    fn a_term_without_a_letter_or_digit_is_refused_by_name() {
+    fn a_term_the_tokenizer_reads_nothing_in_is_refused_by_name() {
         let vault = Vault::new();
         vault.source("docs", &[("a.md", "# A\n\nc x foo merge\n")]);
         for (terms, named) in [
@@ -443,7 +443,9 @@ mod tests {
         ] {
             let err = pick(&vault, terms, &[], 100).expect_err(terms).to_string();
             assert!(
-                err.contains(&format!("the search term {named} has no letter or digit")),
+                err.contains(&format!(
+                    "the search term {named} holds nothing the index can search for"
+                )),
                 "{terms:?}: {err}"
             );
         }

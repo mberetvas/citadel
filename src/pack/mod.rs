@@ -322,7 +322,7 @@ fn lies_inside(parent: &Path, dir: &Path) -> bool {
 /// Whether `target`, in the resolved folder `parent`, is the database or a file SQLite
 /// keeps for it (`-wal`, `-shm`, `-journal`, ...). Those lie beside the file the database
 /// path leads to and start with its name, in any letter case. Hard links elsewhere are
-/// recognised by identity.
+/// recognised by identity, on Unix.
 fn is_database_file(parent: &Path, target: &Path, db: &Path) -> bool {
     let db = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
     let lower = |path: &Path| {

@@ -1133,7 +1133,7 @@ fn a_budget_of_0_is_advised_like_any_other() {
 
 /// `refresh` searches for the manifest's terms; `check` searches for nothing.
 #[test]
-fn a_manifest_term_without_a_letter_stops_refresh_only() {
+fn a_manifest_term_with_nothing_to_search_stops_refresh_only() {
     let vault = two_sources();
     let file = path(&vault, "pack.md");
     ok(&vault, &["pack", "build", "merge", "--output", &file]);
@@ -1142,7 +1142,7 @@ fn a_manifest_term_without_a_letter_stops_refresh_only() {
     let err = fails(&vault, &["pack", "refresh", &file, "--force"]);
     assert!(err.contains(&format!("cannot refresh {file}")), "{err}");
     assert!(
-        err.contains("the search term '&' has no letter or digit"),
+        err.contains("the search term '&' holds nothing the index can search for"),
         "{err}"
     );
     let (report, _) = vault.run(&["pack", "check", &file]);
