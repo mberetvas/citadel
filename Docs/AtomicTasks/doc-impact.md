@@ -51,6 +51,7 @@ These are part of the contract; where one is more precise than the text above, i
 - The window is one duration for the whole run; it does not know when each file was written. The docs say so.
 - `.gitignore` is not read (it would need a new crate); the skip list and `--exclude` cover the common cases. The docs say so.
 - A Stale redirect source, or a Markdown twin at an address other than `X.md` or `X/index.md`, is reported `gone` although the document is live. A query variant or twin that really vanished is judged by the live page. The docs say so.
+- `page_revisions` keeps one row per Page, so `changed_at`, `lines_added` and `lines_removed` cover only its most recent recorded change, not the whole window. The docs say so.
 - A diff cut at 64 KB undercounts lines; the text output marks such counts with `+` after the number of the kind `12+`, and JSON adds `"diff_truncated": true` on that Page (always present, `false` otherwise).
 
 ## Tasks (one Conventional Commit each)
