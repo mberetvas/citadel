@@ -326,12 +326,13 @@ docs: 2 pages stored (max_pages 2)
 ```
 
 - `missed`: the Source's scope would store it, but no page is stored under this URL. `out of scope`: same host and port (equal when both use their own scheme's default port, or both name the same other port), but the path prefix or a pattern keeps it out. `external`: another host or port.
-- A URL can stay `missed` because:
+- A URL can stay `missed` for several reasons. The known ones include:
   - the page budget (`--max-pages`) ran out; Markdown twins, redirects and duplicates use it too, so it can run out before that many pages are stored;
   - its path is deeper than `--max-depth` allows, or `robots.txt` disallows it;
   - the crawl never finds it: links are followed from HTML pages, not from Markdown ones, and not to some file endings, such as `.txt`, `.yaml`, `.xml` or `.csv` (`sitemap.xml` or `llms.txt` can list such a URL);
   - it redirects: only the destination is stored (as an error page when it fails), and nothing when the destination is outside the Source. No Sync or budget clears this;
   - it is the Markdown twin a page declares at another address (`rel="alternate"`): its text is stored under the page's URL. No Sync or budget clears this;
+  - it is a duplicate by `rel="canonical"` (the same path with another query): only the canonical URL is stored. No Sync or budget clears this, unless a page is stored at the URL without its query;
   - it was read from a relative link and does not exist (below), or no Sync has run since the link or your settings changed.
 
   A URL whose fetch failed or returned an error status is not `missed`: it is stored as an error page.
@@ -341,6 +342,7 @@ docs: 2 pages stored (max_pages 2)
 - The commands a hint prints carry no `--data-dir`: add yours if you gave one.
 - `--include` patterns replace the Source's path prefix: list the prefix too, or the next complete Sync marks the Pages outside them stale (`--prune` deletes them).
 - A run during a Sync is not one snapshot; run it again when the Sync has ended.
+- A Source without active pages has nothing to check: it says so and suggests `citadel sync <name>`. In `--json`, `active_pages` is the number of pages read.
 - `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
 - Only links in the stored text are seen. Converting a web page removes navigation, footers, sidebars (`<aside>`, role complementary) and dialogs, so a page linked only from there can be missed.
 - The vault does not record what a relative link was relative to. A reported URL that came from one may not exist (a Markdown twin in another directory, or a `<base href>`), another Sync does not clear it, and a real gap can stay hidden when another reading of the link matches a stored page.
