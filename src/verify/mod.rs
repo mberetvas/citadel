@@ -1272,20 +1272,25 @@ mod tests {
 
     #[test]
     fn a_hunk_the_cap_cut_short_is_not_applied() {
-        // The header promises two new lines; the cap left one.
-        let diff = "--- previous\n+++ current\n@@ -1,3 +1,2 @@\n keep one\n\
-                    -this was deleted here\n\n... [truncated at 64 KB]";
-        let (_dir, config) = revised("keep one\nthe following line stays\n", diff);
-        assert_eq!(
-            verdicts(
-                &config,
-                &[
-                    "this was deleted here",
-                    "this was deleted here the following line stays"
-                ]
-            ),
-            [Verdict::Removed, Verdict::Missing]
-        );
+        // The header promises more new lines, or more old ones, than the cap left.
+        for header in ["@@ -1,3 +1,2 @@", "@@ -1,3 +1 @@"] {
+            let diff = format!(
+                "--- previous\n+++ current\n{header}\n keep one\n-this was deleted here\n\n\
+                 ... [truncated at 64 KB]"
+            );
+            let (_dir, config) = revised("keep one\nthe following line stays\n", &diff);
+            assert_eq!(
+                verdicts(
+                    &config,
+                    &[
+                        "this was deleted here",
+                        "this was deleted here the following line stays"
+                    ]
+                ),
+                [Verdict::Removed, Verdict::Missing],
+                "{header}"
+            );
+        }
     }
 
     #[test]
@@ -1784,6 +1789,27 @@ mod tests {
                 "the port is fixed",
                 true,
             ),
+            (
+                "<p><code><https://a/b_c></code> is the address</p>",
+                "`<https://a/b_c>` is the address",
+                true,
+            ),
+            (
+                "<p>See [a <code>b](c)</code> for more</p>",
+                "See [a `b](c)` for more",
+                true,
+            ),
+            (
+                "<p>See <code>[a</code> b](c) for more</p>",
+                "See `[a` b](c) for more",
+                true,
+            ),
+            // A code span ends at as many backticks as it starts with.
+            (
+                "<Note>\nWrite ``<!-- a -->`` or ``b ` <!-- c -->`` there\n</Note>",
+                "Write ``<!-- a -->`` or ``b ` <!-- c -->`` there",
+                true,
+            ),
             // Autolinks are links.
             (
                 "<div>\nSee <https://example.com/a> for more\n</div>",
@@ -1826,7 +1852,28 @@ mod tests {
             // A blank line in a fence does not end the block, nor swap code and prose.
             ("<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is fixed.", "rm now please", false),
             ("<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is always fixed.", "The port is always fixed.", true),
-            ("<Tab>\n~~~~\nmake\n\n~~~\nrm <path> now please\n~~~~\n</Tab>", "`rm <path> now please`", true),
+            ("<Tab>\n~~~~\nmake\n\n~~~\n\nrm <path> now please\n~~~~\n</Tab>\n\nThe **port** is fixed.", "`rm <path> now please`", true),
+            (
+                "<Tab>\nFirst:\n~~~\nmake\n\nrm <path> now please\n~~~\n</Tab>",
+                "rm now please",
+                false,
+            ),
+            (
+                "<Tab>\n```\n```x\n\nrm <path> now please\n```\n</Tab>",
+                "rm now please",
+                false,
+            ),
+            // Blank lines elsewhere still end a block.
+            (
+                "<p>\n```a``` is code\n</p>\n\n| x | y |\n|---|---|\n| one | two three |\n\n```\nz\n```",
+                "one two three",
+                true,
+            ),
+            (
+                "<p>x</p>\n\n- ```\n  a\n  ```\n\ntext\n\n| x | y |\n|---|---|\n| one | two three |\n\n- ```\n  b\n  ```",
+                "one two three",
+                true,
+            ),
             // A tag over several lines is one tag, whatever its lines start with.
             ("<div>\n<Card\n  title=\"x\"\n>The **port** is fixed</Card>\n</div>", "The port is fixed", true),
             (
@@ -1843,10 +1890,31 @@ mod tests {
             // A comment is hidden whole, lists and blank lines in it included.
             ("<div>\n<!-- to do:\n- say the port is fixed\n-->\n</div>", "say the port is fixed", false),
             ("<!-- to do:\n\n- say the port is fixed\n\n# for now\n-->", "say the port is fixed", false),
+            (
+                "```\nwrite it <!-- x --> now please\n```",
+                "write it now please",
+                false,
+            ),
+            (
+                "The state a --> b is fixed[^1] here.\n\n[^1]: note",
+                "The state a --> b is fixed[^1] here.",
+                true,
+            ),
             // Emphasis does not reach from one cell into the next.
             ("<table><tr><td>the area a*b in feet</td><td>c*d</td></tr></table>", "the area ab in feet", false),
             // A link whose definition stands elsewhere on the Page.
             ("<Note>\nRead [the **full** guide][g] before you go\n</Note>\n\n[g]: https://e.example/g", "Read the full guide before you go", true),
+            // A tag beside Markdown, where only the reading that keeps tags has both.
+            (
+                "Then **rm** <source> now please.",
+                "Then rm <source> now please.",
+                true,
+            ),
+            (
+                "Then **rm** <source> now please.",
+                "Then rm <label> now please.",
+                false,
+            ),
             (
                 "<Note>\nUse a[port][fixed] in **the** code\n</Note>",
                 "Use a[port][fixed] in the code",
@@ -1935,8 +2003,18 @@ mod tests {
             (page, "Then a[...] returns a new array", false),
             (page, "Then a.copy() returns a new array.", false),
             (page, "returns a new [...]are views of it", true),
+            (page, "returns a new[...] are views of it", true),
         ]);
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn hunks_out_of_order_are_not_applied_twice() {
+        let diff = "@@ -2,2 +2 @@\n two\n-gone\n@@ -1,2 +1 @@\n one\n-old\n";
+        assert_eq!(
+            previous_texts("one\ntwo", diff),
+            ["old\n", "one\ntwo\ngone"]
+        );
     }
 
     #[test]
@@ -2067,8 +2145,8 @@ mod tests {
     #[test]
     fn a_literal_element_shows_its_text_as_it_is() {
         const TOKENS: [&str; 16] = [
-            "**a**", "_b_", "`", "``", "\\", "\\*", "[x](y)", "![x][y]", "<b>", "</pre>", "&amp;",
-            "~~c~~", "|", "<!--", "#", "1.",
+            "**a**", "(_b_)", "`", "``", "\\", "\\*", "[x](y)", "![x][y]", "<b>", "</pre>",
+            "&amp;", "~~c~~", "|", "<!--", "#", "1.",
         ];
         const HOLDERS: [&str; 4] = [
             "<div><pre>\n@\n</pre> and `more` **text**</div>",

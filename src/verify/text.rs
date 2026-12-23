@@ -239,7 +239,7 @@ fn code_spans(text: &str) -> Vec<Range<usize>> {
 /// Append `text` so that Markdown reads it as text, on one line. Entities stay entities.
 fn push_escaped(out: &mut String, text: &str) {
     for c in text.chars() {
-        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '~' | '|' | '<') {
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '~' | '<') {
             out.push('\\');
         }
         out.push(if c == '\n' { ' ' } else { c });
