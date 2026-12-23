@@ -1792,11 +1792,10 @@ fn write_query_result<W: Write>(
                 if result.row_count == 1 { "" } else { "s" },
                 result.elapsed_ms
             )?;
-            if result.truncated {
-                if let Some(hint) = &result.truncation_hint {
+            if result.truncated
+                && let Some(hint) = &result.truncation_hint {
                     writeln!(out, "Note: {hint}")?;
                 }
-            }
         }
     }
     Ok(())

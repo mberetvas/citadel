@@ -82,25 +82,23 @@ pub fn install_skill_with_dirs(
 
     if !force {
         ensure_not_exists(&canonical_path, "skill file")?;
-        if let Ok(meta) = std::fs::symlink_metadata(&canonical_dir) {
-            if !meta.file_type().is_dir() {
+        if let Ok(meta) = std::fs::symlink_metadata(&canonical_dir)
+            && !meta.file_type().is_dir() {
                 return Err(VaultError::Validation(format!(
                     "skill directory path {} already exists as a non-directory; pass --force to replace",
                     canonical_dir.display()
                 )));
             }
-        }
         for link in &symlink_targets {
             ensure_not_exists(link, "skill target")?;
         }
     }
 
     // Replace non-directory canonical dir (only possible with --force after pre-check).
-    if let Ok(meta) = std::fs::symlink_metadata(&canonical_dir) {
-        if !meta.file_type().is_dir() {
+    if let Ok(meta) = std::fs::symlink_metadata(&canonical_dir)
+        && !meta.file_type().is_dir() {
             std::fs::remove_file(&canonical_dir)?;
         }
-    }
     std::fs::create_dir_all(&canonical_dir)?;
 
     if force {

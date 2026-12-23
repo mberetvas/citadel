@@ -105,8 +105,8 @@ pub fn service_checks(
                     .with_hint("fix the file permissions or run citadel daemon install"),
                 );
             }
-            if let Some(dir) = &file.data_dir {
-                if !crate::fsutil::same_path(dir, cli_data_dir) {
+            if let Some(dir) = &file.data_dir
+                && !crate::fsutil::same_path(dir, cli_data_dir) {
                     checks.push(
                         Check::warn(
                             Section::Running,
@@ -120,9 +120,8 @@ pub fn service_checks(
                         .with_hint("citadel daemon install"),
                     );
                 }
-            }
-            if let Some(bin) = &file.binary {
-                if !crate::fsutil::same_path(bin, cli_exe) {
+            if let Some(bin) = &file.binary
+                && !crate::fsutil::same_path(bin, cli_exe) {
                     checks.push(
                         Check::warn(
                             Section::Running,
@@ -136,7 +135,6 @@ pub fn service_checks(
                         .with_hint("citadel daemon install"),
                     );
                 }
-            }
             checks
         }
     }

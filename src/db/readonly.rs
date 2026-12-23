@@ -151,11 +151,10 @@ pub fn execute_readonly_query_with_options(
         match authorize_action(ctx, &schema_names) {
             Ok(()) => Authorization::Allow,
             Err(reason) => {
-                if let Ok(mut guard) = denied_slot.lock() {
-                    if guard.is_none() {
+                if let Ok(mut guard) = denied_slot.lock()
+                    && guard.is_none() {
                         *guard = Some(reason);
                     }
-                }
                 Authorization::Deny
             }
         }
@@ -694,13 +693,12 @@ fn fit_row_to_budget(values: &mut [Value], budget: usize) -> Result<bool> {
 fn find_longest_shrinkable_string(values: &[Value]) -> Option<(usize, String)> {
     let mut best: Option<(usize, usize)> = None;
     for (idx, val) in values.iter().enumerate() {
-        if let Value::String(s) = val {
-            if s.len() > TRUNCATED_CELL_SUFFIX.len()
+        if let Value::String(s) = val
+            && s.len() > TRUNCATED_CELL_SUFFIX.len()
                 && best.is_none_or(|(_, best_len)| s.len() > best_len)
             {
                 best = Some((idx, s.len()));
             }
-        }
     }
     best.and_then(|(idx, _)| match &values[idx] {
         Value::String(s) => Some((idx, s.clone())),

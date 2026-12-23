@@ -1599,8 +1599,8 @@ fn build_root_candidates(origin: &Url, filename: &str) -> Vec<Url> {
     }
 
     let prefix = normalize_prefix(origin.path());
-    if prefix != "/" {
-        if let Ok(mut sub) = Url::parse(origin.as_str()) {
+    if prefix != "/"
+        && let Ok(mut sub) = Url::parse(origin.as_str()) {
             sub.set_query(None);
             sub.set_fragment(None);
             sub.set_path(&format!("{prefix}/{filename}"));
@@ -1608,7 +1608,6 @@ fn build_root_candidates(origin: &Url, filename: &str) -> Vec<Url> {
                 out.push(sub);
             }
         }
-    }
 
     out
 }
@@ -1626,11 +1625,10 @@ pub(crate) fn parse_llms_txt(body: &str, base_url: &Url) -> Vec<Url> {
         };
         let inside = after_open[..close_idx].trim();
         let target = extract_markdown_link_target(inside);
-        if let Some(resolved) = resolve_seed_url(base_url, target) {
-            if seen.insert(resolved.to_string()) {
+        if let Some(resolved) = resolve_seed_url(base_url, target)
+            && seen.insert(resolved.to_string()) {
                 urls.push(resolved);
             }
-        }
         rest = &after_open[close_idx + 1..];
     }
 
@@ -1641,28 +1639,24 @@ pub(crate) fn parse_llms_txt(body: &str, base_url: &Url) -> Vec<Url> {
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
             .map(str::trim);
-        if let Some(item) = list_item {
-            if item.starts_with('/') {
+        if let Some(item) = list_item
+            && item.starts_with('/') {
                 let path_token = item.split_whitespace().next().unwrap_or("");
-                if let Some(resolved) = resolve_seed_url(base_url, path_token) {
-                    if seen.insert(resolved.to_string()) {
+                if let Some(resolved) = resolve_seed_url(base_url, path_token)
+                    && seen.insert(resolved.to_string()) {
                         urls.push(resolved);
                     }
-                }
             }
-        }
 
         for token in trimmed.split_whitespace() {
             let cleaned = token
                 .trim_matches(['<', '>', '(', ')', '[', ']', '"', '\''])
                 .trim_end_matches(['.', ',', ';', ':']);
-            if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
-                if let Some(resolved) = resolve_seed_url(base_url, cleaned) {
-                    if seen.insert(resolved.to_string()) {
+            if (cleaned.starts_with("http://") || cleaned.starts_with("https://"))
+                && let Some(resolved) = resolve_seed_url(base_url, cleaned)
+                    && seen.insert(resolved.to_string()) {
                         urls.push(resolved);
                     }
-                }
-            }
         }
     }
 
@@ -1671,11 +1665,10 @@ pub(crate) fn parse_llms_txt(body: &str, base_url: &Url) -> Vec<Url> {
 
 fn extract_markdown_link_target(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('<') {
-        if let Some(end) = inner.find('>') {
+    if let Some(inner) = trimmed.strip_prefix('<')
+        && let Some(end) = inner.find('>') {
             return inner[..end].trim();
         }
-    }
     trimmed.split_whitespace().next().unwrap_or("")
 }
 

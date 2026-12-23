@@ -310,11 +310,10 @@ impl Supervision {
             }
             DaemonStatus::Running(pid) => pid,
         };
-        if let Err(err) = self.process.terminate(pid) {
-            if daemon_status(&self.config)? == DaemonStatus::Running(pid) {
+        if let Err(err) = self.process.terminate(pid)
+            && daemon_status(&self.config)? == DaemonStatus::Running(pid) {
                 return Err(err);
             }
-        }
         let relaunched = match self.wait_for_exit(pid, limit, on_wait)? {
             Exit::Exited => None,
             Exit::Relaunched(by) => Some(by),
@@ -351,11 +350,10 @@ impl Supervision {
     /// Stop this vault's service; a failure is logged, and a relaunch it lets through is
     /// reported by the caller.
     fn stop_service(&self, supervised: bool) {
-        if supervised {
-            if let Err(err) = self.manager.stop() {
+        if supervised
+            && let Err(err) = self.manager.stop() {
                 tracing::warn!(error = %err, "could not stop the daemon's OS service");
             }
-        }
     }
 
     /// The daemon status once a lock holder has written its pid (a daemon takes the lock,

@@ -1272,17 +1272,14 @@ fn should_prefer_fallback(
 }
 
 fn is_markdown_response(page: &Page, url: &Url) -> bool {
-    if let Some(headers) = page.headers.as_ref() {
-        if let Some(ct) = headers
+    if let Some(headers) = page.headers.as_ref()
+        && let Some(ct) = headers
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .map(str::to_ascii_lowercase)
-        {
-            if ct.contains("text/markdown") || ct.contains("text/x-markdown") {
+            && (ct.contains("text/markdown") || ct.contains("text/x-markdown")) {
                 return true;
             }
-        }
-    }
     let path_lower = url.path().to_ascii_lowercase();
     path_lower.ends_with(".md") || path_lower.ends_with(".markdown")
 }

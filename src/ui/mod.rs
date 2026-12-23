@@ -165,11 +165,10 @@ pub async fn run_ui_server(config: VaultConfig, port: Option<u16>, no_open: bool
     println!("citadel UI listening on {url}");
     tracing::info!(%url, "started local web UI server");
 
-    if !no_open {
-        if let Err(err) = open::that_detached(&url) {
+    if !no_open
+        && let Err(err) = open::that_detached(&url) {
             tracing::warn!(%url, error = %err, "failed to open browser automatically");
         }
-    }
 
     let cancel = CancellationToken::new();
     let signal_cancel = cancel.clone();

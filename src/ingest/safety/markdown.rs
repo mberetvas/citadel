@@ -202,14 +202,12 @@ fn sanitize_body(body: &str, policy: &SafetyPolicy, report: &mut SafetyReport) -
             Event::Start(Tag::CodeBlock(kind)) => {
                 let end = matching_end(&events, idx);
                 code_ranges.push(range.clone());
-                if !html.in_region() && container_depth == 0 && policy.repair_dangling_fences {
-                    if let CodeBlockKind::Fenced(_) = kind {
-                        if let Some(edit) = repair_fence(body, range) {
+                if !html.in_region() && container_depth == 0 && policy.repair_dangling_fences
+                    && let CodeBlockKind::Fenced(_) = kind
+                        && let Some(edit) = repair_fence(body, range) {
                             report.record(RuleId::MdFenceRepaired, &body[range.clone()]);
                             edits.push(edit);
                         }
-                    }
-                }
                 idx = end + 1;
                 continue;
             }

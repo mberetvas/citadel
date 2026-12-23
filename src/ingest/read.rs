@@ -412,11 +412,10 @@ pub fn find_source(config: &VaultConfig, key: &str) -> Result<SourceRecord> {
         config,
         || Err(not_found()),
         |conn| {
-            if let Ok(id) = key.parse::<i64>() {
-                if let Some(found) = select_one_source(conn, "id = ?1", id)? {
+            if let Ok(id) = key.parse::<i64>()
+                && let Some(found) = select_one_source(conn, "id = ?1", id)? {
                     return Ok(found);
                 }
-            }
             select_one_source(conn, "name = ?1", key)?.ok_or_else(not_found)
         },
     )

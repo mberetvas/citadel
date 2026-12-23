@@ -261,17 +261,15 @@ pub fn maybe_print_cli_update_notice(config: &VaultConfig) {
 
     let (status, refresh) = read_status_and_claim_refresh(config, current_unix_secs());
 
-    if status.update_available {
-        if let Some(latest) = status.latest_version {
+    if status.update_available
+        && let Some(latest) = status.latest_version {
             eprintln!("Update available: v{latest} -> run `citadel update`");
         }
-    }
 
-    if refresh {
-        if let Ok(exe) = std::env::current_exe() {
+    if refresh
+        && let Ok(exe) = std::env::current_exe() {
             spawn_detached_cli_refresh_with_url(&exe, &config.data_dir, &config.update_api_url);
         }
-    }
 }
 
 /// Current UTC Unix timestamp in seconds.

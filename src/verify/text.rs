@@ -643,11 +643,10 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
                     answer.line_break();
                     if tag.opens() {
                         html_quotes.push(answer.text.len());
-                    } else if tag.closes() {
-                        if let Some(start) = html_quotes.pop() {
+                    } else if tag.closes()
+                        && let Some(start) = html_quotes.pop() {
                             answer.add_quote(start..answer.text.len(), None);
                         }
-                    }
                 } else if tag.name == "br" {
                     answer.text.push('\n');
                 } else if tag.is_block() {

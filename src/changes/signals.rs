@@ -476,12 +476,11 @@ impl Document {
             if dropped[at] {
                 continue;
             }
-            if ch == '\\' && !literal[at] {
-                if let Some((_, next)) = chars.next_if(|(_, c)| c.is_ascii_punctuation()) {
+            if ch == '\\' && !literal[at]
+                && let Some((_, next)) = chars.next_if(|(_, c)| c.is_ascii_punctuation()) {
                     out.push(next);
                     continue;
                 }
-            }
             out.push(ch);
         }
         out

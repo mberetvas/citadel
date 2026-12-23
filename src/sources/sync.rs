@@ -221,11 +221,10 @@ fn finish(
     };
     match conn {
         Some(conn) => {
-            if let (Err(err), false) = (&result, run_closed) {
-                if let Err(record_err) = run.fail(&conn, &err.to_string()) {
+            if let (Err(err), false) = (&result, run_closed)
+                && let Err(record_err) = run.fail(&conn, &err.to_string()) {
                     tracing::warn!(source = %source.name, error = %record_err, "failed to record sync failure");
                 }
-            }
             sweep(source, &conn, &guard);
             if let Err(err) = guard.release(&conn) {
                 tracing::warn!(source = %source.name, error = %err, "failed to release sync claim");

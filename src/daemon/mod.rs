@@ -629,11 +629,10 @@ fn canonicalize_event_path(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        if let Ok(canon_parent) = fs::canonicalize(parent) {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent) {
             return canon_parent.join(name);
         }
-    }
     path.to_path_buf()
 }
 
