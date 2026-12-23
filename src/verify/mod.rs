@@ -1735,6 +1735,16 @@ mod tests {
                 "The port is always fixed",
                 true,
             ),
+            (
+                "<div>\n<Code />\nThe **port** is always <code>fixed</code>\n</div>",
+                "The port is always fixed",
+                true,
+            ),
+            (
+                "<div><code>\nThe **port** is always\n\nfixed</code></div>",
+                "The port is always fixed",
+                true,
+            ),
             // One that is closed holds text: also a backtick, or a backslash at its end.
             (
                 "<div><pre>\n# a **b** &lt;c&gt;\n- [d](e) <i>f</i>\n</pre></div>",
@@ -1805,6 +1815,11 @@ mod tests {
             ("<table><tr><td>the area a*b in feet</td><td>c*d</td></tr></table>", "the area ab in feet", false),
             // A link whose definition stands elsewhere on the Page.
             ("<Note>\nRead [the **full** guide][g] before you go\n</Note>\n\n[g]: https://e.example/g", "Read the full guide before you go", true),
+            (
+                "<Note>\nUse a[port][fixed] in **the** code\n</Note>",
+                "Use a[port][fixed] in the code",
+                true,
+            ),
             // A tag after a list marker starts no block that is left unread.
             ("<ul>\n- <p>The **port** is always fixed</p>\n</ul>", "The port is always fixed", true),
         ]);

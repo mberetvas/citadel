@@ -728,6 +728,7 @@ mod tests {
     fn unbalanced_marks_quote_nothing() {
         assert!(quotes("an \"open quote only").is_empty());
         assert!(quotes("a “mixed quote\" pair").is_empty());
+        assert!(quotes("a ‘single quote’, a 'straight one' and «another»").is_empty());
         assert!(quotes("\"one paragraph\n\nanother\" paragraph").is_empty());
         assert_eq!(
             quotes("a 12\" screen is \"very wide indeed\""),
@@ -917,6 +918,8 @@ mod tests {
             quotes("<blockquote>\nthe words said here\n\u{2014} Jane\n</blockquote>"),
             ["the words said here"]
         );
+        let found = extract_quotes("<p>it says \"the words said here\"</p>");
+        assert_eq!(found[0].source, None);
         let found = extract_quotes("> the words said here\n> \u{2014} Jane\n>\n");
         assert_eq!(found[0].source.as_deref(), Some("the words said here"));
     }
