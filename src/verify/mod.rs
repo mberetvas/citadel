@@ -90,11 +90,11 @@ pub fn verify(
             report.summary.skipped += 1;
         } else {
             quotes.push(Search {
-                fragments: fragments(&text),
+                words: Wanted::of(&text),
                 // A source that lost words would match too easily.
-                source_fragments: source
+                source_words: source
                     .filter(|source| words_of(source) >= words)
-                    .map(|source| fragments(&source)),
+                    .map(|source| Wanted::of(&source)),
                 text,
                 active: None,
                 inactive: None,
@@ -297,11 +297,11 @@ impl<'a> Readings<'a> {
 /// A quote being looked for.
 struct Search {
     text: String,
-    /// The quote's words, one list for each part between ellipses.
-    fragments: Vec<Vec<String>>,
+    /// The quote's words.
+    words: Wanted,
     /// The quote's Markdown: syntax that needs the rest of its Page (a footnote mark, a
     /// table row without its header) reads the same only as written.
-    source_fragments: Option<Vec<Vec<String>>>,
+    source_words: Option<Wanted>,
     active: Option<Found>,
     inactive: Option<Found>,
     removed: Option<Found>,
@@ -309,11 +309,11 @@ struct Search {
 
 impl Search {
     fn found_in(&self, stored: &Readings<'_>) -> bool {
-        contains(&stored.plain, &self.fragments)
+        self.words.is_in(&stored.plain)
             || self
-                .source_fragments
+                .source_words
                 .as_ref()
-                .is_some_and(|fragments| contains(&stored.source, fragments))
+                .is_some_and(|wanted| wanted.is_in(&stored.source))
     }
 
     fn unstored(&self) -> bool {
@@ -355,27 +355,57 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The quote's words, split at `...`, `…`, `[...]` and `[…]`, less the words at the ends of
-/// each part that are only punctuation or a free-standing `-`.
-fn fragments(quote: &str) -> Vec<Vec<String>> {
+/// What to look for: the quote's parts between ellipses (`...`, `…`, `[...]`, `[…]`), or
+/// the whole quote, for a Page that has those dots itself.
+struct Wanted {
+    parts: Vec<Vec<String>>,
+    whole: Vec<String>,
+}
+
+impl Wanted {
+    fn of(quote: &str) -> Self {
+        let parts = quote
+            .replace("[...]", "...")
+            .replace("[…]", "...")
+            .replace('…', "...")
+            .split("...")
+            .filter_map(trimmed_words)
+            .collect();
+        Self {
+            parts,
+            whole: trimmed_words(quote).unwrap_or_default(),
+        }
+    }
+
+    /// Whether `page` has the parts in order, or the whole.
+    fn is_in(&self, page: &[String]) -> bool {
+        let mut from = 0;
+        let in_order = !self.parts.is_empty()
+            && self.parts.iter().all(|part| match find(page, part, from) {
+                Some(end) => {
+                    from = end;
+                    true
+                }
+                None => false,
+            });
+        in_order || find(page, &self.whole, 0).is_some()
+    }
+}
+
+/// The words of `text` less those at its ends that are only punctuation or a free-standing
+/// `-`; `None` when nothing is left.
+fn trimmed_words(text: &str) -> Option<Vec<String>> {
     let droppable = |word: &String| matches!(word.trim_matches(is_punctuation), "" | "-");
-    quote
-        .replace("[...]", "...")
-        .replace("[…]", "...")
-        .replace('…', "...")
-        .split("...")
-        .filter_map(|part| {
-            let words = words(part);
-            let first = words.iter().position(|word| !droppable(word))?;
-            let last = words.iter().rposition(|word| !droppable(word))?;
-            Some(words[first..=last].to_vec())
-        })
-        .collect()
+    let words = words(text);
+    let first = words.iter().position(|word| !droppable(word))?;
+    let last = words.iter().rposition(|word| !droppable(word))?;
+    Some(words[first..=last].to_vec())
 }
 
 /// How many words the quote holds: those with a letter or a digit.
 fn words_of(quote: &str) -> usize {
-    fragments(quote)
+    Wanted::of(quote)
+        .parts
         .iter()
         .flatten()
         .filter(|word| word.chars().any(char::is_alphanumeric))
@@ -495,21 +525,6 @@ fn same_at_end(quote: &[&str; 2], page: &str, front: bool, back: bool) -> bool {
     quote
         .iter()
         .any(|form| !form.is_empty() && page.contains(form))
-}
-
-/// Whether every fragment occurs in `page`, in order.
-fn contains(page: &[String], fragments: &[Vec<String>]) -> bool {
-    let mut from = 0;
-    !fragments.is_empty()
-        && fragments
-            .iter()
-            .all(|fragment| match find(page, fragment, from) {
-                Some(end) => {
-                    from = end;
-                    true
-                }
-                None => false,
-            })
 }
 
 /// Where the first run of words equal to `quote`, at or after word `from`, ends. Its inner
@@ -1482,5 +1497,19 @@ mod tests {
             found += usize::from(expected.is_some());
         }
         assert!((2_000..18_000).contains(&found), "{found}");
+    }
+
+    #[test]
+    fn a_quote_copied_with_an_ellipsis_the_page_has_is_found() {
+        let (_dir, config) = vault(&[(
+            "alpha",
+            "u",
+            "active",
+            "We wait...then retry x in 0...5 twice.",
+        )]);
+        for quote in ["We wait...then retry x", "retry x in 0...5 twice"] {
+            assert_eq!(one(&config, quote), Verdict::Verified, "{quote}");
+        }
+        assert_eq!(one(&config, "We wait then retry x"), Verdict::Missing);
     }
 }
