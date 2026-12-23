@@ -47,8 +47,8 @@ pub struct Change {
     pub page_status: String,
     pub changed_at: String,
     pub rank: Rank,
-    /// Lines the recorded diff adds and removes: lower bounds when it is cut, `None` when
-    /// it was omitted or does not fit the content.
+    /// Lines the recorded diff adds and removes: of its stored part alone when it is cut,
+    /// `None` when it was omitted or does not fit the content.
     pub lines_added: Option<usize>,
     pub lines_removed: Option<usize>,
     pub diff: DiffState,
@@ -91,7 +91,11 @@ pub fn report(config: &VaultConfig, query: &ChangesQuery) -> Result<Report> {
     while let Some((batch, upto)) = read_vault(
         config,
         || Ok(None),
-        |conn| load_batch(conn, after, since, names.as_deref(), BATCH),
+        |conn| {
+            #[cfg(test)]
+            let _read = TimedRead::start();
+            load_batch(conn, after, since, names.as_deref(), BATCH)
+        },
     )? {
         after = upto;
         for row in batch {
@@ -115,6 +119,29 @@ pub fn report(config: &VaultConfig, query: &ChangesQuery) -> Result<Report> {
 thread_local! {
     /// The most changes a report has held at once on this thread.
     static LARGEST_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Timed reads started, and whether one is running.
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static READING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks a timed read as running for as long as it lives.
+#[cfg(test)]
+struct TimedRead;
+
+#[cfg(test)]
+impl TimedRead {
+    fn start() -> Self {
+        READS.set(READS.get() + 1);
+        READING.set(true);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TimedRead {
+    fn drop(&mut self) {
+        READING.set(false);
+    }
 }
 
 /// Sort by rank and drop what is past `limit`; returns how many were dropped.
@@ -195,6 +222,8 @@ fn load_batch(
 }
 
 fn judge(row: Row) -> Change {
+    #[cfg(test)]
+    assert!(!READING.get(), "analysis runs outside the timed read");
     let analysis = analyze(&row.diff, &row.content);
     let counted = matches!(analysis.diff, DiffState::Complete | DiffState::Truncated);
     Change {
@@ -627,6 +656,24 @@ mod tests {
         report(&vault.config, &ChangesQuery { limit: 3, ..all() }).unwrap();
 
         assert_eq!(LARGEST_HELD.get(), 3 + BATCH);
+    }
+
+    #[tokio::test]
+    async fn each_batch_has_its_own_read_and_is_judged_outside_it() {
+        let vault = Vault::new();
+        let names: Vec<String> = (0..2 * BATCH + 1).map(|i| format!("p{i:03}.md")).collect();
+        let pages: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), PLAIN.0, PLAIN.1))
+            .collect();
+        vault.source("docs", &pages).await;
+        READS.set(0);
+
+        // `judge` asserts that no read is running.
+        report(&vault.config, &all()).unwrap();
+
+        // Three batches, and the read that finds no more.
+        assert_eq!(READS.get(), 4);
     }
 
     #[tokio::test]

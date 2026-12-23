@@ -57,7 +57,9 @@ fn write_text<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
         }
         let gap = match change.diff {
             DiffState::Complete => None,
-            DiffState::Truncated => Some("diff cut at 64 KB, counts and signals may be incomplete"),
+            DiffState::Truncated => {
+                Some("diff cut at 64 KB, counts and signals cover only that part")
+            }
             DiffState::Omitted => Some("diff omitted by a safety policy change, may miss signals"),
             DiffState::Unmatched => Some("diff does not match the stored page, may miss signals"),
         };
@@ -159,7 +161,7 @@ mod tests {
             "  removed heading: c | d (+3 more)\n".into(),
             "  deprecation: e | f (+1 more)\n".into(),
             head("routine"),
-            "  diff cut at 64 KB, counts and signals may be incomplete\n".into(),
+            "  diff cut at 64 KB, counts and signals cover only that part\n".into(),
             at("likely breaking", ""),
             "  diff omitted by a safety policy change, may miss signals\n".into(),
             at("likely breaking", ""),

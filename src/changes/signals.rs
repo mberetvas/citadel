@@ -156,22 +156,9 @@ pub(crate) fn analyze(diff: &str, current: &str) -> Analysis {
         })
         .collect::<BTreeMap<_, _>>();
 
-    // A cut diff may end inside a change, and a line it has not reached may add the last
-    // line of the previous version back: that removal is not counted, so the count stays a
-    // lower bound.
-    let open = truncated
-        && hunks.last().is_some_and(|hunk| {
-            let mut tail = hunk
-                .lines
-                .iter()
-                .rev()
-                .take_while(|(t, _)| *t != Tag::Context);
-            tail.any(|(t, _)| *t == Tag::Removed)
-        });
-
     Analysis {
         lines_added: tagged(Tag::Added).count(),
-        lines_removed: tagged(Tag::Removed).count() - usize::from(open),
+        lines_removed: tagged(Tag::Removed).count(),
         diff: state,
         signals: [
             signal(
@@ -1514,8 +1501,7 @@ mod tests {
         let diff = format!("@@ -1,2 +1 @@\n-# Whole\n-## Half a head{DIFF_TRUNCATION_SUFFIX}");
         let out = read(&diff, "x");
         assert_eq!(evidence(&out, SignalKind::RemovedHeading), ["Whole"]);
-        // The whole line is not counted either: the cut change is still open.
-        assert_eq!(out.lines_removed, 0);
+        assert_eq!(out.lines_removed, 1);
     }
 
     #[test]
@@ -2119,16 +2105,13 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_diff_counts_no_line_the_cut_may_take_back() {
-        let count = |body: &str| {
-            let out = read(&format!("{body}{DIFF_TRUNCATION_SUFFIX}"), "x\nb\nc");
-            (out.lines_added, out.lines_removed)
-        };
-        // The line after the cut may add `b` back.
-        assert_eq!(count("@@ -1,2 +1,3 @@\n x\n-b\n+ha"), (0, 0));
-        assert_eq!(count("@@ -1,3 +1,1 @@\n x\n-a\n-b\n"), (0, 1));
-        // Context after the removal closes the change.
-        assert_eq!(count("@@ -1,3 +1,2 @@\n-a\n x\n+n\n+ha"), (1, 1));
+    fn a_cut_diff_counts_its_stored_part_by_the_rule_of_a_whole_one() {
+        let old = "</div>\n</div>";
+        let new = format!("text\n</div>\n{}\n</div>\ntext", "x".repeat(70_000));
+        let out = analyze(old, &new);
+        assert_eq!(out.diff, DiffState::Truncated);
+        // The stored part removes both lines and adds `text` and one of them back.
+        assert_eq!((out.lines_added, out.lines_removed), (1, 1));
     }
 
     #[test]
