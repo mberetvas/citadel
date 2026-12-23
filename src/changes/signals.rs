@@ -2031,7 +2031,7 @@ mod tests {
         let started = std::time::Instant::now();
         // Each one found at its first chance.
         let found: BTreeSet<String> = (1..=2000).map(|n| format!("a{}", "/a".repeat(n))).collect();
-        assert_eq!(unnamed(found, &"a/".repeat(500_000)), BTreeSet::new());
+        assert_eq!(unnamed(found, &"a/".repeat(4_000_000)), BTreeSet::new());
         // None ever found: each starts inside a word, wherever it ends.
         let lost: BTreeSet<String> = (1..=2000)
             .map(|n| format!("a{}", "/aa".repeat(n)))
