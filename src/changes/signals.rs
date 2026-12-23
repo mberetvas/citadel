@@ -2,11 +2,12 @@
 //! rebuilt from the stored diff, with its current content. A rule of thumb, so the word
 //! everywhere is "likely".
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
 use pulldown_cmark::{Event, Options, Parser, Tag as MdTag, TagEnd};
 use serde::Serialize;
+use similar::{capture_diff_slices, Algorithm, ChangeTag};
 
 use crate::ingest::normalize::{
     append_heading_text, split_yaml_frontmatter, DIFF_TRUNCATION_SUFFIX,
@@ -134,10 +135,15 @@ pub(crate) fn analyze(diff: &str, current: &str) -> Analysis {
     let code = unnamed(old_names, &new.naming_text(current));
 
     let current_headings: HashSet<String> = new.headings.iter().map(|h| heading_key(h)).collect();
-    let headings: BTreeSet<String> = old_headings
-        .into_iter()
-        .filter(|h| !current_headings.contains(&heading_key(h)))
-        .collect();
+    // By key, so that a heading written two ways counts once; the first way is shown.
+    let mut gone = BTreeMap::new();
+    for heading in old_headings {
+        let key = heading_key(&heading);
+        if !current_headings.contains(&key) {
+            gone.entry(key).or_insert(heading);
+        }
+    }
+    let headings: BTreeSet<String> = gone.into_values().collect();
 
     let old_phrases: HashSet<&str> = removed_plain.iter().flat_map(|l| phrases_in(l)).collect();
     let deprecations: BTreeSet<String> = added
@@ -226,55 +232,44 @@ fn hunks(diff: &str) -> Vec<Hunk<'_>> {
         hunk.lines.push((tag, &line[1..]));
     }
     for hunk in &mut hunks {
+        // Context precedes every change but one on the first line, and there the header
+        // cannot be taken at its word: `similar` can put a leading removal one line down.
+        if hunk
+            .lines
+            .first()
+            .is_some_and(|(tag, _)| *tag != Tag::Context)
+        {
+            hunk.new_start = 0;
+        }
         hunk.lines = settle(&hunk.lines);
     }
     hunks
 }
 
-/// Turn a removed line that its block adds again at the same place into context. Stored
-/// content has no final newline, so appending a line rewrites the old last one.
+/// Match the two sides of a hunk again, on lines without their newline. Stored content has
+/// no final newline, so the diff rewrites a last line that another one now follows. The
+/// cost is at most that of the diff the Sync made to store the hunk.
 fn settle<'a>(lines: &[(Tag, &'a str)]) -> Vec<(Tag, &'a str)> {
-    let mut settled = Vec::with_capacity(lines.len());
-    for block in lines.chunk_by(|a, b| (a.0 == Tag::Context) == (b.0 == Tag::Context)) {
-        let side = |tag: Tag| -> Vec<&'a str> {
-            block
-                .iter()
-                .filter(|(t, _)| *t == tag)
-                .map(|(_, line)| *line)
-                .collect()
-        };
-        let (removed, added) = (side(Tag::Removed), side(Tag::Added));
-        if removed.is_empty() || added.is_empty() {
-            settled.extend_from_slice(block);
-            continue;
-        }
-        let same = |pair: &(&&str, &&str)| pair.0 == pair.1;
-        let head = removed.iter().zip(&added).take_while(same).count();
-        let tail = removed[head..]
+    let side = |without: Tag| -> Vec<&'a str> {
+        lines
             .iter()
-            .rev()
-            .zip(added[head..].iter().rev())
-            .take_while(same)
-            .count();
-        let tagged = |tag: Tag| move |&line: &&'a str| (tag, line);
-        settled.extend(removed[..head].iter().map(tagged(Tag::Context)));
-        settled.extend(
-            removed[head..removed.len() - tail]
-                .iter()
-                .map(tagged(Tag::Removed)),
-        );
-        settled.extend(
-            added[head..added.len() - tail]
-                .iter()
-                .map(tagged(Tag::Added)),
-        );
-        settled.extend(
-            removed[removed.len() - tail..]
-                .iter()
-                .map(tagged(Tag::Context)),
-        );
-    }
-    settled
+            .filter(|(tag, _)| *tag != without)
+            .map(|(_, line)| *line)
+            .collect()
+    };
+    let (old, new) = (side(Tag::Added), side(Tag::Removed));
+    capture_diff_slices(Algorithm::Myers, &old, &new)
+        .iter()
+        .flat_map(|op| op.iter_slices(&old, &new))
+        .flat_map(|(change, slice)| {
+            let tag = match change {
+                ChangeTag::Equal => Tag::Context,
+                ChangeTag::Delete => Tag::Removed,
+                ChangeTag::Insert => Tag::Added,
+            };
+            slice.iter().map(move |&line| (tag, line))
+        })
+        .collect()
 }
 
 /// The zero-based new-side line a `-a,b +c,d @@` header starts at. An empty range names
@@ -390,9 +385,16 @@ impl Document {
                 Event::Start(MdTag::Emphasis) => doc.mark(range, 1),
                 Event::Start(MdTag::Strong) => doc.mark(range, 2),
                 Event::Code(text) => {
+                    // A wrapped span's text has spaces for its line breaks: take each
+                    // line's part from the source instead.
+                    let source = &content[range.clone()];
+                    if source.contains('\n') {
+                        doc.add_plain(line, source.trim_matches('`'));
+                    } else {
+                        doc.plain[line].push_str(text);
+                    }
                     doc.code.push(range);
                     collect_names(text, true, &mut doc.names);
-                    doc.plain[line].push_str(text);
                 }
                 Event::Text(text) => {
                     if let Some(buf) = block.as_mut() {
@@ -519,14 +521,17 @@ const SEPARATING: &[&str] = &[
     "ul",
 ];
 
-/// The text of raw HTML: comments and tags removed, their line breaks kept, and a space
-/// where a tag separates words. What is not closed is text. One pass.
+/// The text of raw HTML, read best effort: comments, tags and what `<style>` and `<script>`
+/// hold are removed, their line breaks kept; a tag that separates words leaves a space;
+/// only `&nbsp;` and `&amp;` are decoded. What is not closed is text. One pass.
 fn strip_markup(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(at) = rest.find('<') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
+    let mut at = 0;
+    while let Some(found) = html[at..].find('<') {
+        out.push_str(&html[at..at + found]);
+        at += found;
+        let rest = &html[at..];
         let comment = rest.strip_prefix("<!--");
         let markup = match comment {
             Some(inside) => inside
@@ -537,20 +542,28 @@ fn strip_markup(html: &str) -> String {
         };
         match markup {
             Ok(len) => {
-                if separates(&rest[..len]) {
+                let name = tag_name(&rest[..len]);
+                if SEPARATING.contains(&name.as_str()) {
                     out.push(' ');
                 }
-                out.extend(rest[..len].matches('\n'));
-                rest = &rest[len..];
+                let mut skipped = len;
+                if !rest.starts_with("</") && matches!(name.as_str(), "style" | "script") {
+                    skipped = lower[at + len..]
+                        .find(&format!("</{name}"))
+                        .map_or(rest.len(), |end| len + end);
+                }
+                out.extend(rest[..skipped].matches('\n'));
+                at += skipped;
             }
             Err(text) => {
                 out.push_str(&rest[..text]);
-                rest = &rest[text..];
+                at += text;
             }
         }
     }
-    out.push_str(rest);
-    out
+    out.push_str(&html[at..]);
+    // `&amp;` last, so that `&amp;nbsp;` stays the text `&nbsp;`.
+    out.replace("&nbsp;", " ").replace("&amp;", "&")
 }
 
 /// The length of the tag `html` starts with, or else how much of it is text.
@@ -580,17 +593,18 @@ fn tag_len(html: &str) -> std::result::Result<usize, usize> {
     Err(html.len())
 }
 
-fn separates(tag: &str) -> bool {
-    let name: String = tag
-        .trim_start_matches(['<', '/'])
+/// The element a tag is for, lower case; empty for `<!…>`.
+fn tag_name(tag: &str) -> String {
+    tag.trim_start_matches(['<', '/'])
         .chars()
         .take_while(char::is_ascii_alphanumeric)
-        .collect();
-    SEPARATING.contains(&name.to_ascii_lowercase().as_str())
+        .collect::<String>()
+        .to_ascii_lowercase()
 }
 
+/// What a name is made of, both where it is taken from and where it is looked for.
 fn is_name_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '$')
+    joins(ch) || matches!(ch, '_' | '-' | '.' | ':' | '/' | '$')
 }
 
 /// Sentence punctuation that ends a name.
@@ -758,20 +772,63 @@ fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-/// Han, kana, Hangul and Thai: written without spaces, so a letter next to a name is
-/// another word and not part of it.
+/// The letters and digits of the scripts written without spaces: Han, Hiragana, Katakana,
+/// Hangul and Thai. From Unicode 17.0.0 `Scripts.txt`, with the characters that
+/// `ScriptExtensions.txt` gives to these scripts only; ranges without a letter or digit
+/// are left out.
+const UNSPACED: &[(char, char)] = &[
+    ('\u{0E01}', '\u{0E3A}'),
+    ('\u{0E40}', '\u{0E5B}'),
+    ('\u{1100}', '\u{11FF}'),
+    ('\u{3005}', '\u{3007}'),
+    ('\u{3021}', '\u{3029}'),
+    ('\u{3031}', '\u{3035}'),
+    ('\u{3038}', '\u{303F}'),
+    ('\u{3041}', '\u{3096}'),
+    ('\u{3099}', '\u{30FA}'),
+    ('\u{30FC}', '\u{30FF}'),
+    ('\u{3131}', '\u{318E}'),
+    ('\u{3190}', '\u{319F}'),
+    ('\u{31F0}', '\u{321E}'),
+    ('\u{3220}', '\u{3247}'),
+    ('\u{3280}', '\u{32B0}'),
+    ('\u{3400}', '\u{4DBF}'),
+    ('\u{4E00}', '\u{9FFF}'),
+    ('\u{A960}', '\u{A97C}'),
+    ('\u{AC00}', '\u{D7A3}'),
+    ('\u{D7B0}', '\u{D7C6}'),
+    ('\u{D7CB}', '\u{D7FB}'),
+    ('\u{F900}', '\u{FA6D}'),
+    ('\u{FA70}', '\u{FAD9}'),
+    ('\u{FF66}', '\u{FFBE}'),
+    ('\u{FFC2}', '\u{FFC7}'),
+    ('\u{FFCA}', '\u{FFCF}'),
+    ('\u{FFD2}', '\u{FFD7}'),
+    ('\u{FFDA}', '\u{FFDC}'),
+    ('\u{16FE2}', '\u{16FE3}'),
+    ('\u{1AFF0}', '\u{1AFF3}'),
+    ('\u{1AFF5}', '\u{1AFFB}'),
+    ('\u{1AFFD}', '\u{1AFFE}'),
+    ('\u{1B000}', '\u{1B122}'),
+    ('\u{1B132}', '\u{1B132}'),
+    ('\u{1B150}', '\u{1B152}'),
+    ('\u{1B155}', '\u{1B155}'),
+    ('\u{1B164}', '\u{1B167}'),
+    ('\u{1D360}', '\u{1D371}'),
+    ('\u{20000}', '\u{2A6DF}'),
+    ('\u{2A700}', '\u{2B81D}'),
+    ('\u{2B820}', '\u{2CEAD}'),
+    ('\u{2CEB0}', '\u{2EBE0}'),
+    ('\u{2EBF0}', '\u{2EE5D}'),
+    ('\u{2F800}', '\u{2FA1D}'),
+    ('\u{30000}', '\u{3134A}'),
+    ('\u{31350}', '\u{33479}'),
+];
+
 fn is_unspaced(ch: char) -> bool {
-    matches!(ch,
-        '\u{0E00}'..='\u{0E7F}'
-        | '\u{1100}'..='\u{11FF}'
-        | '\u{3040}'..='\u{30FF}'
-        | '\u{3130}'..='\u{318F}'
-        | '\u{3400}'..='\u{4DBF}'
-        | '\u{4E00}'..='\u{9FFF}'
-        | '\u{AC00}'..='\u{D7AF}'
-        | '\u{F900}'..='\u{FAFF}'
-        | '\u{FF66}'..='\u{FF9F}'
-        | '\u{20000}'..='\u{3FFFF}')
+    UNSPACED
+        .iter()
+        .any(|&(first, last)| (first..=last).contains(&ch))
 }
 
 /// A letter or digit that makes one name with what it touches.
@@ -1517,5 +1574,191 @@ mod tests {
         let diff = "@@ -1,4 +1 @@\n-   # Three\n-\t# Tab\n-- # Item\n-> # Quote\n+x\n";
         let out = read(diff, "y");
         assert_eq!(evidence(&out, SignalKind::RemovedHeading), ["Three"]);
+    }
+
+    #[test]
+    fn equal_lines_of_a_changed_block_are_matched_in_order() {
+        let out = analyze(
+            "a\nb\nOld API is deprecated.",
+            "a\nX\nOld API is deprecated.\nNew one is deprecated too.",
+        );
+        assert_eq!((out.lines_added, out.lines_removed), (2, 1));
+        assert_eq!(
+            evidence(&out, SignalKind::Deprecation),
+            ["New one is deprecated too."]
+        );
+        let out = analyze("a\nb\nkeep\ngone", "a\nX\nkeep");
+        assert_eq!((out.lines_added, out.lines_removed), (1, 2));
+        assert_eq!(out.diff, DiffState::Complete);
+    }
+
+    /// Whatever the missing final newline does to the stored diff, the counts are those of
+    /// a diff of the two texts with one on both sides.
+    #[test]
+    fn line_counts_ignore_the_missing_final_newline() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below) as usize
+        };
+        const LINES: [&str; 6] = ["a", "b", "keep", "gone", "", "x y"];
+        for _ in 0..3000 {
+            let old: Vec<&str> = (0..random(24)).map(|_| LINES[random(6)]).collect();
+            let mut new = old.clone();
+            for _ in 0..=random(4) {
+                let at = random(new.len() as u64 + 1);
+                match random(3) {
+                    0 => new.insert(at, LINES[random(6)]),
+                    1 if at < new.len() => drop(new.remove(at)),
+                    _ if at < new.len() => new[at] = LINES[random(6)],
+                    _ => new.push(LINES[random(6)]),
+                }
+            }
+            // Stored content has neither a trailing blank line nor a final newline.
+            let stored = |lines: &[&str]| lines.join("\n").trim_end().to_string();
+            let (old, new) = (stored(&old), stored(&new));
+            let terminated = |text: &str| {
+                text.lines()
+                    .map(|line| format!("{line}\n"))
+                    .collect::<String>()
+            };
+            let (before, after) = (terminated(&old), terminated(&new));
+            let ideal = similar::TextDiff::from_lines(&before, &after);
+            let count = |tag| ideal.iter_all_changes().filter(|c| c.tag() == tag).count();
+
+            let out = analyze(&old, &new);
+
+            assert_eq!(out.diff, DiffState::Complete, "{old:?} {new:?}");
+            assert_eq!(
+                (out.lines_added, out.lines_removed),
+                (
+                    count(similar::ChangeTag::Insert),
+                    count(similar::ChangeTag::Delete)
+                ),
+                "{old:?} {new:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_largest_stored_block_is_matched_quickly() {
+        let side = |tag: &str| (0..5000).map(|i| format!("{tag}{i}\n")).collect::<String>();
+        let diff = format!(
+            "@@ -1,5000 +1,5000 @@\n{}{}",
+            side("-o").replace("\no", "\n-o"),
+            side("+n").replace("\nn", "\n+n")
+        );
+        let started = std::time::Instant::now();
+        let out = read(&diff, side("n").trim_end());
+        assert_eq!((out.lines_added, out.lines_removed), (5000, 5000));
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_wrapped_code_span_keeps_each_part_on_its_line() {
+        let old = "see `run\n";
+        let new = "see `run\nthe deprecated` flag\n";
+        assert_eq!(deprecations(old, new), ["the deprecated` flag"]);
+        let quoted = "> a `b\n> sunset` c\n";
+        assert_eq!(deprecations("> a `b\n", quoted), ["> sunset` c"]);
+    }
+
+    #[test]
+    fn unspaced_letters_are_never_part_of_a_candidate() {
+        assert_eq!(code("`设置max_pages`\n", "修改max_pages\n"), NONE);
+        assert_eq!(code("```\n设置max_pages\n```\n", "x\n"), ["max_pages"]);
+        assert_eq!(code("`配置项`\n", "x\n"), NONE);
+    }
+
+    #[test]
+    fn every_range_of_the_unspaced_scripts_is_known() {
+        // One letter or digit of each range in the table.
+        for ch in "\u{0E01}\u{0E40}\u{1100}\u{3005}\u{3021}\u{3031}\u{3038}\u{3041}\u{309D}\u{30FC}\u{3131}\u{3192}\u{31F0}\u{3220}\u{3280}\u{3400}\u{4E00}\u{A960}\u{AC00}\u{D7B0}\u{D7CB}\u{F900}\u{FA70}\u{FF66}\u{FFC2}\u{FFCA}\u{FFD2}\u{FFDA}\u{16FE3}\u{1AFF0}\u{1AFF5}\u{1AFFD}\u{1B000}\u{1B132}\u{1B150}\u{1B155}\u{1B164}\u{1D360}\u{20000}\u{2A700}\u{2B820}\u{2CEB0}\u{2EBF0}\u{2F800}\u{30000}\u{31350}".chars() {
+            let new = format!("{ch}max_pages{ch}\n");
+            assert_eq!(code("`max_pages`\n", &new), NONE, "{ch:?}");
+        }
+        // Katakana's prolonged sound mark, the iteration mark and ideographic zero.
+        for ch in ['\u{30FC}', '\u{FF70}', '\u{3005}', '\u{3007}'] {
+            assert_eq!(
+                code("`max_pages`\n", &format!("{ch}max_pages\n")),
+                NONE,
+                "{ch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn headings_that_differ_only_in_case_or_spacing_are_one() {
+        let out = analyze("# Foo bar\n\nx\n\n## foo  Bar\n", "x\n");
+        let signal = &out.signals[0];
+        assert_eq!(
+            (signal.total, &signal.evidence[..]),
+            (1, &["Foo bar".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn html_blocks_are_read_best_effort() {
+        for new in [
+            "<style>\n.deprecated { }\n</style>\n",
+            "<SCRIPT type=\"a>b\">\nvar deprecated;\n</Script>\n",
+            "<script>\nvar a = '<b>';\n// deprecated\n</script>\n",
+            "<script>\ndeprecated\n",
+            "<div>was&#32;removed</div>\n",
+        ] {
+            assert_eq!(deprecations("x\n", new), NONE, "{new:?}");
+        }
+        for new in [
+            "<div>was&nbsp;removed</div>\n",
+            "<script>\nx\n</script> deprecated\n",
+            "<styles>deprecated</styles>\n",
+        ] {
+            assert_eq!(deprecations("x\n", new).len(), 1, "{new:?}");
+        }
+        for (html, text) in [
+            ("a&amp;b&nbsp;c&lt;", "a&b c&lt;"),
+            ("&amp;nbsp;", "&nbsp;"),
+            ("<style>\nx\n</style>y", "\n\ny"),
+            ("a</script>b", "ab"),
+        ] {
+            assert_eq!(strip_markup(html), text, "{html:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_on_the_first_line_is_placed_there_whatever_the_header_says() {
+        let old = "x\na\na\ngone\na\na\nb";
+        let new = "a\na\na\nkeep\ngone\na\na\nb";
+        assert_eq!(analyze(old, new).diff, DiffState::Complete);
+        let out = read("@@ -1,2 +2,1 @@\n-gone\n kept\n", "kept");
+        assert_eq!(out.diff, DiffState::Complete);
+    }
+
+    #[test]
+    fn a_digit_joins_a_name_like_a_letter() {
+        let old = "Read `conf.toml`.\n";
+        for new in ["2conf.toml\n", "conf.toml.2\n", "2-conf.toml\n"] {
+            assert_eq!(code(old, new), ["conf.toml"], "{new}");
+        }
+        assert_eq!(
+            deprecations("x\n", "2deprecated deprecated2 _sunset_x\n"),
+            NONE
+        );
+    }
+
+    #[test]
+    fn dashes_further_down_are_no_frontmatter() {
+        let old = "x\n\n---\ntitle: a\n# Gone\n---\n";
+        assert_eq!(headings(old, "x\n"), ["Gone"]);
+    }
+
+    #[test]
+    fn a_cut_or_unfitting_diff_reads_no_setext_heading() {
+        let diff = unified_diff("Title\n===\n\ny\n", "y\n");
+        let out = super::analyze(&diff, "Other.\n");
+        assert_eq!(out.diff, DiffState::Unmatched);
+        assert_eq!(evidence(&out, SignalKind::RemovedHeading), NONE);
     }
 }

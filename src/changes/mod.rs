@@ -509,6 +509,9 @@ mod tests {
         assert_eq!(report.summary.routine, 1);
         let states: Vec<_> = report.changes.iter().map(|c| c.diff).collect();
         assert_eq!(states, [DiffState::Unmatched, DiffState::Omitted]);
+        // An incomplete diff is ranked by what it does show.
+        let ranks: Vec<_> = report.changes.iter().map(|c| c.rank).collect();
+        assert_eq!(ranks, [Rank::LikelyBreaking, Rank::Routine]);
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["changes"][0]["diff"], "unmatched");
         assert_eq!(json["changes"][1]["diff"], "omitted");
