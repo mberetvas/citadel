@@ -55,8 +55,8 @@ pub(crate) enum Extent {
 
 pub(crate) struct StoredDiff<'a> {
     extent: Extent,
-    /// The diff without the cut marker; of a cut one, the last line can be half a line.
-    kept: &'a str,
+    /// The diff's complete lines: without the cut marker and the line it cut in half.
+    lines: &'a str,
     hunks: Vec<Hunk<'a>>,
 }
 
@@ -89,14 +89,14 @@ impl<'a> StoredDiff<'a> {
             (Extent::Whole, diff)
         };
         // The cap cuts mid-line, and half a line says something the Page never said.
-        let complete = match extent {
+        let lines = match extent {
             Extent::Cut => kept.rsplit_once('\n').map_or("", |(whole, _)| whole),
             _ => kept,
         };
         Self {
             extent,
-            kept,
-            hunks: hunks(complete),
+            lines,
+            hunks: hunks(lines),
         }
     }
 
@@ -119,7 +119,7 @@ impl<'a> StoredDiff<'a> {
                 .map(|(_, line)| *line)
                 .collect()
         };
-        let readable = self.kept.is_empty() || !hunks.is_empty();
+        let readable = self.lines.is_empty() || !hunks.is_empty();
         let previous = (self.extent == Extent::Whole && readable)
             .then(|| {
                 let current: Vec<&str> = current.lines().collect();
@@ -159,11 +159,11 @@ impl<'a> StoredDiff<'a> {
     }
 
     /// The `+` and `-` lines as written, less a line the diff repeats only because the
-    /// content ends there. Of a cut diff, what is left is read as if it ended there. Unlike
+    /// content ends there. Of a cut diff, the complete lines left are read as if it ended there. Unlike
     /// [`Self::against`], a moved line counts as one added and one removed everywhere else.
     pub fn line_counts(&self) -> (u64, u64) {
         let mut hunks: Vec<&str> = self
-            .kept
+            .lines
             .lines()
             .skip_while(|line| !line.starts_with("@@"))
             .collect();
@@ -426,6 +426,21 @@ mod tests {
         assert!(diff.ends_with(DIFF_TRUNCATION_SUFFIX));
         let (added, removed) = StoredDiff::parse(&diff).line_counts();
         assert!(added > 1000 && removed == 0, "{added} {removed}");
+    }
+
+    #[test]
+    fn the_line_a_cut_diff_ends_in_is_not_counted() {
+        let new: Vec<String> = (0..9000).map(|i| format!("line {i}")).collect();
+        let new = new.join("\n");
+        let diff = unified_diff("x", &new);
+        let kept = diff.strip_suffix(DIFF_TRUNCATION_SUFFIX).expect("cut");
+        let (whole, _half) = kept.rsplit_once('\n').expect("lines");
+        let whole_lines = whole.matches("\n+line").count();
+        let diff = StoredDiff::parse(&diff);
+        assert_eq!(diff.extent(), Extent::Cut);
+        assert_eq!(diff.line_counts(), (whole_lines as u64, 1));
+        // As `changes` counts it.
+        assert_eq!(diff.against(&new).added.len(), whole_lines);
     }
 
     #[test]
