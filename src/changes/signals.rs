@@ -2228,4 +2228,64 @@ mod tests {
         let old = "<h2>Old title</h2>\n\nUse <code>old_name</code>.\n\n<pre>\nold_name\n</pre>\n";
         assert!(analyze(old, "x\n").signals.is_empty());
     }
+
+    /// Distinct, sorted, counted before the cuts, and at most 10 of at most 120 characters:
+    /// for each kind on its own.
+    #[test]
+    fn every_kind_lists_its_evidence_by_the_same_rules() {
+        let as_code = |item: &str| format!("- `{item}`\n");
+        let as_heading = |item: &str| format!("# {item}\n\n");
+        let as_notice = |item: &str| format!("{item} sunset\n");
+        type Line<'a> = &'a dyn Fn(&str) -> String;
+        let kinds: [(SignalKind, Line, &str); 3] = [
+            (SignalKind::RemovedCode, &as_code, ""),
+            (SignalKind::RemovedHeading, &as_heading, ""),
+            (SignalKind::Deprecation, &as_notice, " sunset"),
+        ];
+        for (kind, line, end) in kinds {
+            let read = |items: &[String]| {
+                let page: String = items.iter().map(|item| line(item)).collect();
+                let out = if kind == SignalKind::Deprecation {
+                    analyze("x\n", &page)
+                } else {
+                    analyze(&page, "x\n")
+                };
+                assert_eq!(out.signals.len(), 1, "{kind:?}");
+                assert_eq!(out.signals[0].kind, kind);
+                (out.signals[0].total, out.signals[0].evidence.clone())
+            };
+            let item = |i: usize| format!("n_{i}");
+
+            // Twelve, last first, each of them twice.
+            let items: Vec<_> = (10..22).rev().flat_map(|i| [item(i), item(i)]).collect();
+            let first: Vec<_> = (10..20).map(|i| format!("n_{i}{end}")).collect();
+            assert_eq!(read(&items), (12, first), "{kind:?}");
+
+            // One item twice is one, and says so in the count too.
+            assert_eq!(read(&[item(1), item(1)]), (1, vec![format!("n_1{end}")]));
+
+            // Two that differ only past the cut are two, shown as one.
+            let long = |last: &str| format!("sunset_{}{last}", "a".repeat(200));
+            let (total, evidence) = match kind {
+                SignalKind::Deprecation => {
+                    let tail = |last: &str| format!("sunset {}{last}", "a".repeat(200));
+                    read(&[tail("b"), tail("c")])
+                }
+                _ => read(&[long("b"), long("c")]),
+            };
+            assert_eq!((total, evidence.len()), (2, 1), "{kind:?}");
+            assert_eq!(evidence[0].chars().count(), 120, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_deprecation_line_added_twice_counts_once() {
+        let out = analyze("x\n", "- It was removed.\n\ny\n\n  - It was removed.\n");
+        assert_eq!(out.lines_added, 5);
+        let signal = &out.signals[0];
+        assert_eq!(
+            (signal.total, &signal.evidence[..]),
+            (1, &["- It was removed.".to_string()][..])
+        );
+    }
 }

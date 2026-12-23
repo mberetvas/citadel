@@ -532,6 +532,66 @@ mod tests {
 
         assert_eq!(report.changes[0].diff, DiffState::Truncated);
         assert!(report.changes[0].lines_removed.unwrap() > 0);
+        assert!(report.changes[0].lines_added.is_some());
+        assert_eq!(
+            report.summary,
+            Summary {
+                routine: 1,
+                incomplete: 1,
+                ..Summary::default()
+            }
+        );
+    }
+
+    #[test]
+    fn every_state_rank_and_kind_has_its_name_in_json() {
+        let json = |value: serde_json::Result<serde_json::Value>| value.unwrap();
+        for (state, name) in [
+            (DiffState::Complete, "complete"),
+            (DiffState::Truncated, "truncated"),
+            (DiffState::Omitted, "omitted"),
+            (DiffState::Unmatched, "unmatched"),
+        ] {
+            assert_eq!(json(serde_json::to_value(state)), name);
+        }
+        for (rank, name) in [
+            (Rank::LikelyBreaking, "likely_breaking"),
+            (Rank::Routine, "routine"),
+        ] {
+            assert_eq!(json(serde_json::to_value(rank)), name);
+        }
+        for (kind, name) in [
+            (SignalKind::RemovedCode, "removed_code"),
+            (SignalKind::RemovedHeading, "removed_heading"),
+            (SignalKind::Deprecation, "deprecation"),
+        ] {
+            assert_eq!(json(serde_json::to_value(kind)), name);
+        }
+    }
+
+    #[tokio::test]
+    async fn any_one_kind_of_signal_makes_a_change_likely_breaking() {
+        let vault = Vault::new();
+        vault
+            .source(
+                "docs",
+                &[
+                    ("code.md", "`old_name`\n", "x\n"),
+                    ("heading.md", "# Old\n\nx\n", "x\n"),
+                    ("notice.md", "x\n", "sunset\n"),
+                    ("plain.md", PLAIN.0, PLAIN.1),
+                ],
+            )
+            .await;
+
+        let report = report(&vault.config, &all()).unwrap();
+
+        for change in &report.changes {
+            let breaking = change.uri != "plain.md";
+            assert_eq!(change.signals.len(), usize::from(breaking), "{change:?}");
+            assert_eq!(change.rank == Rank::LikelyBreaking, breaking, "{change:?}");
+        }
+        assert_eq!(report.summary.likely_breaking, 3);
     }
 
     #[tokio::test]
