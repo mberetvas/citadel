@@ -319,12 +319,11 @@ impl Document {
             line.push_str(raw);
         }
 
-        let options = Options::ENABLE_TABLES
-            | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES;
+        // Without these a table is one run of text and a footnote a link definition.
+        let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
         let mut heading: Option<String> = None;
         let mut block: Option<String> = None;
+        let mut in_tag = false;
         for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
             let range = range.start + body_start..range.end + body_start;
             let line = line_starts.partition_point(|&start| start <= range.start) - 1;
@@ -346,13 +345,6 @@ impl Document {
                 }
                 Event::Start(MdTag::Emphasis) => doc.mark(range, 1),
                 Event::Start(MdTag::Strong) => doc.mark(range, 2),
-                Event::Start(MdTag::Strikethrough) => {
-                    let len = content[range.clone()]
-                        .bytes()
-                        .take_while(|&b| b == b'~')
-                        .count();
-                    doc.mark(range, len);
-                }
                 // Cells would otherwise run into one word.
                 Event::Start(MdTag::TableCell) => doc.plain[line].push(' '),
                 Event::Code(text) => {
@@ -360,15 +352,23 @@ impl Document {
                     collect_names(text, true, &mut doc.names);
                     doc.plain[line].push_str(text);
                 }
-                Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                Event::Text(text) => {
                     if let Some(buf) = block.as_mut() {
                         buf.push_str(text);
                     }
-                    for (offset, part) in text.split('\n').enumerate() {
-                        if let Some(plain) = doc.plain.get_mut(line + offset) {
-                            plain.push_str(part);
-                        }
-                    }
+                    doc.add_plain(line, text);
+                }
+                // Tags are markup, not text; a tag may span lines, so it stays open.
+                Event::Html(html) => {
+                    let shown: String = html
+                        .chars()
+                        .filter(|&c| {
+                            let markup = in_tag || c == '<';
+                            in_tag = markup && c != '>';
+                            !markup || c == '\n'
+                        })
+                        .collect();
+                    doc.add_plain(line, &shown);
                 }
                 _ => {}
             }
@@ -377,6 +377,15 @@ impl Document {
             }
         }
         doc
+    }
+
+    /// Append text that starts on source line `line`.
+    fn add_plain(&mut self, line: usize, text: &str) {
+        for (offset, part) in text.split('\n').enumerate() {
+            if let Some(plain) = self.plain.get_mut(line + offset) {
+                plain.push_str(part);
+            }
+        }
     }
 
     fn mark(&mut self, range: Range<usize>, len: usize) {
@@ -968,5 +977,47 @@ mod tests {
         );
         assert_eq!(analyze("`a_name`\n", "").diff, DiffState::Complete);
         assert_eq!(analyze("", "new\n").diff, DiffState::Complete);
+    }
+
+    #[test]
+    fn markup_is_not_the_plain_text() {
+        for new in [
+            "a <span class=\"deprecated\">b</span>\n",
+            "<div class=\"deprecated\">\nok\n</div>\n",
+            "<div\n  data-x=\"deprecated\">\nok\n</div>\n",
+        ] {
+            assert_eq!(deprecations("x\n", new), NONE, "{new:?}");
+        }
+        for new in [
+            "<div>\ndeprecated\n</div>\n",
+            "<div>it was removed</div>\n",
+            "| a | b |\n|---|---|\n| x | sunset |\n",
+            "Note.[^n]\n\n[^n]: deprecated\n",
+        ] {
+            assert_eq!(deprecations("x\n", new).len(), 1, "{new:?}");
+        }
+    }
+
+    #[test]
+    fn a_longer_name_on_either_side_does_not_count() {
+        let old = "Read `conf.toml`.\n";
+        for new in ["xconf.toml\n", "conf.tomlx\n", "conf.toml.bak\n"] {
+            assert_eq!(code(old, new), ["conf.toml"], "{new}");
+        }
+    }
+
+    #[test]
+    fn nested_and_overlapping_names_are_all_found() {
+        let old = "`aa/bb/cc_d` `bb/cc_d` `cc_d` `qq/ab_long` `ab_c`\n";
+        assert_eq!(code(old, "aa/bb/cc_d qq/ab_c\n"), ["qq/ab_long"]);
+    }
+
+    #[test]
+    fn a_cut_or_unfitting_diff_still_compares_phrases() {
+        let diff = unified_diff("_Deprecated_ now.\n", "Deprecated since.\n");
+        let out = super::analyze(&diff, "Other.\n");
+        assert_eq!(out.diff, DiffState::Unmatched);
+        assert!(out.signals.is_empty());
+        assert_eq!(super::analyze("", "same\n").diff, DiffState::Complete);
     }
 }
