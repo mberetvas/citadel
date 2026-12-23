@@ -232,8 +232,8 @@ fn extract_urls(line: &str) -> Vec<&str> {
 pub(super) const NOT_IN_URLS: &str = "<>\"'`\\{}|^“”‘’«»…";
 
 /// How much of `rest` (what follows `://`) belongs to the URL: up to whitespace, a control
-/// character, one of [`NOT_IN_URLS`], or the first `)` or `]` it did not open. Cutting there, not only at the end, keeps
-/// the two URLs of a Markdown link `[url](url)` apart.
+/// character, one of [`NOT_IN_URLS`], or the first `)` or `]` it did not open. Cutting there,
+/// not only at the end, keeps the two URLs of a Markdown link `[url](url)` apart.
 fn url_length(rest: &str) -> usize {
     let (mut parens, mut brackets) = (0_usize, 0_usize);
     let end = rest.char_indices().find(|&(_, ch)| {
