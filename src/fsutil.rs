@@ -1,11 +1,16 @@
-//! Filesystem helpers shared by `skill`, `setup` and `update`.
+//! Filesystem helpers shared by `skill`, `setup`, `update` and `pack`.
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Result, VaultError};
 
 /// Most symlinks followed when resolving where a write lands (Linux's own ELOOP limit).
 const MAX_SYMLINK_HOPS: usize = 40;
+
+/// How many temp file names are tried before a write gives up.
+const TEMP_TRIES: usize = 16;
 
 /// Replace `path` with `contents` through a sibling temp file and a rename.
 ///
@@ -15,29 +20,42 @@ const MAX_SYMLINK_HOPS: usize = 40;
 /// mode (e.g. `0600` on `~/.claude.json`); a new file gets the default mode, as with
 /// `std::fs::write`.
 pub(crate) fn write_file_atomic(path: &Path, contents: &str) -> Result<()> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    StagedFile::new(&resolve_write_target(path)?, contents)?.replace()
+}
 
-    let target = resolve_write_target(path)?;
-    let parent = target.parent().ok_or_else(|| {
-        VaultError::Config(format!(
-            "cannot determine parent directory of {}",
-            target.display()
-        ))
-    })?;
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.citadel.{}.{}.tmp",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+/// A file written in full beside `target` and not yet put there, so that a caller can
+/// look at the target once more in between. Dropping it removes it.
+pub(crate) struct StagedFile {
+    temp: PathBuf,
+    target: PathBuf,
+    /// Once renamed away, the temp name is free and whatever takes it is not ours.
+    renamed: bool,
+}
 
-    let result = (|| -> Result<()> {
-        let existing_permissions = std::fs::metadata(&target)
+impl StagedFile {
+    /// Write `contents` to a temp file with the mode `target` has, if it exists.
+    pub(crate) fn new(target: &Path, contents: &str) -> Result<Self> {
+        // Random, not the pid: containers sharing a folder can have the same one.
+        Self::named_by(target, contents, || {
+            format!(".citadel.{:016x}.tmp", RandomState::new().hash_one(()))
+        })
+    }
+
+    /// [`StagedFile::new`] with temp names taken from `next_name`.
+    fn named_by(
+        target: &Path,
+        contents: &str,
+        mut next_name: impl FnMut() -> String,
+    ) -> Result<Self> {
+        use std::io::Write as _;
+
+        let parent = target.parent().ok_or_else(|| {
+            VaultError::Config(format!(
+                "cannot determine parent directory of {}",
+                target.display()
+            ))
+        })?;
+        let existing_permissions = std::fs::metadata(target)
             .ok()
             .map(|meta| meta.permissions());
         let mut options = std::fs::OpenOptions::new();
@@ -48,19 +66,86 @@ pub(crate) fn write_file_atomic(path: &Path, contents: &str) -> Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&tmp_path)?;
-        if let Some(permissions) = existing_permissions {
-            file.set_permissions(permissions)?;
+        for _ in 0..TEMP_TRIES {
+            // Not named after the target: its name may already be as long as a name can be.
+            let temp = parent.join(next_name());
+            let mut file = match options.open(&temp) {
+                Ok(file) => file,
+                // Another process, or a killed run, left it: not ours.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            };
+            // Only now is the file ours to remove.
+            let staged = Self {
+                temp,
+                target: target.to_path_buf(),
+                renamed: false,
+            };
+            if let Some(permissions) = existing_permissions {
+                file.set_permissions(permissions)?;
+            }
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            return Ok(staged);
         }
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp_path, &target)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+        Err(VaultError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "no free temp file name in {}; remove its .citadel.*.tmp files",
+                parent.display()
+            ),
+        )))
     }
-    result
+
+    /// Put the file in place of whatever is at the target. A symlink there is replaced,
+    /// not followed.
+    pub(crate) fn replace(self) -> Result<()> {
+        Ok(self.replace_by(|from, to| std::fs::rename(from, to))?)
+    }
+
+    fn replace_by(
+        mut self,
+        rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        rename(&self.temp, &self.target)?;
+        self.renamed = true;
+        Ok(())
+    }
+
+    /// Put the file in place only if nothing has the target's name, a symlink included:
+    /// `AlreadyExists` otherwise.
+    pub(crate) fn create(self) -> std::io::Result<()> {
+        self.create_by(
+            |from, to| std::fs::hard_link(from, to),
+            |from, to| std::fs::rename(from, to),
+        )
+    }
+
+    fn create_by(
+        self,
+        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+        rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        match link(&self.temp, &self.target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(e),
+            // No hard links on this file system: look directly before the rename.
+            Err(_) => match std::fs::symlink_metadata(&self.target) {
+                Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+                Err(e) if e.kind() == ErrorKind::NotFound => self.replace_by(rename),
+                Err(e) => Err(e),
+            },
+        }
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.renamed {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
 }
 
 /// Where a write to `path` must land: its canonical path when it exists, otherwise the
@@ -100,10 +185,10 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     a == b
 }
 
-/// Whether `link` already resolves to the directory `target`, e.g. because a parent of
+/// Whether `link` already resolves to `target`, e.g. because a parent of
 /// `link` is itself a symlink into `target`'s tree. Replacing such a path would delete
 /// `target` through the parent link and leave a link pointing at itself.
-pub(crate) fn resolves_to_same_dir(link: &Path, target: &Path) -> bool {
+pub(crate) fn resolves_to_same_path(link: &Path, target: &Path) -> bool {
     match (std::fs::canonicalize(link), std::fs::canonicalize(target)) {
         (Ok(link), Ok(target)) => link == target,
         _ => false,
@@ -149,6 +234,160 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    /// Whether the file system links or not, a taken name is never replaced.
+    #[test]
+    fn a_staged_file_is_created_only_where_nothing_is() {
+        use std::io::{Error, ErrorKind};
+
+        type Link = fn(&Path, &Path) -> std::io::Result<()>;
+        let rename: Link = |from, to| std::fs::rename(from, to);
+        let links: Link = |from, to| std::fs::hard_link(from, to);
+        let cannot: Link = |_, _| Err(Error::from(ErrorKind::Unsupported));
+        for link in [links, cannot] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let left = || std::fs::read_dir(dir.path()).expect("dir").count();
+            let target = dir.path().join("pack.md");
+
+            let staged = StagedFile::new(&target, "one").expect("stage");
+            assert_eq!(left(), 1, "the temp file is beside the target");
+            staged.create_by(link, rename).expect("create");
+            assert_eq!(std::fs::read_to_string(&target).expect("read"), "one");
+            assert_eq!(left(), 1, "no temp file");
+
+            let dangling = dir.path().join("link.md");
+            symlink("gone", &dangling).expect("symlink");
+            for taken in [&target, &dangling] {
+                let staged = StagedFile::new(taken, "two").expect("stage");
+                let err = staged.create_by(link, rename).expect_err("taken");
+                assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+            }
+            assert_eq!(std::fs::read_to_string(&target).expect("read"), "one");
+            assert!(!dir.path().join("gone").exists());
+            assert_eq!(left(), 2, "no temp file");
+        }
+    }
+
+    /// The temp names do not come from the targets, so they must differ by themselves.
+    #[test]
+    fn two_files_can_be_staged_in_one_folder_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (a, b) = (dir.path().join("a.md"), dir.path().join("b.md"));
+        let first = StagedFile::new(&a, "a").expect("stage a");
+        let second = StagedFile::new(&b, "b").expect("stage b");
+        first.replace().expect("put a");
+        second.replace().expect("put b");
+        assert_eq!(std::fs::read_to_string(&a).expect("read"), "a");
+        assert_eq!(std::fs::read_to_string(&b).expect("read"), "b");
+    }
+
+    /// Once renamed away the temp name is free, and another process may take it at once.
+    #[test]
+    fn a_file_under_the_temp_name_after_the_rename_is_left_alone() {
+        use std::io::{Error, ErrorKind};
+
+        let rename_then_taken = |from: &Path, to: &Path| {
+            std::fs::rename(from, to)?;
+            std::fs::write(from, "theirs")
+        };
+        let cannot_link = |_: &Path, _: &Path| Err(Error::from(ErrorKind::Unsupported));
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let staged = StagedFile::new(&dir.path().join("a.md"), "a").expect("stage");
+        let temp = staged.temp.clone();
+        staged.replace_by(rename_then_taken).expect("replace");
+        assert_eq!(std::fs::read_to_string(temp).expect("kept"), "theirs");
+
+        let staged = StagedFile::new(&dir.path().join("b.md"), "b").expect("stage");
+        let temp = staged.temp.clone();
+        staged
+            .create_by(cannot_link, rename_then_taken)
+            .expect("create");
+        assert_eq!(std::fs::read_to_string(temp).expect("kept"), "theirs");
+    }
+
+    #[test]
+    fn a_failed_rename_removes_the_temp_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).expect("mkdir");
+
+        let staged = StagedFile::new(&folder, "a").expect("stage");
+        staged
+            .replace()
+            .expect_err("a file cannot replace a folder");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+    }
+
+    /// A pid does not tell apart processes in containers that share a folder.
+    #[test]
+    fn temp_names_are_random() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("a.md");
+        let staged: Vec<_> = (0..2)
+            .map(|_| StagedFile::new(&target, "a").expect("stage"))
+            .collect();
+        let names: Vec<_> = staged
+            .iter()
+            .map(|s| {
+                s.temp
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix(".citadel."))
+                    .and_then(|n| n.strip_suffix(".tmp"))
+                    .expect("a citadel temp name")
+            })
+            .collect();
+        assert_ne!(names[0], names[1]);
+        for name in names {
+            assert!(
+                name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{name}"
+            );
+        }
+    }
+
+    /// A temp file of another process, or one a killed run left, is not ours to remove.
+    #[test]
+    fn a_taken_temp_name_is_passed_over_and_left_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("pack.md");
+        let theirs = dir.path().join("taken");
+        std::fs::write(&theirs, "theirs").expect("seed");
+
+        let mut names = ["taken", "free"].into_iter();
+        let staged = StagedFile::named_by(&target, "mine", || {
+            names.next().expect("a name").to_string()
+        })
+        .expect("stage under the next name");
+        staged.replace().expect("put");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "mine");
+        assert_eq!(std::fs::read_to_string(&theirs).expect("kept"), "theirs");
+
+        let mut tries = 0;
+        let err = StagedFile::named_by(&target, "mine", || {
+            tries += 1;
+            "taken".to_string()
+        })
+        .map(|_| ())
+        .expect_err("every name is taken");
+        assert_eq!(tries, TEMP_TRIES);
+        assert!(
+            err.to_string().contains("no free temp file name in"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&theirs).expect("kept"), "theirs");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "mine");
+    }
+
+    #[test]
+    fn a_255_byte_file_name_can_be_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("n".repeat(255));
+        write_file_atomic(&target, "new").expect("create");
+        write_file_atomic(&target, "newer").expect("replace");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "newer");
     }
 
     #[test]

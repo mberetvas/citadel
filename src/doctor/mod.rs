@@ -71,7 +71,7 @@ pub async fn run_doctor(config: &VaultConfig, opts: &DoctorOpts) -> Report {
     let home_is_cwd = opts
         .home
         .as_deref()
-        .is_some_and(|home| crate::fsutil::resolves_to_same_dir(home, &opts.cwd));
+        .is_some_and(|home| crate::fsutil::resolves_to_same_path(home, &opts.cwd));
     let inspected: Vec<Inspected> = setup::setup_locations(&opts.cwd, opts.home.as_deref())
         .into_iter()
         .filter(|loc| !(home_is_cwd && loc.scope == crate::setup::agents::SetupScope::Local))

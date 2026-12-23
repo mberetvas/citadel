@@ -1,4 +1,3 @@
-pub mod escape;
 mod impact;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -11,6 +10,7 @@ pub use crate::skill::SkillTarget;
 
 use crate::config::VaultConfig;
 use crate::db::{execute_readonly_query, QueryResult};
+use crate::escape::format_terminal_escaped;
 use crate::ingest::safety::{DocInput, DocKind, MAX_RAW_HTML_BYTES};
 use crate::ingest::web::gaps::{coverage_gaps, GapReport};
 use crate::ingest::{
@@ -23,7 +23,6 @@ use crate::sources::{
     AddSourceParams, MutationPolicy, Removal, SourceLifecycle, SourceSyncResult, SyncOutcome,
     UpdateOutcome, UpdateSourceParams,
 };
-use escape::format_terminal_escaped;
 
 /// Local knowledge vault & MCP server for documentation sites and Markdown folders.
 #[derive(Debug, Parser)]
@@ -255,6 +254,12 @@ pub enum Commands {
         format: QueryFormat,
     },
 
+    /// Build a documentation excerpt you can commit, check it against the vault, and refresh it.
+    Pack {
+        #[command(subcommand)]
+        command: PackCommands,
+    },
+
     /// Run the all-in-one server (daemon + Web UI + MCP Streamable HTTP on /mcp).
     Serve {
         /// Socket address to bind (also respects CITADEL_BIND).
@@ -429,6 +434,52 @@ pub enum DaemonCommands {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum PackCommands {
+    /// Write the best-matching Sections as one Markdown file.
+    Build {
+        /// Words every Section must match (a trailing * is a prefix); one the index finds no word in is refused.
+        #[arg(value_name = "TERMS")]
+        terms: String,
+
+        /// Limit to this Source (repeatable).
+        #[arg(long = "source", value_name = "NAME")]
+        sources: Vec<String>,
+
+        /// Most words of documentation in the pack.
+        #[arg(long, default_value_t = crate::pack::DEFAULT_MAX_WORDS)]
+        max_words: u64,
+
+        /// Write to this file instead of standard output.
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+
+        /// Replace an existing file.
+        #[arg(long, requires = "output")]
+        force: bool,
+    },
+    /// Compare a pack with the vault; exits 1 unless it is unedited and current.
+    Check {
+        /// The pack file.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rebuild a pack from the terms, Sources and budget it records.
+    Refresh {
+        /// The pack file.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+
+        /// Discard edits made to the file by hand.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum SkillCommands {
     /// Install the embedded SKILL.md router file.
     Install {
@@ -514,6 +565,9 @@ fn checks_for_update(command: &Commands) -> bool {
             | Commands::List { json: true, .. }
             | Commands::Show { json: true, .. }
             | Commands::Gaps { json: true, .. }
+            | Commands::Pack {
+                command: PackCommands::Check { json: true, .. }
+            }
             | Commands::Query {
                 format: QueryFormat::Json,
                 ..
@@ -770,6 +824,37 @@ fn dispatch_command<W: Write>(
             write_query_result(out, &result, format)?;
             Ok(())
         }
+        Commands::Pack { command } => match command {
+            PackCommands::Build {
+                terms,
+                sources,
+                max_words,
+                output,
+                force,
+            } => {
+                crate::pack::build(
+                    &config,
+                    &terms,
+                    &sources,
+                    max_words,
+                    output.as_deref(),
+                    force,
+                    out,
+                )?;
+                Ok(())
+            }
+            PackCommands::Check { file, json } => {
+                if crate::pack::check(&config, &file, json, out)? {
+                    Ok(())
+                } else {
+                    Err(SilentExit.into())
+                }
+            }
+            PackCommands::Refresh { file, force } => {
+                crate::pack::refresh(&config, &file, force, out)?;
+                Ok(())
+            }
+        },
         Commands::Serve { bind, .. } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -1886,6 +1971,17 @@ mod tests {
         }
         let mut out = Vec::new();
         report_stopped(&mut out, Stopped::Stopped(7)).expect("a finished stop succeeds");
+    }
+
+    #[test]
+    fn pack_check_json_prints_no_update_notice() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).expect("parse").command;
+        assert!(!checks_for_update(&command(&[
+            "citadel", "pack", "check", "p.md", "--json"
+        ])));
+        assert!(checks_for_update(&command(&[
+            "citadel", "pack", "check", "p.md"
+        ])));
     }
 
     fn run_args(vault_dir: &std::path::Path, args: &[&str]) -> anyhow::Result<String> {

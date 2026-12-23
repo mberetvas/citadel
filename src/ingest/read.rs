@@ -205,7 +205,7 @@ fn page_list_sql(with_search: bool, order: PageOrder) -> String {
 
 /// Quote each word as an FTS5 phrase, so no user input is parsed as FTS5 syntax.
 /// A trailing `*` on a word keeps its prefix meaning.
-fn fts_phrases(term: &str) -> String {
+pub(crate) fn fts_phrases(term: &str) -> String {
     term.split_whitespace()
         .map(|word| match word.strip_suffix('*') {
             Some(stem) if !stem.is_empty() => format!("\"{}\"*", stem.replace('"', "\"\"")),

@@ -4,8 +4,8 @@ use std::io::Write;
 
 use crate::impact::Report;
 
-use super::escape::format_terminal_escaped;
 use super::plural;
+use crate::escape::format_terminal_escaped;
 
 /// Print `report` as pretty JSON, or as text: one block per affected Page, then the counts
 /// and the warnings. In text, remote strings and file names are escaped for the terminal.

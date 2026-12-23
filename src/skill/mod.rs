@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 
 use crate::error::{Result, VaultError};
-use crate::fsutil::{create_dir_symlink, remove_existing_path, resolves_to_same_dir};
+use crate::fsutil::{create_dir_symlink, remove_existing_path, resolves_to_same_path};
 
 const SKILL_DIR_NAME: &str = "citadel";
 const SKILL_FILE_NAME: &str = "SKILL.md";
@@ -115,7 +115,7 @@ pub fn install_skill_with_dirs(
         }
         // The agent's skills dir may itself link to the shared one, so this path already
         // reaches the skill: replacing it would delete the skill instead.
-        if !resolves_to_same_dir(&link_path, &canonical_dir) {
+        if !resolves_to_same_path(&link_path, &canonical_dir) {
             if force {
                 remove_existing_path(&link_path)?;
             }

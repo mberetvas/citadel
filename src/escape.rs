@@ -24,6 +24,23 @@ pub fn format_terminal_escaped(text: &str) -> String {
     out
 }
 
+/// `json` with every char [`format_terminal_escaped`] would replace written as a `\u`
+/// escape instead, so it prints safely and reads back as the same values. Line feeds stay:
+/// in serialized JSON they are layout, never part of a string.
+pub fn escape_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        if ch == '\n' || !needs_escape(ch) {
+            out.push(ch);
+        } else {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
+}
+
 /// Every char the sanitizer treats as covert, every control char (`\t`, `\n`, `\r`
 /// included), and the U+2028/U+2029 line separators.
 fn needs_escape(ch: char) -> bool {

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::error::{Result, VaultError};
 use crate::fsutil::{
-    create_dir_symlink, remove_existing_path, resolves_to_same_dir, write_file_atomic,
+    create_dir_symlink, remove_existing_path, resolves_to_same_path, write_file_atomic,
 };
 use crate::setup::agents::{
     build_plan, ActionKind, AgentKind, McpTransport, PlannedAction, SetupComponents, SetupPlan,
@@ -289,7 +289,7 @@ pub fn apply_plan(plan: &SetupPlan, force: bool) -> Result<ApplyReport> {
             ActionKind::CreateSkillSymlink { target } => {
                 // The agent's skills dir may itself link to the shared one, so this path
                 // already reaches the skill: replacing it would delete the skill instead.
-                if !resolves_to_same_dir(&action.path, target) {
+                if !resolves_to_same_path(&action.path, target) {
                     if force {
                         remove_existing_path(&action.path)?;
                     }
