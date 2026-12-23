@@ -391,24 +391,21 @@ impl Wanted {
                 parts.push(Vec::new());
                 continue;
             }
-            let inner = word.trim_start_matches(is_outer);
-            let after = inner.strip_prefix("[...]").unwrap_or(inner);
-            let after = after.trim_start_matches("...");
             // Behind punctuation the dots must touch the word: `'...'.join(x)` is code.
-            let opens = after.len() < inner.len()
-                && (inner.len() == word.len() || after.starts_with(char::is_alphanumeric));
-            let word = if opens { after } else { &word };
+            let inner = word.trim_start_matches(is_outer);
+            let after = inner.strip_prefix("[...]").or(inner.strip_prefix("..."));
+            let after = after.filter(|rest| inner == word || !rest.starts_with(is_outer));
+            let word = after.unwrap_or(&word);
             let inner = word.trim_end_matches(is_outer);
-            let before = inner.trim_end_matches("...");
-            let closes = before.len() < inner.len()
-                && (inner.len() == word.len() || before.ends_with(char::is_alphanumeric));
-            if opens {
+            let before = inner.strip_suffix("...");
+            let before = before.filter(|rest| inner == word || !rest.ends_with(is_outer));
+            if after.is_some() {
                 parts.push(Vec::new());
             }
             if let Some(part) = parts.last_mut() {
-                part.push(if closes { before } else { word }.to_string());
+                part.push(before.unwrap_or(word).to_string());
             }
-            if closes {
+            if before.is_some() {
                 parts.push(Vec::new());
             }
         }
@@ -2293,8 +2290,9 @@ mod tests {
 
     #[test]
     fn an_elision_may_have_punctuation_on_its_outer_side() {
-        let page = "First install the tool, then run it on port 4317 with .5 seconds to spare.";
-        let code = "Call f(...args) or [...items, x] and '...'.join(y) on 0...5, 1.5, now.";
+        let page = "First install the tool, then run it on port 4317 with .5 seconds to spare. Use --force (or not) in $HOME.";
+        let code = "Call f(...args) or [...items, x] and '...'.join(y) on 0...5, 1.5, now. \
+                    Then g('...', z) and h too.";
         let wrong = misjudged(&[
             (page, "First install..., run it on", true),
             (page, "First install...; run it on", true),
@@ -2304,6 +2302,14 @@ mod tests {
             (page, "First install \u{ab}...port 4317 with", true),
             (page, "First install \u{300c}...port 4317 with", true),
             (page, "First install ......port 4317 with", true),
+            (page, "First install ......4317 with .5 seconds", true),
+            (page, "First install ......5 seconds to spare", false),
+            (page, "First install \"...--force (or not)", true),
+            (page, "to spare. Use --force (or not)..., $HOME", true),
+            (page, "First install \"...$HOME", true),
+            (page, "First install ...\"port\"... 4317 with", true),
+            (code, "Then g('...', and h too", false),
+            (code, "Then g('...', z) and h", true),
             (page, "First install \"...5 seconds to spare", false),
             // No word goes with the dots.
             (page, "First reinstall..., run it on", false),
