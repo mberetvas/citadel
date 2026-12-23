@@ -165,7 +165,6 @@ src/
   cli/
     mod.rs           # clap commands and their output
     verify.rs        # The text report of `citadel verify`
-    escape.rs        # Terminal escaping of remote text (controls, ESC, covert Unicode)
   mcp/
     mod.rs           # stdio JSON-RPC server + `query` and `manage` tool handlers
     http.rs          # Streamable HTTP transport (`POST/GET /mcp`)
