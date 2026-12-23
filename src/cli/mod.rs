@@ -165,7 +165,7 @@ pub enum Commands {
         #[arg(long = "source", value_name = "NAME")]
         sources: Vec<String>,
 
-        /// Skip quotes with fewer words than this.
+        /// Skip quotes with fewer words than this. Only a word with a letter or a digit counts.
         #[arg(
             long,
             value_name = "N",
@@ -2686,6 +2686,19 @@ mod verify_cli_tests {
             "verified  \"the port is 4317 by default\"  docs https://docs.example.com/a \
              (active, changed 2026-11-01T00:00:00Z)\n\
              1 checked: 1 verified, 0 outdated, 0 removed, 0 missing; 0 skipped\n"
+        );
+    }
+
+    #[test]
+    fn a_quote_in_more_than_one_page_says_how_many() {
+        let vault = tempdir().expect("tempdir");
+        for uri in ["https://docs.example.com/b", "https://docs.example.com/a"] {
+            seed(&vault, uri, "The port is 4317 by default.");
+        }
+        let (out, _) = verify(&vault, b"> The port is 4317 by default.", &[]);
+        assert!(
+            out.contains("docs https://docs.example.com/a (active, changed 2026-11-01T00:00:00Z; 2 pages match)\n"),
+            "{out}"
         );
     }
 

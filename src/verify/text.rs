@@ -1,10 +1,12 @@
 //! Pull quotes out of a Markdown document, and reduce both a quote and a Page to the same
 //! plain text so that they can be compared literally.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use pulldown_cmark::{BrokenLink, CowStr, Event, Options, Parser, RefDefs, Tag, TagEnd};
+use pulldown_cmark::{
+    BrokenLink, CodeBlockKind, CowStr, Event, Options, Parser, RefDefs, Tag, TagEnd,
+};
 
 use crate::ingest::normalize::{split_yaml_frontmatter, strip_bom};
 
@@ -91,22 +93,53 @@ const BLOCK_ELEMENTS: &[&str] = &[
     "td", "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul",
 ];
 
+/// Which literal element the tags passed so far leave open. It starts at the tag that opens
+/// it, if its own closing tag follows, and ends at the first of those: other tags in it are
+/// part of its text.
+struct Literal {
+    /// Where the last closing tag of each name stands.
+    closed: HashMap<String, usize>,
+    open: Option<String>,
+}
+
+impl Literal {
+    /// None is open yet; `tags` are all there will be, each with where it stands.
+    fn among<'t>(tags: impl Iterator<Item = (HtmlTag<'t>, usize)>) -> Self {
+        let closed = tags
+            .filter_map(|(tag, at)| tag.closes().then_some((tag.name, at)))
+            .collect();
+        Self { closed, open: None }
+    }
+
+    fn pass(&mut self, tag: &HtmlTag<'_>, at: usize) {
+        match &self.open {
+            Some(name) if tag.closes() && *name == tag.name => self.open = None,
+            None if tag.is_literal() && tag.opens() && self.closed.get(&tag.name) > Some(&at) => {
+                self.open = Some(tag.name.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The Markdown that is read: CommonMark with GitHub's extensions.
+const OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_FOOTNOTES)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_GFM);
+
 /// The one reading of Markdown that quotes and Pages share, so that both lose the same
 /// syntax. Each piece comes with the bytes of `body` it was read from, which are empty for
 /// tags and for what an HTML block holds. `links` is given for the text of an HTML block:
 /// the link definitions of the document around it.
 fn walk(body: &str, links: Option<&RefDefs<'_>>, on: &mut dyn FnMut(Piece<'_>, Range<usize>)) {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_GFM;
     let mut defined = |link: BrokenLink<'_>| {
         let known = links?.get(&link.reference).is_some();
         known.then_some((CowStr::from(""), CowStr::from("")))
     };
     let mut events =
-        Parser::new_with_broken_link_callback(body, options, Some(&mut defined)).into_offset_iter();
+        Parser::new_with_broken_link_callback(body, OPTIONS, Some(&mut defined)).into_offset_iter();
     let mut code_block = false;
     // An HTML block arrives line by line.
     let mut html = String::new();
@@ -156,7 +189,7 @@ fn is_inline(end: &TagEnd) -> bool {
 /// HTML block starts, so that all of it is read. The Markdown parser finds the tags. Comments
 /// go, and the text of a literal element is escaped.
 fn without_html_blocks(block: &str) -> String {
-    let block = &block.replace(['\t', '\r'], " ");
+    let block = &block.replace('\t', "    ").replace('\r', " ");
     // On one line, a list or quote marker inside a tag or a comment does not end it. The
     // backticks and backslashes go because a literal element is found before those in it.
     let line = format!("{NOT_INDENTED}{}", block.replace(['\n', '`', '\\'], " "));
@@ -165,18 +198,18 @@ fn without_html_blocks(block: &str) -> String {
         .filter(|(event, _)| matches!(event, Event::InlineHtml(_)))
         .map(|(_, at)| at.start - NOT_INDENTED.len()..at.end - NOT_INDENTED.len())
         .collect();
-    let last_closed: HashMap<String, usize> = tags
-        .iter()
-        .filter_map(|at| Some((HtmlTag::of(&block[at.clone()])?, at.start)))
-        .filter_map(|(tag, start)| tag.closes().then_some((tag.name, start)))
-        .collect();
+    let mut literal = Literal::among(
+        tags.iter()
+            .filter_map(|at| Some((HtmlTag::of(&block[at.clone()])?, at.start))),
+    );
 
     let mut code = code_spans(block).into_iter().peekable();
     let mut out = String::with_capacity(block.len());
-    // How far `block` is read, and the name of the literal element this is in.
-    let (mut from, mut literal) = (0, None);
+    // How far `block` is read.
+    let mut from = 0;
     for at in tags {
-        while let Some(span) = code.next_if(|span| literal.is_none() && span.start < at.start) {
+        while let Some(span) = code.next_if(|span| literal.open.is_none() && span.start < at.start)
+        {
             if span.start >= from {
                 out.push_str(&block[from..span.end]);
                 from = span.end;
@@ -186,49 +219,71 @@ fn without_html_blocks(block: &str) -> String {
             continue;
         }
         let text = &block[from..at.start];
-        match literal {
-            Some(_) => push_escaped(&mut out, text),
-            None => out.push_str(text),
+        let in_literal = literal.open.is_some();
+        if in_literal {
+            push_escaped(&mut out, text);
+        } else {
+            out.push_str(text);
         }
         from = at.end;
         let raw = block[at.clone()].replace('\n', " ");
         let Some(tag) = HtmlTag::of(&raw) else {
             continue;
         };
-        if literal.is_some() {
-            literal = literal.filter(|name| !tag.closes() || *name != tag.name);
-        } else {
-            if tag.is_block() && tag.name != "br" {
-                out.push_str("\n\n");
-            }
-            if tag.is_literal() && tag.opens() && last_closed.get(&tag.name) > Some(&at.start) {
-                literal = Some(tag.name.clone());
-            }
+        literal.pass(&tag, at.start);
+        if !in_literal && tag.is_block() && tag.name != "br" {
+            out.push_str("\n\n");
+        }
+        let line_so_far = out.trim_end_matches(' ');
+        if line_so_far.is_empty() || line_so_far.ends_with('\n') {
+            out.push_str(NOT_INDENTED);
         }
         out.push_str(&raw);
     }
     out.push_str(&block[from..]);
-    out.lines()
-        .map(|line| {
-            // A tag can start an HTML block on a new line and after a list marker.
-            let line = format!(" {}\n", line.trim_start_matches(' '));
-            line.replace(" <", &format!(" {NOT_INDENTED}<"))
-        })
-        .collect()
+    without_shared_indentation(&out)
+}
+
+/// `text` with each run of lines that starts at a tag moved to the left margin as a whole: a
+/// list or a fence in it keeps its shape. No `<` is left where it could start an HTML block.
+fn without_shared_indentation(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let depth = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let starts_at_tag = |line: &str| line[depth(line)..].starts_with(NOT_INDENTED);
+    let lines: Vec<&str> = text.lines().collect();
+    for run in lines.chunk_by(|_, line| !starts_at_tag(line)) {
+        let own = usize::from(starts_at_tag(run[0]));
+        let blank = |line: &&&str| line.trim().is_empty();
+        let shared = run[own..]
+            .iter()
+            .filter(|line| !blank(line))
+            .map(|line| depth(line));
+        let shared = shared.min().unwrap_or(0);
+        for (at, line) in run.iter().enumerate() {
+            let cut = if at < own { usize::MAX } else { shared };
+            let line = format!(" {}\n", &line[depth(line).min(cut)..]);
+            out.push_str(&line.replace(" <", &format!(" {NOT_INDENTED}<")));
+        }
+    }
+    out
 }
 
 /// White space that Markdown takes for text, so that a tag behind it starts no HTML block.
 const NOT_INDENTED: &str = "\u{a0}";
 
 /// The code spans of `text`, in order: from each run of backticks to the next as long. They
-/// overlap; one that starts inside another is none.
+/// overlap; one that starts inside another is none. Three or more tildes are a fence, too.
 fn code_spans(text: &str) -> Vec<Range<usize>> {
     let (mut spans, mut next) = (Vec::new(), HashMap::new());
     let mut rest = text;
-    while let Some(last) = rest.rfind('`') {
-        rest = rest[..last].trim_end_matches('`');
+    while let Some(last) = rest.rfind(['`', '~']) {
+        let mark = text.as_bytes()[last];
+        rest = rest[..last].trim_end_matches(char::from(mark));
         let run = rest.len()..last + 1;
-        if let Some(end) = next.insert(run.len(), run.end) {
+        if mark == b'~' && run.len() < 3 {
+            continue;
+        }
+        if let Some(end) = next.insert((mark, run.len()), run.end) {
             spans.push(run.start..end);
         }
     }
@@ -246,36 +301,77 @@ fn push_escaped(out: &mut String, text: &str) {
     }
 }
 
-/// `body` without the blank lines of each closed code fence in an HTML block. CommonMark
-/// ends the block at the first of them, and then takes the closing fence for an opening one.
+/// `body` without the blank lines of its closed code fences. CommonMark ends an HTML block at
+/// the first of them, and then takes the closing fence for an opening one.
+///
+/// The Markdown parser finds the fences, in a copy where an empty line comes before each line
+/// that could be one: that ends an HTML block, so that all of them are seen, and changes no
+/// other. Where a fence is indented like the HTML around it, the copy has indented code.
 fn with_whole_fences(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut in_html = false;
-    // The marks of the open fence, and where it starts in `out`.
-    let mut fence: Option<(&str, usize)> = None;
+    let mut copy = String::with_capacity(body.len());
+    // Where the lines of `copy` start that are left out of the result.
+    let mut left_out = HashSet::new();
     for line in body.split_inclusive('\n') {
-        let text = line.trim();
-        let marks = &text[..text.len() - text.trim_start_matches(['`', '~']).len()];
-        match fence {
-            Some((open, start)) if marks == text && marks.starts_with(open) => {
-                if in_html {
-                    let code = out.split_off(start);
-                    let lines = code.split_inclusive('\n');
-                    out.extend(lines.filter(|line| !line.trim().is_empty()));
-                }
-                fence = None;
-            }
-            Some(_) => {}
-            None if marks.starts_with("~~~")
-                || (marks.starts_with("```") && !text[marks.len()..].contains('`')) =>
-            {
-                fence = Some((marks, out.len()));
-            }
-            None => in_html = !text.is_empty() && (in_html || text.starts_with('<')),
+        if line.contains("```") || line.contains("~~~") {
+            let text = line.trim_start_matches([' ', '\t', '>']);
+            left_out.insert(copy.len());
+            // In a block quote, an empty line has the marker of the quote.
+            copy.push_str(&line[..line.len() - text.len()]);
+            copy.push('\n');
         }
-        out.push_str(line);
+        copy.push_str(line);
     }
-    out
+    if left_out.is_empty() {
+        return copy;
+    }
+
+    // Whether this is in a code block with a fence, the blank lines of the block, and where
+    // its text ends.
+    let (mut fenced, mut blank, mut text_end) = (None, Vec::new(), 0);
+    for (event, at) in Parser::new_ext(&copy, OPTIONS).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(kind)) => {
+                fenced = Some(matches!(kind, CodeBlockKind::Fenced(_)));
+            }
+            Event::Text(_) if fenced.is_some() => {
+                text_end = at.end;
+                let mut start = at.start;
+                for line in copy[at].split_inclusive('\n') {
+                    if line.trim().is_empty() {
+                        blank.push(start);
+                    }
+                    start += line.len();
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                let whole = if fenced.take() == Some(false) {
+                    code_spans(&copy[at.clone()])
+                        .into_iter()
+                        .map(|span| at.start + span.start..at.start + span.end)
+                        .collect()
+                } else if copy[text_end.min(at.end)..at.end].contains(['`', '~']) {
+                    vec![at]
+                } else {
+                    Vec::new()
+                };
+                let mut whole = whole.into_iter().peekable();
+                for line in blank.drain(..) {
+                    while whole.next_if(|span| span.end <= line).is_some() {}
+                    if whole.peek().is_some_and(|span| span.start <= line) {
+                        left_out.insert(copy[..line].rfind('\n').map_or(0, |end| end + 1));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut start = 0;
+    copy.split_inclusive('\n')
+        .filter(|line| {
+            start += line.len();
+            !left_out.contains(&(start - line.len()))
+        })
+        .collect()
 }
 
 /// Add `range`, which ends last, to sorted ranges that are apart, taking in those inside it.
@@ -300,6 +396,8 @@ struct Answer {
     text: String,
     /// The byte ranges of `text` that are code, sorted and apart.
     code: Vec<(Range<usize>, ())>,
+    /// Those that are in a literal element, likewise.
+    literal: Vec<(Range<usize>, ())>,
     /// The byte ranges of `text` that are tags, in order.
     tags: Vec<Range<usize>>,
     /// Where each run of prose in `text` starts, and the source bytes it was read from.
@@ -316,14 +414,28 @@ impl Answer {
         self.breaks.push(self.text.len());
     }
 
-    fn mark_code(&mut self, start: usize) {
-        nest(&mut self.code, start..self.text.len(), ());
-    }
-
     fn push_code(&mut self, text: &str) {
         let start = self.text.len();
         self.text.push_str(text);
-        self.mark_code(start);
+        self.code.push((start..self.text.len(), ()));
+    }
+
+    fn is_code(&self, at: usize) -> bool {
+        within(&self.code, at) || within(&self.literal, at)
+    }
+
+    /// Whether `text[span]` has more than tags.
+    fn has_text(&self, span: Range<usize>) -> bool {
+        let mut from = span.start;
+        let first = self.tags.partition_point(|tag| tag.start < span.start);
+        let mut inside = self.tags[first..]
+            .iter()
+            .take_while(|tag| tag.end <= span.end);
+        inside.any(|tag| {
+            let before = &self.text[from..tag.start];
+            from = tag.end;
+            !before.trim().is_empty()
+        }) || !self.text[from..span.end].trim().is_empty()
     }
 
     /// The source byte that the byte of `text` at `at` was read from.
@@ -367,9 +479,11 @@ impl Answer {
 pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
     let body = &with_whole_fences(strip_bom(markdown));
     let mut answer = Answer::default();
-    // What is still open: Markdown block quotes, `<blockquote>`s and code elements. Code
-    // and quotes are marked only when they close, so an unclosed one changes nothing.
-    let (mut markdown_quotes, mut html_quotes, mut code) = (Vec::new(), Vec::new(), Vec::new());
+    // The quotes still open. They are marked when they close, so an unclosed one changes
+    // nothing.
+    let (mut markdown_quotes, mut html_quotes) = (Vec::new(), Vec::new());
+    // The tags of literal elements, and where they stand in the text.
+    let mut literal_tags: Vec<(String, usize)> = Vec::new();
     walk(body, None, &mut |piece, at| match piece {
         Piece::Prose(text) => {
             if !at.is_empty() {
@@ -390,10 +504,8 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
             }
         }
         Piece::Tag(tag) => {
-            if tag.is_literal() && tag.closes() {
-                if let Some(start) = code.pop() {
-                    answer.mark_code(start);
-                }
+            if tag.is_literal() {
+                literal_tags.push((tag.raw.to_string(), answer.text.len()));
             }
             if tag.name == "blockquote" {
                 answer.line_break();
@@ -415,11 +527,22 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
                 answer.push_code(&tag.word());
                 answer.tags.push(start..answer.text.len());
             }
-            if tag.is_literal() && tag.opens() {
-                code.push(answer.text.len());
-            }
         }
     });
+    let tags = || {
+        let tags = literal_tags.iter();
+        tags.filter_map(|(raw, at)| Some((HtmlTag::of(raw)?, *at)))
+    };
+    let (mut literal, mut start) = (Literal::among(tags()), 0);
+    for (tag, at) in tags() {
+        let was_open = literal.open.is_some();
+        literal.pass(&tag, at);
+        match (was_open, literal.open.is_some()) {
+            (false, true) => start = at,
+            (true, false) => answer.literal.push((start..at, ())),
+            _ => {}
+        }
+    }
 
     let mut found: Vec<(usize, Quote)> = Vec::new();
     let mut start = 0;
@@ -430,21 +553,24 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
         start = end;
     }
     for (range, source) in &answer.quoted {
-        let (length, attributed) = without_attribution(&answer, range.clone());
-        let source = source
-            .clone()
-            .map(|source| unquoted(&body[source], attributed));
-        let quote = answer.quote(range.start..range.start + length, source);
+        let end = end_of_quote(&answer, range.clone());
+        let source = source.as_ref().and_then(|source| {
+            // The source ends with the line that the end of the quote was read from.
+            let last = answer.sources.partition_point(|(start, ..)| *start < end);
+            let (_, _, read) = answer.sources.get(last.checked_sub(1)?)?;
+            let line_end = body[read.end..].find('\n').map(|length| read.end + length);
+            body.get(source.start..line_end.unwrap_or(body.len()))
+        });
+        let quote = answer.quote(range.start..end, source.map(unquoted));
         found.extend(quote.map(|quote| (range.start, quote)));
     }
     found.sort_by_key(|(at, _)| *at);
     found.into_iter().map(|(_, quote)| quote).collect()
 }
 
-/// A block quote's source without its `>` markers, and without its last line when that was
-/// an attribution.
-fn unquoted(source: &str, attributed: bool) -> String {
-    let mut lines: Vec<&str> = source
+/// A block quote's source without its `>` markers.
+fn unquoted(source: &str) -> String {
+    let lines: Vec<&str> = source
         .lines()
         .map(|mut line| {
             while let Some(inner) = line.trim_start().strip_prefix('>') {
@@ -453,44 +579,61 @@ fn unquoted(source: &str, attributed: bool) -> String {
             line
         })
         .collect();
-    while lines.last().is_some_and(|line| line.trim().is_empty()) {
-        lines.pop();
-    }
-    if attributed {
-        lines.pop();
-    }
     lines.join("\n")
 }
 
-/// How much of the block quote at `range` comes before a last line that names its source (a
-/// dash and a space, outside code and after any tags, below at least one other line), and
-/// whether it had one.
-fn without_attribution(answer: &Answer, range: Range<usize>) -> (usize, bool) {
-    let quote = answer.text[range.clone()].trim_end();
-    let Some(newline) = quote.rfind('\n') else {
-        return (quote.len(), false);
+/// Where the block quote at `range` ends, less an attribution: the last line that has text
+/// besides closing tags, when it starts with a dash and a space, outside code and after any
+/// tags, and comes after other text.
+fn end_of_quote(answer: &Answer, range: Range<usize>) -> usize {
+    let trimmed = |end: usize| range.start + answer.text[range.start..end].trim_end().len();
+    let closes = |tag: &Range<usize>| answer.text[tag.clone()].starts_with("</");
+    let whole = trimmed(range.end);
+    let tags_before = |at: usize| {
+        let count = answer.tags.partition_point(|tag| tag.end <= at);
+        answer.tags[..count].iter().rev()
     };
-    let end = range.start + quote.len();
-    let mut line = quote[newline..].trim_start();
-    let first = answer
-        .tags
-        .partition_point(|tag| tag.start < end - line.len());
-    for tag in &answer.tags[first..] {
-        if tag.start != end - line.len() {
+
+    let mut last = whole;
+    for tag in tags_before(whole).take_while(|tag| closes(tag)) {
+        if tag.end != last || tag.start < range.start {
             break;
         }
-        line = answer.text[tag.end..end].trim_start();
+        last = trimmed(tag.start);
     }
-    let attributes = ["—", "–", "--"].iter().any(|dash| {
-        line.strip_prefix(dash)
-            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    let newline = answer.text[range.start..last].rfind('\n');
+    let line = newline.map_or(range.start, |at| range.start + at);
+    let next_text = |at: usize| whole - answer.text[at..whole].trim_start().len();
+    let mut dash = next_text(line);
+    let first = answer.tags.partition_point(|tag| tag.start < line);
+    for tag in &answer.tags[first..] {
+        if tag.start != dash {
+            break;
+        }
+        dash = next_text(tag.end);
+    }
+    let attributes = ["—", "–", "--"].iter().any(|mark| {
+        let after = answer.text[dash..whole].strip_prefix(mark);
+        after.is_some_and(|rest| rest.starts_with(char::is_whitespace))
     });
-    let other_text = !quote[..newline].trim().is_empty();
-    if attributes && other_text && !within(&answer.code, end - line.len()) {
-        (newline, true)
-    } else {
-        (quote.len(), false)
+    if !attributes || answer.is_code(dash) || !answer.has_text(range.start..line) {
+        return whole;
     }
+
+    // An element that opens right before the line and closes after it goes with it.
+    let name = |tag: &Range<usize>| HtmlTag::of(&answer.text[tag.clone()]).map(|tag| tag.name);
+    let inside = answer.tags[first..]
+        .iter()
+        .take_while(|tag| tag.end <= whole);
+    let closed: HashSet<_> = inside.filter(|tag| closes(tag)).map(name).collect();
+    let mut end = trimmed(line);
+    for tag in tags_before(line) {
+        if tag.end != end || closes(tag) || !closed.contains(&name(tag)) {
+            break;
+        }
+        end = trimmed(tag.start);
+    }
+    end
 }
 
 /// The quotes of one block of prose.
@@ -502,7 +645,7 @@ fn pair_marks(body: &str, answer: &Answer, block: Range<usize>, found: &mut Vec<
     let mut curly = Vec::new();
     for (at, mark) in text[block.clone()].match_indices(['"', '“', '”']) {
         let at = block.start + at;
-        if within(&answer.code, at) {
+        if answer.is_code(at) {
             continue;
         }
         let after = at + mark.len();
@@ -623,18 +766,28 @@ pub fn normalize(text: &str) -> String {
     out.to_lowercase().replace('ς', "σ")
 }
 
-/// Whether `c` belongs to a script written without spaces between words (Han, Hiragana,
-/// Katakana, Thai).
+/// Whether `c` is a letter or a mark of a script written without spaces between words: Han,
+/// Hiragana, Katakana or Thai (checked against the Unicode 15 names and categories).
 pub fn is_unspaced(c: char) -> bool {
     matches!(c,
-        '\u{e00}'..='\u{e7f}'
+        '\u{e01}'..='\u{e3a}'
+        | '\u{e40}'..='\u{e4e}'
         | '\u{3005}'..='\u{3007}'
-        | '\u{3040}'..='\u{30ff}'
+        | '\u{3021}'..='\u{3029}'
+        | '\u{3031}'..='\u{3035}'
+        | '\u{3038}'..='\u{303b}'
+        | '\u{3041}'..='\u{3096}'
+        | '\u{3099}'..='\u{309a}'
+        | '\u{309d}'..='\u{309f}'
+        | '\u{30a1}'..='\u{30fa}'
+        | '\u{30fc}'..='\u{30ff}'
         | '\u{31f0}'..='\u{31ff}'
         | '\u{3400}'..='\u{4dbf}'
         | '\u{4e00}'..='\u{9fff}'
-        | '\u{f900}'..='\u{faff}'
+        | '\u{f900}'..='\u{fad9}'
         | '\u{ff66}'..='\u{ff9f}'
+        // Kana supplements, and the two planes that Unicode keeps for Han.
+        | '\u{1aff0}'..='\u{1b167}'
         | '\u{20000}'..='\u{3ffff}')
 }
 
@@ -885,9 +1038,60 @@ mod tests {
     }
 
     #[test]
+    fn an_attribution_may_stand_in_an_element_over_several_lines() {
+        for answer in [
+            "> the words <b>said</b>\n> <cite>\n> — Jane\n> </cite>",
+            "> the words <b>said</b>\n>\n> <cite>\n> — Jane\n> </cite>",
+            "> the words <b>said</b> <cite>\n> — Jane</cite>",
+            "<blockquote>\nthe words <b>said</b>\n<cite>\n— Jane\n</cite>\n</blockquote>",
+            "<blockquote>\nthe words <b>said</b>\n<i><cite>\n— Jane\n</cite>\n</i>\n</blockquote>",
+            "<blockquote>\n<p>the words <b>said</b></p>\n<footer>\n— <cite>Jane</cite>\n</footer>\n</blockquote>",
+        ] {
+            assert_eq!(quotes(answer), ["the words <b>said</b>"], "{answer}");
+        }
+        // Only what the attribution closes goes with it, and it needs text before it.
+        assert_eq!(
+            quotes("> pass the\n> <name>\n> — Jane"),
+            ["pass the <name>"]
+        );
+        assert_eq!(
+            quotes("> pass the\n> — Jane\n> <name>"),
+            ["pass the — Jane <name>"]
+        );
+        assert_eq!(
+            quotes("> <cite>\n> — Jane\n> </cite>"),
+            ["<cite> — Jane </cite>"]
+        );
+        // The Markdown source ends where the quote ends.
+        let source = |answer: &str| extract_quotes(answer).remove(0).source;
+        for answer in [
+            "> the **words**\n> said `x`\n> <cite>\n> — Jane\n> </cite>\n>",
+            "> the **words**\n> said `x`\n>\n> &mdash; Jane",
+        ] {
+            assert_eq!(
+                source(answer).as_deref(),
+                Some("the **words**\nsaid `x`"),
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_literal_element_of_an_answer_ends_at_its_own_closing_tag() {
+        assert!(quotes("<div><pre><code>a</code> \"not this one\"</pre></div>").is_empty());
+        assert!(quotes("a <code>b </pre> \"not this one\"</code> c").is_empty());
+        assert_eq!(
+            quotes("a <code>b <pre> c</code> \"this one\" </pre>"),
+            ["this one"]
+        );
+    }
+
+    #[test]
     fn each_character_of_a_script_without_spaces_is_a_word_however_lines_wrap() {
         assert_eq!(normalize("默认\n端口。 a\nword"), "默 认 端 口 。 a word");
         assert_eq!(normalize("ค่า"), "ค่ า");
+        // Signs and digits are none of its letters.
+        assert_eq!(normalize("a฿5 ๑๒ ア・イ"), "a฿5 ๑๒ ア ・ イ");
     }
 
     #[test]
@@ -922,5 +1126,110 @@ mod tests {
         assert_eq!(found[0].source, None);
         let found = extract_quotes("> the words said here\n> \u{2014} Jane\n>\n");
         assert_eq!(found[0].source.as_deref(), Some("the words said here"));
+    }
+
+    fn plain(markdown: &str) -> String {
+        normalize(&plain_text(markdown, false))
+    }
+
+    #[test]
+    fn github_markdown_loses_its_syntax_too() {
+        assert_eq!(plain("~~old~~ words"), "old words");
+        assert_eq!(plain("- [x] done\n- [ ] open"), "done open");
+        assert_eq!(plain("> [!NOTE]\n> the words"), "the words");
+        assert_eq!(plain("| x | y |\n|---|---|\n| 1 | 2 |"), "x y 1 2");
+        assert_eq!(plain("said[^1] so\n\n[^1]: note"), "said so note");
+    }
+
+    #[test]
+    fn block_level_names_separate_words_and_other_names_join_them() {
+        // The start conditions 1 and 6 of CommonMark 0.31, section 4.6, and two more.
+        let block = "pre script style textarea address article aside base basefont blockquote \
+            body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption \
+            figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend \
+            li link main menu menuitem nav noframes ol optgroup option p param search section \
+            summary table tbody td tfoot th thead title tr track ul br hgroup";
+        for name in block.split_whitespace() {
+            assert_eq!(plain(&format!("a<{name}>b")), "a b", "{name}");
+        }
+        for name in [
+            "a", "b", "cite", "code", "em", "h7", "img", "kbd", "span", "sub", "Note",
+        ] {
+            assert_eq!(plain(&format!("a<{name}>b")), "ab", "{name}");
+        }
+    }
+
+    #[test]
+    fn each_quote_mark_and_dash_has_one_form() {
+        for (forms, folded) in [
+            ("'\u{2018}\u{2019}\u{201a}\u{201b}", "a'b"),
+            ("\"\u{201c}\u{201d}\u{201e}\u{201f}", "a\"b"),
+            ("-\u{2010}\u{2011}\u{2212}", "a-b"),
+            ("\u{2013}\u{2014}", "a - b"),
+            ("\u{2026}", "a...b"),
+        ] {
+            for form in forms.chars() {
+                assert_eq!(normalize(&format!("a{form}b")), folded, "{form:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_scripts_without_spaces_are_whole_and_nothing_else() {
+        // From the Unicode 15 names and categories: the letters and marks of each script.
+        for (first, last) in [
+            ('\u{e01}', '\u{e3a}'),
+            ('\u{e40}', '\u{e4e}'),
+            ('\u{3005}', '\u{3007}'),
+            ('\u{3021}', '\u{3029}'),
+            ('\u{3031}', '\u{3035}'),
+            ('\u{3038}', '\u{303b}'),
+            ('\u{3041}', '\u{3096}'),
+            ('\u{3099}', '\u{309a}'),
+            ('\u{309d}', '\u{309f}'),
+            ('\u{30a1}', '\u{30fa}'),
+            ('\u{30fc}', '\u{30ff}'),
+            ('\u{31f0}', '\u{31ff}'),
+            ('\u{3400}', '\u{4dbf}'),
+            ('\u{4e00}', '\u{9fff}'),
+            ('\u{f900}', '\u{fad9}'),
+            ('\u{ff66}', '\u{ff9f}'),
+            ('\u{1aff0}', '\u{1b167}'),
+            ('\u{20000}', '\u{3ffff}'),
+        ] {
+            let beside =
+                |c: char, step: i64| char::from_u32((i64::from(u32::from(c)) + step) as u32);
+            assert!(
+                is_unspaced(first) && is_unspaced(last),
+                "{first:?} {last:?}"
+            );
+            assert!(
+                !beside(first, -1).is_some_and(is_unspaced),
+                "before {first:?}"
+            );
+            assert!(!beside(last, 1).is_some_and(is_unspaced), "after {last:?}");
+        }
+        for (letter, marks, letters) in [
+            (
+                'ก',
+                "\u{e31}\u{e34}\u{e37}\u{e3a}\u{e47}\u{e4b}\u{e4e}",
+                "\u{e30}\u{e32}\u{e33}\u{e46}",
+            ),
+            ('か', "\u{3099}\u{309a}", "\u{309d}"),
+            ('ｶ', "\u{ff9e}\u{ff9f}", "\u{ff9d}"),
+        ] {
+            for mark in marks.chars() {
+                assert_eq!(
+                    normalize(&format!("{letter}{mark}")),
+                    format!("{letter}{mark}")
+                );
+            }
+            for next in letters.chars() {
+                assert_eq!(
+                    normalize(&format!("{letter}{next}")),
+                    format!("{letter} {next}")
+                );
+            }
+        }
     }
 }

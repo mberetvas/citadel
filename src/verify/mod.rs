@@ -2273,6 +2273,80 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// Every way a document can hold a fence, one after the other: whatever came before, the
+    /// next block is read as what it is.
+    #[test]
+    fn no_block_changes_how_the_blocks_after_it_are_read() {
+        const BLOCKS: [&str; 22] = [
+            "- ```sh\n  a\n  ```",
+            "1. ```sh\n   a\n\n   b\n   ```",
+            "- one\n  ```\n  a\n\n  b\n  ```\n- two",
+            "    ```",
+            "one\n\n    ```sh\n    a\n\n    b\n    ```",
+            "~~~\na\n\n```\n~~~",
+            "````\n```\n\n```x\n````",
+            "> ```sh\n> a\n>\n> b\n> ```",
+            "> <Tab>\n> ```sh\n> a\n>\n> rm <path> ID now ok\n> ```\n> </Tab>",
+            "<Tab>\n```sh\na\n\nrm <path> ID now ok\n```\n</Tab>",
+            "<Tab>\n  ~~~sh\n  a\n\n  rm <path> ID now ok\n  ~~~\n</Tab>",
+            "<Tab>\n    ```sh\n    a\n\n    rm <path> ID now ok\n    ```\n    text\n</Tab>",
+            "<Note>\n- ```sh\n  a\n\n  rm <path> ID now ok\n  ```\n</Note>",
+            "<Note>\n  1. ```sh\n     rm <path> ID now ok\n     ```\n  2. two\n</Note>",
+            "<Note>\n- ~~~html\n  <b>\n  rm <path> ID now ok\n  ~~~\n</Note>",
+            "- <Tab>\n  ```sh\n  a\n\n  rm <path> ID now ok\n  ```\n  </Tab>",
+            "<div>\n<p>one</p>\n\n</div>",
+            "<Note>\none\n</Note>",
+            "| x | y |\n|---|---|\n| a | b |",
+            "one ``` two\n\nthree ~~~ four",
+            "```one``` two",
+            "[ref]: https://e.example/",
+        ];
+        let mut roll = dice(41);
+        let mut pages = Vec::new();
+        let (mut said, mut unsaid) = (String::new(), String::new());
+        for id in 0..500 {
+            let mut page = String::new();
+            for at in 0..1 + roll(6) {
+                let block = BLOCKS[roll(BLOCKS.len())].replace("ID", &format!("x{id}y{at}"));
+                if block.contains("<path>") {
+                    said += &format!("> `rm <path> x{id}y{at} now ok`\n\n-\n\n");
+                    unsaid += &format!("> rm x{id}y{at} now ok\n\n-\n\n");
+                }
+                page += &format!("{block}\n\n");
+            }
+            page += &format!("The **port** x{id} is <kbd>always</kbd> fixed.\n");
+            said += &format!("> The port x{id} is always fixed.\n\n-\n\n");
+            unsaid += &format!("> The port x{id} is never fixed.\n\n-\n\n");
+            // The same page as an answer: its last quote is found, and is not in the vault.
+            let answer = format!("{page}\n> nobody ever **wrote** this down\n");
+            let last = extract_quotes(&answer).pop().map(|quote| quote.text);
+            assert_eq!(
+                last.as_deref(),
+                Some("nobody ever wrote this down"),
+                "{answer}"
+            );
+            pages.push(page);
+        }
+        let uris: Vec<String> = (0..pages.len()).map(|id| format!("{id:03}")).collect();
+        let rows: Vec<_> = pages
+            .iter()
+            .zip(&uris)
+            .map(|(page, uri)| ("alpha", uri.as_str(), "active", page.as_str()))
+            .collect();
+        let (_dir, config) = vault(&rows);
+        for (answer, expected) in [(said, Verdict::Verified), (unsaid, Verdict::Missing)] {
+            for quote in check(&config, &answer).quotes {
+                let id = quote
+                    .text
+                    .split('x')
+                    .nth(1)
+                    .and_then(|t| t.split(['y', ' ']).next());
+                let page = &pages[id.and_then(|id| id.parse().ok()).unwrap_or(0)];
+                assert_eq!(quote.verdict, expected, "{}\n{page}", quote.text);
+            }
+        }
+    }
+
     #[test]
     fn each_punctuation_mark_is_ignored_at_an_end_and_no_sign_is() {
         let brackets = "()[]{}\u{ff08}\u{ff09}\u{ff3b}\u{ff3d}\u{ff5b}\u{ff5d}【】〔〕〈〉《》";
