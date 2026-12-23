@@ -137,7 +137,8 @@ struct Summary {
 /// pack is unedited and every Section is current.
 pub fn check<W: Write>(config: &VaultConfig, file: &Path, json: bool, out: &mut W) -> Result<bool> {
     let (_, pack) = read_pack(file, file)?;
-    let verdicts = check::verdicts(config, &pack.manifest.sections)?;
+    let verdicts =
+        check::verdicts(config, &pack.manifest.sections).map_err(|e| cannot("check", file, &e))?;
     let mut summary = Summary::default();
     let sections: Vec<SectionReport> = pack
         .manifest
@@ -229,7 +230,8 @@ pub fn refresh<W: Write>(
         &manifest.terms,
         &manifest.sources,
         manifest.max_words,
-    )?;
+    )
+    .map_err(|e| cannot("refresh", file, &e))?;
     if built.text == old {
         writeln!(out, "{} is already up to date.", shown(file))?;
         return Ok(());
@@ -259,7 +261,7 @@ fn writable_target(config: &VaultConfig, path: &Path) -> Result<PathBuf> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let parent = std::fs::canonicalize(parent).map_err(|e| cannot_write(path, &e))?;
+    let parent = std::fs::canonicalize(parent).map_err(|e| cannot("write", path, &e))?;
     let target = parent.join(name);
     match std::fs::symlink_metadata(&target) {
         // A write through a symlink would replace a file the path does not name.
@@ -270,22 +272,23 @@ fn writable_target(config: &VaultConfig, path: &Path) -> Result<PathBuf> {
         Ok(_) => {}
         // Only this means nothing is there; any other error leaves that unknown.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(cannot_write(path, &e)),
+        Err(e) => return Err(cannot("write", path, &e)),
     }
     if lies_inside(&parent, &config.data_dir) {
         return Err(refuse(
             "is inside the Citadel data directory; write the pack elsewhere",
         ));
     }
-    if is_database_file(&target, &config.db_path()) {
+    if is_database_file(&parent, &target, &config.db_path()) {
         return Err(refuse("is the vault database; write the pack elsewhere"));
     }
     Ok(target)
 }
 
-fn cannot_write(path: &Path, error: &dyn std::fmt::Display) -> VaultError {
+/// An error that names the file it is about.
+fn cannot(verb: &str, path: &Path, error: &dyn std::fmt::Display) -> VaultError {
     VaultError::Validation(format!(
-        "cannot write {}: {}",
+        "cannot {verb} {}: {}",
         shown(path),
         format_terminal_escaped(&error.to_string())
     ))
@@ -299,19 +302,27 @@ fn lies_inside(parent: &Path, dir: &Path) -> bool {
         .is_ok_and(|dir| parent.ancestors().any(|ancestor| same_file(ancestor, &dir)))
 }
 
-/// Whether `target` is the database or its `-wal` or `-shm`, beside the path Citadel
-/// opens or, when that is a symlink, beside the file it leads to (where SQLite puts them).
-fn is_database_file(target: &Path, db: &Path) -> bool {
-    let resolved = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
-    ["", "-wal", "-shm"].iter().any(|suffix| {
-        [db, resolved.as_path()].iter().any(|base| {
-            let mut file = base.as_os_str().to_owned();
+/// Whether `target`, in the resolved folder `parent`, is the database or a file SQLite
+/// keeps for it (`-wal`, `-shm`, `-journal`, ...). Those lie beside the file the database
+/// path leads to and start with its name, in any letter case. Hard links elsewhere are
+/// recognised by identity.
+fn is_database_file(parent: &Path, target: &Path, db: &Path) -> bool {
+    let db = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+    let lower = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+    };
+    let beside = db.parent().is_some_and(|dir| same_file(parent, dir))
+        && matches!(
+            (lower(target), lower(&db)),
+            (Some(target), Some(db)) if target.starts_with(&db)
+        );
+    beside
+        || ["", "-wal", "-shm"].iter().any(|suffix| {
+            let mut file = db.clone().into_os_string();
             file.push(suffix);
-            let file = PathBuf::from(file);
-            // By name for a file not there yet, by identity for links to one that is.
-            target == file || same_file(target, &file)
+            same_file(target, Path::new(&file))
         })
-    })
 }
 
 #[cfg(unix)]
@@ -333,7 +344,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Write `text` to `target`, naming it `path` in errors, as the caller typed it.
 fn write_pack(target: &Path, path: &Path, text: &str) -> Result<()> {
-    write_file_atomic(target, text).map_err(|e| cannot_write(path, &e))
+    write_file_atomic(target, text).map_err(|e| cannot("write", path, &e))
 }
 
 /// The text of a pack file and what it parses to.
@@ -353,6 +364,6 @@ fn read_pack(path: &Path, named: &Path) -> Result<(String, ParsedPack)> {
         return Err(fail("larger than 16 MiB"));
     }
     let text = String::from_utf8(bytes).map_err(|_| fail("not a citadel pack (not UTF-8)"))?;
-    let pack = format::parse(&text)?;
+    let pack = format::parse(&text).map_err(|why| fail(&why))?;
     Ok((text, pack))
 }

@@ -1,8 +1,9 @@
 //! Which Sections go into a pack: the best-ranked matches that fit the word budget.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::counted;
 use super::format::{PackSection, HEADER_PREFIX, NOTICE};
@@ -12,11 +13,15 @@ use crate::error::{Result, VaultError};
 use crate::ingest::{fts_phrases, read_vault, sha256_hex};
 
 /// Most ranked matches looked at for one pack.
-const MAX_CANDIDATES: u32 = 200;
+const MAX_CANDIDATES: usize = 200;
 
-/// Most words of search terms. FTS5 works through them inside one step, where the read
-/// deadline cannot stop it, and a manifest may hold millions.
-const MAX_TERM_WORDS: usize = 256;
+/// Most words of search terms, counted as runs of letters and digits, much as FTS5 does.
+/// FTS5 works through them inside one step, where the read deadline cannot stop it, and
+/// a manifest may hold millions.
+const MAX_TERM_WORDS: usize = 64;
+
+/// Most bytes of search terms: one word of punctuated letters is as many FTS5 tokens.
+const MAX_TERM_BYTES: usize = 4096;
 
 /// Sections with text, of active Pages, matching every term, best first, while they fit
 /// `max_words`.
@@ -34,9 +39,20 @@ pub fn select_sections(
             "the search terms are empty".to_string(),
         ));
     }
-    if terms.split_whitespace().nth(MAX_TERM_WORDS).is_some() {
+    let words = terms.split(|c: char| !c.is_alphanumeric());
+    if words
+        .filter(|w| !w.is_empty())
+        .nth(MAX_TERM_WORDS)
+        .is_some()
+    {
         return Err(VaultError::Validation(format!(
             "the search terms are too long: at most {MAX_TERM_WORDS} words"
+        )));
+    }
+    if terms.len() > MAX_TERM_BYTES {
+        return Err(VaultError::Validation(format!(
+            "the search terms are too long: at most {} KiB",
+            MAX_TERM_BYTES / 1024
         )));
     }
     if max_words == 0 {
@@ -78,51 +94,74 @@ fn ranked_candidates(
     } else {
         Some(serde_json::Value::from(sources.to_vec()).to_string())
     };
-    // A Page that is itself a pack would feed every refresh its own earlier text. Its
-    // manifest is an HTML comment, which most safety levels strip, so the notice under it
-    // counts too.
-    // MATERIALIZED runs the MATCH once, as in the Page search of `ingest::read`.
-    let mut stmt = conn.prepare(
+    // MATERIALIZED runs the MATCH once, as in the Page search of `ingest::read`. Of a
+    // Page, only columns stored before `content_md` are read here: reaching a later one
+    // walks the whole text, once per matching Section.
+    let mut ranked = conn.prepare(
         "WITH m AS MATERIALIZED (
              SELECT rowid AS section_id, bm25(sections_fts) AS rank
              FROM sections_fts WHERE sections_fts MATCH ?1
          )
-         SELECT s.name, p.uri, sec.heading_path, sec.ordinal, p.last_changed_at,
-                sec.content_md, sec.word_count
+         SELECT sec.id, sec.page_id, s.name, p.uri
          FROM m
          JOIN sections sec ON sec.id = m.section_id
          JOIN pages p ON p.id = sec.page_id
          JOIN sources s ON s.id = p.source_id
-         WHERE p.status = 'active' AND sec.word_count > 0
-           AND instr(ltrim(p.content_md, char(9, 10, 13, 32)), ?4) != 1
-           AND instr(ltrim(p.content_md, char(9, 10, 13, 32)), ?5) != 1
-           AND (?2 IS NULL OR s.name IN (SELECT value FROM json_each(?2)))
-         ORDER BY m.rank, s.name, p.uri, sec.ordinal
-         LIMIT ?3",
+         WHERE sec.word_count > 0
+           AND (?2 IS NULL OR sec.source_id IN
+                (SELECT id FROM sources WHERE name IN (SELECT value FROM json_each(?2))))
+         ORDER BY m.rank, s.name, p.uri, sec.ordinal",
     )?;
-    let rows = stmt
-        .query_map(
-            params![
-                fts_phrases(terms),
-                filter,
-                MAX_CANDIDATES,
-                HEADER_PREFIX,
-                NOTICE
-            ],
-            |row| {
-                Ok(PackSection {
-                    source: row.get(0)?,
-                    uri: row.get(1)?,
-                    heading_path: row.get(2)?,
-                    ordinal: row.get::<_, i64>(3)?.max(0).unsigned_abs(),
-                    last_changed_at: row.get(4)?,
-                    content_md: row.get(5)?,
-                    word_count: row.get::<_, i64>(6)?.max(0).unsigned_abs(),
-                })
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    // Read once per Page, however many of its Sections match.
+    let mut page = conn.prepare(
+        "SELECT last_changed_at, substr(content_md, 1, ?2) FROM pages
+         WHERE id = ?1 AND status = 'active'",
+    )?;
+    let mut section = conn.prepare(
+        "SELECT heading_path, ordinal, content_md, word_count FROM sections WHERE id = ?1",
+    )?;
+    let marker_len = HEADER_PREFIX.len().max(NOTICE.len()) as i64;
+    // By Page id: its `last_changed_at`, or nothing when no Section of it may be packed.
+    let mut pages: HashMap<i64, Option<String>> = HashMap::new();
+    let mut candidates = Vec::new();
+    let mut rows = ranked.query(params![fts_phrases(terms), filter])?;
+    while candidates.len() < MAX_CANDIDATES {
+        let Some(row) = rows.next()? else { break };
+        let (section_id, page_id): (i64, i64) = (row.get(0)?, row.get(1)?);
+        let changed = match pages.entry(page_id) {
+            Entry::Occupied(found) => found.into_mut(),
+            Entry::Vacant(slot) => {
+                let found = page
+                    .query_row(params![page_id, marker_len], |page| {
+                        Ok((page.get::<_, String>(0)?, page.get::<_, String>(1)?))
+                    })
+                    .optional()?;
+                // A Page that is itself a pack would feed every refresh its own earlier
+                // text. Its manifest is an HTML comment, which most safety levels strip,
+                // so the notice under it counts too.
+                slot.insert(found.and_then(|(changed, start)| {
+                    let is_pack = start.starts_with(HEADER_PREFIX) || start.starts_with(NOTICE);
+                    (!is_pack).then_some(changed)
+                }))
+            }
+        };
+        let Some(last_changed_at) = changed.clone() else {
+            continue;
+        };
+        let (source, uri): (String, String) = (row.get(2)?, row.get(3)?);
+        candidates.push(section.query_row([section_id], |found| {
+            Ok(PackSection {
+                source,
+                uri,
+                heading_path: found.get(0)?,
+                ordinal: found.get::<_, i64>(1)?.max(0).unsigned_abs(),
+                last_changed_at,
+                content_md: found.get(2)?,
+                word_count: found.get::<_, i64>(3)?.max(0).unsigned_abs(),
+            })
+        })?);
+    }
+    Ok(candidates)
 }
 
 /// Take the candidates in rank order: one whose text was already taken, or that does not
@@ -231,15 +270,67 @@ mod tests {
     }
 
     #[test]
-    fn terms_are_at_most_256_words() {
+    fn terms_are_at_most_64_words() {
+        let vault = Vault::new();
+        vault.source("docs", &[("a.md", "# A\n\nword a\n")]);
+        let most = "word ".repeat(64);
+        assert_eq!(pick(&vault, &most, &[], 100).expect("64").len(), 1);
+        // Words are what FTS5 counts, so punctuation joins nothing.
+        for long in [format!("{most}word"), "a.".repeat(65), "a-".repeat(65)] {
+            let err = pick(&vault, &long, &[], 100).expect_err("65").to_string();
+            assert!(err.contains("at most 64 words"), "{err}");
+        }
+    }
+
+    #[test]
+    fn terms_are_at_most_4_kib() {
         let vault = Vault::new();
         vault.source("docs", &[("a.md", "# A\n\nword\n")]);
-        let most = "word ".repeat(256);
-        assert_eq!(pick(&vault, &most, &[], 100).expect("256").len(), 1);
-        let err = pick(&vault, &format!("{most}word"), &[], 100)
-            .expect_err("257")
+        let most = "a".repeat(4096);
+        let err = pick(&vault, &most, &[], 100)
+            .expect_err("no match")
             .to_string();
-        assert!(err.contains("at most 256 words"), "{err}");
+        assert!(err.contains("no Section"), "{err}");
+        let err = pick(&vault, &format!("{most}a"), &[], 100)
+            .expect_err("too long")
+            .to_string();
+        assert!(err.contains("at most 4 KiB"), "{err}");
+    }
+
+    /// The read deadline is the bound: work per matching Section that grows with its Page
+    /// runs far past it here.
+    #[test]
+    fn a_large_page_with_thousands_of_matches_is_picked_in_time() {
+        let vault = Vault::new();
+        let filler = "lorem ipsum dolor sit amet ".repeat(50);
+        let body: String = (0..3000)
+            .map(|i| format!("## S{i}\n\nthe {i} {filler}\n\n"))
+            .collect();
+        vault.source("big", &[("big.md", body.as_str())]);
+        vault.source("small", &[("a.md", "# A\n\nthe small one\n")]);
+        assert!(!pick(&vault, "the", &[], 3000)
+            .expect("all sources")
+            .is_empty());
+        assert_eq!(
+            pick(&vault, "the", &["small"], 3000).expect("one source"),
+            ["small/a.md#A"]
+        );
+    }
+
+    #[test]
+    fn pack_pages_do_not_use_up_the_200_candidates() {
+        let vault = Vault::new();
+        // Each of these ranks above the long real Section.
+        let packed: String = (0..205)
+            .map(|i| format!("# H{i}\n\nword n{i}\n\n"))
+            .collect();
+        let packed = format!("{NOTICE}\n\n{packed}");
+        let real = format!("# Real\n\nword {}\n", "other ".repeat(100));
+        vault.source("docs", &[("pack.md", &packed), ("real.md", &real)]);
+        assert_eq!(
+            pick(&vault, "word", &[], 10_000).expect("select"),
+            ["docs/real.md#Real"]
+        );
     }
 
     #[test]

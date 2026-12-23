@@ -132,34 +132,34 @@ fn longest_backtick_run(text: &str) -> usize {
 
 /// Read a pack file's text. Line endings are normalized first, so a checkout that turned
 /// them into CRLF does not count as edited.
-pub fn parse(text: &str) -> Result<ParsedPack> {
+/// The error says why, for the caller to say which file.
+pub fn parse(text: &str) -> std::result::Result<ParsedPack, String> {
     let text = text.replace("\r\n", "\n");
-    let not_a_pack = || VaultError::Validation("not a citadel pack".to_string());
+    let not_a_pack = || "not a citadel pack".to_string();
     let rest = text.strip_prefix(HEADER_PREFIX).ok_or_else(not_a_pack)?;
     let (version, rest) = rest.split_once('\n').ok_or_else(not_a_pack)?;
     if version != VERSION {
-        return Err(VaultError::Validation(format!(
+        return Err(format!(
             "unsupported pack version '{}'; this citadel reads {VERSION}",
             format_terminal_escaped(version)
-        )));
+        ));
     }
     let (json, rest) = rest.split_once('\n').ok_or_else(not_a_pack)?;
     let body = rest.strip_prefix("-->\n").ok_or_else(not_a_pack)?;
     let manifest: Manifest = serde_json::from_str(json).map_err(|e| {
-        VaultError::Validation(format!(
+        format!(
             "invalid pack manifest: {}",
             format_terminal_escaped(&e.to_string())
-        ))
+        )
     })?;
     if manifest.sections.is_empty() {
-        return Err(VaultError::Validation(
-            "invalid pack manifest: it lists no Section".to_string(),
-        ));
+        return Err("invalid pack manifest: it lists no Section".to_string());
     }
     // The line must also be the one Citadel writes: the hash is taken of the values, so it
     // alone would miss added keys or spacing.
-    let edited =
-        manifest_json(&manifest)? != json || pack_hash(&manifest, body)? != manifest.pack_sha256;
+    let written = manifest_json(&manifest).map_err(|e| e.to_string())?;
+    let hash = pack_hash(&manifest, body).map_err(|e| e.to_string())?;
+    let edited = written != json || hash != manifest.pack_sha256;
     Ok(ParsedPack { manifest, edited })
 }
 

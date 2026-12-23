@@ -260,6 +260,7 @@ fn refresh_keeps_edits_and_failed_rebuilds_from_being_lost() {
     ok(&vault, &["rm", "notes", "--yes"]);
     let err = fails(&vault, &["pack", "refresh", &file]);
     assert!(err.contains("source 'notes' not found"), "{err}");
+    assert!(err.contains(&format!("cannot refresh {file}")), "{err}");
     assert_eq!(std::fs::read_to_string(&file).expect("kept"), built);
 }
 
@@ -280,6 +281,7 @@ fn a_bad_or_hostile_file_is_a_clear_error_and_prints_no_raw_control_characters()
         for command in ["check", "refresh"] {
             let err = fails(&vault, &["pack", command, &file]);
             assert!(err.contains(expected), "{err}");
+            assert!(err.contains(&file), "{err}");
         }
     }
     let err = fails(&vault, &["pack", "check", &path(&vault, "vault")]);
@@ -511,15 +513,18 @@ fn the_database_is_never_overwritten_wherever_it_lives() {
     let db = vault.config().db_path();
     let elsewhere = vault.dir.path().join("elsewhere");
     std::fs::create_dir(&elsewhere).expect("mkdir");
-    let real = elsewhere.join("vault.db");
+    let real = elsewhere.join("data.sqlite");
     std::fs::rename(&db, &real).expect("move");
     std::os::unix::fs::symlink(&real, &db).expect("symlink");
     let linked = vault.dir.path().join("hard.db");
     std::fs::hard_link(&real, &linked).expect("link");
     let before = db_hash(&vault);
 
-    let beside = |suffix: &str| elsewhere.join(format!("vault.db{suffix}"));
-    for target in [real.clone(), linked, beside("-wal"), beside("-shm")] {
+    // Anything SQLite may name after the database, in any letter case.
+    let beside = ["", "-wal", "-shm", "-journal", "-mj0123"]
+        .map(|suffix| elsewhere.join(format!("data.sqlite{suffix}")));
+    let cased = ["DATA.SQLITE-WAL", "Data.Sqlite-Journal"].map(|name| elsewhere.join(name));
+    for target in beside.into_iter().chain(cased).chain([linked]) {
         let target = target.to_string_lossy().into_owned();
         let err = fails(
             &vault,
@@ -528,9 +533,14 @@ fn the_database_is_never_overwritten_wherever_it_lives() {
         assert!(err.contains("is the vault database"), "{target}: {err}");
     }
     assert_eq!(db_hash(&vault), before);
-    // Another file beside it is an ordinary file.
-    let beside = beside(".md").to_string_lossy().into_owned();
-    ok(&vault, &["pack", "build", "merge", "--output", &beside]);
+    // Other names beside it, and the same name elsewhere, are ordinary files.
+    for ordinary in [
+        elsewhere.join("notes.md"),
+        vault.dir.path().join("data.sqlite"),
+    ] {
+        let ordinary = ordinary.to_string_lossy().into_owned();
+        ok(&vault, &["pack", "build", "merge", "--output", &ordinary]);
+    }
 }
 
 #[test]
@@ -653,4 +663,17 @@ fn manifest_records_when_the_page_last_changed() {
         printed.contains(r#""last_changed_at":"2001\u002d02\u002d03T04:05:06Z""#),
         "{printed}"
     );
+}
+
+#[test]
+fn a_vault_that_cannot_be_read_names_the_pack() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    vault.sql("PRAGMA user_version = 99");
+    for (command, verb) in [("check", "check"), ("refresh", "refresh")] {
+        let err = fails(&vault, &["pack", command, &file]);
+        assert!(err.contains(&format!("cannot {verb} {file}")), "{err}");
+        assert!(err.contains("newer than"), "{err}");
+    }
 }
