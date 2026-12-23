@@ -1,3 +1,4 @@
+mod changes;
 mod impact;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -209,6 +210,29 @@ pub enum Commands {
 
         /// Entries shown per list and Source.
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
+
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Rank recorded Page changes by whether they are likely breaking.
+    Changes {
+        /// Only this Source (repeatable).
+        #[arg(long = "source", value_name = "NAME")]
+        sources: Vec<String>,
+
+        /// Only changes recorded within this duration (e.g. 24h, 7d).
+        #[arg(long, value_name = "DURATION")]
+        since: Option<String>,
+
+        /// Only the likely breaking changes.
+        #[arg(long)]
+        breaking: bool,
+
+        /// Maximum number of changes to print, after ranking.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
         limit: u32,
 
         /// Output as JSON.
@@ -568,6 +592,7 @@ fn checks_for_update(command: &Commands) -> bool {
             | Commands::Pack {
                 command: PackCommands::Check { json: true, .. }
             }
+            | Commands::Changes { json: true, .. }
             | Commands::Query {
                 format: QueryFormat::Json,
                 ..
@@ -744,6 +769,23 @@ fn dispatch_command<W: Write>(
             } else {
                 write_gaps(out, &report)?;
             }
+            Ok(())
+        }
+        Commands::Changes {
+            sources,
+            since,
+            breaking,
+            limit,
+            json,
+        } => {
+            let query = crate::changes::ChangesQuery {
+                sources,
+                since_secs: since.as_deref().map(parse_duration_secs).transpose()?,
+                breaking,
+                limit: usize::try_from(limit)?,
+            };
+            let report = crate::changes::report(&config, &query)?;
+            changes::write_report(&report, json, out)?;
             Ok(())
         }
         Commands::Sync { name, all, prune } => {
@@ -2708,6 +2750,189 @@ mod tests {
             &["skill", "install", "--path", &skills_str, "--force"],
         )
         .expect("repeat install with --force should succeed");
+    }
+}
+
+#[cfg(test)]
+mod changes_cli_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn run_args(vault_dir: &std::path::Path, args: &[&str]) -> anyhow::Result<String> {
+        let vault_str = vault_dir.to_string_lossy().into_owned();
+        let mut argv = vec!["citadel".to_string(), "--data-dir".to_string(), vault_str];
+        argv.extend(args.iter().map(|s| (*s).to_string()));
+        let cli = Cli::try_parse_from(argv)?;
+        let mut buf = Vec::new();
+        run_cli_with_writer(cli, &mut buf)?;
+        Ok(String::from_utf8(buf)?)
+    }
+
+    /// A vault whose Source `notes` lost a flag and gained a deprecation on one Page.
+    fn changed_vault() -> (tempfile::TempDir, tempfile::TempDir) {
+        let vault = tempdir().expect("vault tempdir");
+        let docs = tempdir().expect("docs tempdir");
+        let page = docs.path().join("a.md");
+        std::fs::write(&page, "# Sync \u{202e}guide\n\nUse `--full-refresh`.\n").expect("write");
+        let docs_path = docs.path().to_string_lossy().into_owned();
+        run_args(
+            vault.path(),
+            &[
+                "add",
+                &docs_path,
+                "--name",
+                "notes",
+                "--safety-level",
+                "none",
+            ],
+        )
+        .expect("add");
+        let old: Vec<String> = (0..11).map(|i| format!("`opt_{i:02}`")).collect();
+        std::fs::write(
+            &page,
+            format!(
+                "# Sync \u{202e}guide\n\nUse `--full-refresh`. {}\n",
+                old.join(" ")
+            ),
+        )
+        .expect("write");
+        run_args(vault.path(), &["sync", "notes"]).expect("sync");
+        std::fs::write(
+            &page,
+            "# Sync \u{202e}guide\n\nThis is deprecated \u{1b}[31m.\n",
+        )
+        .expect("write");
+        run_args(vault.path(), &["sync", "notes"]).expect("sync");
+        (vault, docs)
+    }
+
+    #[test]
+    fn changes_text_lists_rank_signals_and_counts_with_remote_text_escaped() {
+        let (vault, _docs) = changed_vault();
+        let out = run_args(vault.path(), &["changes"]).expect("changes");
+        assert!(out.contains("likely breaking  notes  a.md"), "{out}");
+        assert!(out.contains("  Sync \\u{202E}guide (changed 2"), "{out}");
+        assert!(out.contains(", +1/-1)"), "{out}");
+        assert!(
+            out.contains("  removed code: --full-refresh, opt_00, "),
+            "{out}"
+        );
+        assert!(out.contains("opt_08 (+2 more)"), "{out}");
+        assert!(
+            out.contains("  deprecation: This is deprecated \\x1b[31m."),
+            "{out}"
+        );
+        assert!(out.ends_with("1 likely breaking, 0 routine\n"), "{out}");
+        assert!(
+            !out.contains('\u{1b}') && !out.contains('\u{202e}'),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn changes_json_has_the_documented_shape() {
+        let (vault, _docs) = changed_vault();
+        let out = run_args(vault.path(), &["changes", "--json", "--since", "1d"]).expect("json");
+        let value: serde_json::Value = serde_json::from_str(&out).expect("json");
+        let change = &value["changes"][0];
+        assert_eq!(change["source"], "notes");
+        assert_eq!(change["uri"], "a.md");
+        assert_eq!(change["page_status"], "active");
+        assert_eq!(change["rank"], "likely_breaking");
+        assert_eq!(change["diff"], "complete");
+        assert_eq!(change["lines_added"], 1);
+        assert_eq!(change["lines_removed"], 1);
+        assert!(change["changed_at"].is_string() && change["title"].is_string());
+        assert_eq!(change["signals"][0]["kind"], "removed_code");
+        assert_eq!(change["signals"][0]["total"], 12);
+        assert_eq!(change["signals"][0]["evidence"][0], "--full-refresh");
+        assert_eq!(change["signals"][1]["kind"], "deprecation");
+        assert_eq!(
+            value["summary"],
+            serde_json::json!({"likely_breaking": 1, "routine": 0, "incomplete": 0, "omitted": 0})
+        );
+    }
+
+    #[test]
+    fn changes_passes_breaking_and_limit_on() {
+        let vault = tempdir().expect("vault tempdir");
+        let docs = tempdir().expect("docs tempdir");
+        let write = |name: &str, text: &str| {
+            std::fs::write(docs.path().join(name), text).expect("write");
+        };
+        write("a.md", "Use `--old-flag`.\n");
+        write("b.md", "one\n");
+        let docs_path = docs.path().to_string_lossy().into_owned();
+        run_args(vault.path(), &["add", &docs_path, "--name", "notes"]).expect("add");
+        write("a.md", "Use it.\n");
+        write("b.md", "two\n");
+        run_args(vault.path(), &["sync", "notes"]).expect("sync");
+
+        let out = run_args(vault.path(), &["changes", "--breaking"]).expect("breaking");
+        assert!(out.contains("a.md") && !out.contains("b.md"), "{out}");
+        let out = run_args(vault.path(), &["changes", "--limit", "1"]).expect("limit");
+        assert!(out.ends_with("1 left out by --limit\n"), "{out}");
+    }
+
+    #[test]
+    fn changes_since_leaves_out_what_is_older() {
+        let (vault, _docs) = changed_vault();
+        let conn = rusqlite::Connection::open(VaultConfig::new(vault.path()).db_path())
+            .expect("open vault");
+        conn.execute(
+            "UPDATE page_revisions
+             SET changed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 hours')",
+            [],
+        )
+        .expect("age the change");
+        for (since, shown) in [("1h", false), ("3h", true)] {
+            let out = run_args(vault.path(), &["changes", "--since", since]).expect(since);
+            assert_eq!(out.contains("a.md"), shown, "{since}: {out}");
+        }
+    }
+
+    #[test]
+    fn changes_prints_fifty_unless_told_otherwise() {
+        let cli = Cli::try_parse_from(["citadel", "changes"]).expect("parse");
+        assert!(matches!(cli.command, Commands::Changes { limit: 50, .. }));
+    }
+
+    #[test]
+    fn changes_parses_its_flags() {
+        let (vault, _docs) = changed_vault();
+        for bad in [
+            &["changes", "--limit", "0"][..],
+            &["changes", "--since", "0"],
+            &["changes", "--since", "soon"],
+            &["changes", "--source", "nope"],
+        ] {
+            assert!(run_args(vault.path(), bad).is_err(), "{bad:?}");
+        }
+        let args = [
+            "changes",
+            "--source",
+            "notes",
+            "--source",
+            "notes",
+            "--breaking",
+            "--limit",
+            "1",
+        ];
+        let out = run_args(vault.path(), &args).expect("flags");
+        assert!(out.contains("a.md"), "{out}");
+        let cli = Cli::try_parse_from(["citadel", "changes", "--json"]).expect("parse");
+        assert!(!checks_for_update(&cli.command));
+        let cli = Cli::try_parse_from(["citadel", "changes"]).expect("parse");
+        assert!(checks_for_update(&cli.command));
+    }
+
+    #[test]
+    fn changes_of_a_missing_vault_succeeds_with_nothing() {
+        let dir = tempdir().expect("tempdir");
+        let vault = dir.path().join("none");
+        let out = run_args(&vault, &["changes"]).expect("changes");
+        assert_eq!(out, "0 likely breaking, 0 routine\n");
+        assert!(!vault.exists());
     }
 }
 

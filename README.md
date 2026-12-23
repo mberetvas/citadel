@@ -299,6 +299,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel impact [PATH] [--since D] [--exclude GLOB]... [--check] [--json]` | List the files at or under `PATH` (default `.`) that cite a documentation page which is gone, failing or changed (see [Doc impact](#doc-impact)). |
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
 | `citadel gaps [NAME] [--limit N] [--json]` | Report what web Sources' active pages link to and the vault lacks. Reads only; see [Coverage gaps](#coverage-gaps). |
+| `citadel changes [--source NAME]... [--since DUR] [--breaking] [--limit N] [--json]` | Rank the recorded Page changes by whether they are likely breaking: removed code names, removed headings and new deprecation notices. Reads only the vault (default 50 changes). [Example and limits](#what-changed-and-does-it-matter). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
 | `citadel pack build "<TERMS>" [--source NAME]... [--max-words N] [--output FILE] [--force]` | Write the best-matching Sections as one Markdown file with a manifest (default 3000 words). |
@@ -384,6 +385,31 @@ citadel pack refresh docs/dbt-pack.md
 ```
 
 A pack kept inside a local Source is never packed into itself. Citadel does not write a pack over its database or inside its data directory. The budget (`--max-words`) counts words, not tokens: Citadel ships no model tokenizer. `check` says whether the packed text is still in the vault; it does not look for better matches added since (`refresh` does). It compares with the vault on that machine, so sync first.
+
+### What changed, and does it matter
+
+After a few Syncs, `citadel changes` puts the changes that are likely to break something first:
+
+```text
+$ citadel changes --since 7d
+likely breaking  demo  guide.md
+  CLI guide (changed 2026-12-23T00:00:50Z, +4/-9)
+  removed code: --full-refresh, DBT_PROFILES_DIR, etc/dbt
+  removed heading: Full refresh
+routine  demo  intro.md
+  Intro (changed 2026-12-23T00:00:50Z, +1/-1)
+1 likely breaking, 1 routine
+```
+
+Read "likely" as a guess:
+
+- Only the last recorded change of a Page is seen, and at most 64 KB of its diff. The output marks an incomplete one.
+- A removal is missed while the Page still mentions the name anywhere, a comment included. One can be reported that is none when markup now splits the name.
+- Deprecation notices are found by English words that stand on one line.
+- Raw HTML is read best effort, and only for deprecation notices.
+- A 2 MB Page with 100,000 names takes roughly 50 to 100 times its size in memory.
+
+The [specification](Docs/SPEC.md#ranked-changes-changes) has the exact rules and limits.
 
 ### Update checks
 

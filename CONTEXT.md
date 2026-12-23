@@ -118,3 +118,7 @@ A Page whose latest fetch or parse failed, including a body that was cut off (tr
 **Doc impact**:
 The local files that cite a Page which is Stale, an Error page or recently changed.
 _Avoid_: link check, broken links
+
+**Breaking signal**:
+A sign that a Page's last recorded change is likely to break something: a removed code name, a removed heading or a new deprecation notice. A rule of thumb, never proof.
+_Avoid_: breaking change (the thing itself, which Citadel cannot know)

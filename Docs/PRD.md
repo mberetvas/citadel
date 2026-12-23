@@ -94,6 +94,7 @@ Data and software engineers rely heavily on external documentation (APIs, framew
 | **FR-4.9** | **Coverage gaps (`citadel gaps`):** Report what a web source's active pages link to and no stored page is at, separating what the source's scope would store from what it keeps out, and suggest what to do, offline and without changing anything. Only links in the stored text are seen, and a source without active pages is reported as not checked. | Should |
 | **FR-4.10** | **Doc impact (`citadel impact`):** List the local files that cite a stored page which is gone, failing or recently changed, offline and read-only, with an exit status usable as a check. | Should |
 | **FR-4.11** | **Context packs (`citadel pack`):** Export the Sections matching a search, within a word budget, as one file that can be committed to a repository, checked later against the vault and rebuilt. Read-only on the vault. | Could |
+| **FR-4.12** | **Ranked changes (`citadel changes`):** List recorded Page changes with those likely to break something (removed code names or headings, new deprecation notices) first, from the vault alone and without writing to it. | Should |
 
 ### 4.5 Lightweight Management UI
 | ID | Requirement | Priority |
