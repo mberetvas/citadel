@@ -508,16 +508,18 @@ mod tests {
         assert_eq!(fs::read(vault.config.db_path()).unwrap(), before);
 
         let conn = Connection::open(vault.config.db_path()).unwrap();
-        let batch = |after, since| load_batch(&conn, after, since, None, 2).unwrap();
-        let (rows, upto) = batch(0, None).unwrap();
+        let batch = |after, since, names| load_batch(&conn, after, since, names, 2).unwrap();
+        let (rows, upto) = batch(0, None, None).unwrap();
         assert_eq!(rows.len(), 2);
-        let (rest, last) = batch(upto, None).unwrap();
+        let (rest, last) = batch(upto, None, None).unwrap();
         assert_eq!(rest.len(), 1);
-        assert!(batch(last, None).is_none());
+        assert!(batch(last, None, None).is_none());
         // A filter that matches nothing still ends each read after `size` revisions.
-        let (rows, upto) = batch(0, Some(i64::MAX)).unwrap();
-        assert!(rows.is_empty());
-        assert!(upto < last);
+        for (since, names) in [(Some(i64::MAX), None), (None, Some("[]"))] {
+            let (rows, upto) = batch(0, since, names).unwrap();
+            assert!(rows.is_empty());
+            assert!(upto < last);
+        }
     }
 
     #[tokio::test]
@@ -625,7 +627,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_limit_keeps_the_first_of_the_ranking_not_of_the_vault() {
-        for routine in [1, BATCH] {
+        // One batch, and one more change than a batch holds.
+        for routine in [1, 100] {
             let vault = Vault::new();
             let names: Vec<String> = (0..routine).map(|i| format!("a{i:03}.md")).collect();
             let mut pages: Vec<_> = names
@@ -645,7 +648,8 @@ mod tests {
     #[tokio::test]
     async fn no_more_than_the_limit_and_one_batch_is_held() {
         let vault = Vault::new();
-        let names: Vec<String> = (0..2 * BATCH + 1).map(|i| format!("p{i:03}.md")).collect();
+        // Rule 7 says 100 revisions a read: two batches and one more.
+        let names: Vec<String> = (0..201).map(|i| format!("p{i:03}.md")).collect();
         let pages: Vec<_> = names
             .iter()
             .map(|n| (n.as_str(), PLAIN.0, PLAIN.1))
@@ -655,13 +659,14 @@ mod tests {
 
         report(&vault.config, &ChangesQuery { limit: 3, ..all() }).unwrap();
 
-        assert_eq!(LARGEST_HELD.get(), 3 + BATCH);
+        assert_eq!(LARGEST_HELD.get(), 103);
     }
 
     #[tokio::test]
     async fn each_batch_has_its_own_read_and_is_judged_outside_it() {
         let vault = Vault::new();
-        let names: Vec<String> = (0..2 * BATCH + 1).map(|i| format!("p{i:03}.md")).collect();
+        // Rule 7 says 100 revisions a read: two batches and one more.
+        let names: Vec<String> = (0..201).map(|i| format!("p{i:03}.md")).collect();
         let pages: Vec<_> = names
             .iter()
             .map(|n| (n.as_str(), PLAIN.0, PLAIN.1))
@@ -677,9 +682,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_named_source_must_exist() {
+        let vault = Vault::new();
+        vault.source("one", &[("a.md", FLAG, NO_FLAG)]).await;
+        for names in [["one", "nope"], ["nope", "one"]] {
+            let query = ChangesQuery {
+                sources: names.map(String::from).to_vec(),
+                ..all()
+            };
+            assert!(report(&vault.config, &query).is_err(), "{names:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_exactly_at_the_cutoff_counts() {
+        let vault = Vault::new();
+        vault.source("docs", &[("a.md", FLAG, NO_FLAG)]).await;
+        vault.changed_at("a.md", "1970-01-01T00:01:40Z");
+        let conn = Connection::open(vault.config.db_path()).unwrap();
+        let since = |cutoff| {
+            let (rows, _) = load_batch(&conn, 0, Some(cutoff), None, 100)
+                .unwrap()
+                .unwrap();
+            rows.len()
+        };
+        assert_eq!((since(100), since(101)), (1, 0));
+    }
+
+    #[tokio::test]
     async fn every_batch_is_read() {
         let vault = Vault::new();
-        let names: Vec<String> = (0..BATCH + 1).map(|i| format!("p{i:03}.md")).collect();
+        let names: Vec<String> = (0..101).map(|i| format!("p{i:03}.md")).collect();
         let pages: Vec<_> = names
             .iter()
             .map(|n| (n.as_str(), PLAIN.0, PLAIN.1))
@@ -688,8 +721,8 @@ mod tests {
 
         let report = report(&vault.config, &all()).unwrap();
 
-        assert_eq!(report.summary.routine, BATCH + 1);
+        assert_eq!(report.summary.routine, 101);
         assert_eq!(report.changes.len(), 50);
-        assert_eq!(report.summary.omitted, BATCH + 1 - 50);
+        assert_eq!(report.summary.omitted, 51);
     }
 }
