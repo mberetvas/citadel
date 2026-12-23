@@ -326,7 +326,7 @@ routine  demo  intro.md
 1 likely breaking, 1 routine
 ```
 
-The signals are a rule of thumb, so read "likely" as that. Citadel keeps one diff per Page, so only the last recorded change of a Page is seen. A diff that is cut at 64 KB, omitted by a safety policy change or no longer fitting the Page can hide signals, and the output says so. The deprecation phrases are English. Text in HTML blocks is read best effort: tags and comments are dropped, `<br>` and block tags separate words, `<style>` and `<script>` content is skipped, and entities other than `&nbsp;` and `&amp;` are not decoded. A 2 MB Page with 100,000 names takes roughly 50 times its size in memory.
+The signals are a rule of thumb, so read "likely" as that. Citadel keeps one diff per Page, so only the last recorded change of a Page is seen. A diff that is cut at 64 KB, omitted by a safety policy change or no longer fitting the Page can hide signals, and the output says so. The deprecation phrases are English. In raw HTML, tags and comments are out, and every tag but the inline ones (`a abbr acronym b bdi bdo big cite code data del dfn em font i ins kbd mark nobr q s samp small span strike strong sub sup time tt u var wbr`) separates words. HTML blocks are read best effort: the content of `<style>` and `<script>` is skipped, and entities other than `&nbsp;` and `&amp;` are not decoded. A deprecation phrase wrapped over two lines is missed. A leading `.`, `:` or `/` is dropped from a name, so `.env` is looked for as `env`: its removal can be missed, never invented. A 2 MB Page with 100,000 names takes roughly 50 times its size in memory.
 
 ### Update checks
 
