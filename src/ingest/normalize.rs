@@ -12,7 +12,7 @@ use super::safety::{
 /// Maximum byte size retained for stored unified diffs (64 KB).
 pub const MAX_DIFF_BYTES: usize = 64 * 1024;
 
-const DIFF_TRUNCATION_SUFFIX: &str = "\n... [truncated at 64 KB]";
+pub(crate) const DIFF_TRUNCATION_SUFFIX: &str = "\n... [truncated at 64 KB]";
 
 const VOLATILE_FRONTMATTER_KEYS: [&str; 6] = [
     "created",

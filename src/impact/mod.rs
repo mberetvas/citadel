@@ -1,4 +1,558 @@
 //! `citadel impact`: which local files cite documentation Pages that changed, failed or
-//! disappeared.
+//! disappeared. Reads the vault and local files only.
 
-pub mod scan;
+mod scan;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use url::Url;
+
+use crate::config::VaultConfig;
+use crate::error::{Result, VaultError};
+use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
+use crate::ingest::persist::DIFF_OMITTED;
+use crate::ingest::read_vault;
+
+/// What became of a cited Page, most urgent first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    /// The Page is Stale.
+    Gone,
+    /// The Page is an Error page.
+    Failing,
+    /// An active Page with a change recorded inside the window.
+    Changed,
+    Current,
+}
+
+/// One place that cites a Page.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Citation {
+    pub file: String,
+    pub line: u32,
+}
+
+/// A cited Page that is gone, failing or changed.
+#[derive(Debug, Serialize)]
+pub struct AffectedPage {
+    pub source: String,
+    pub uri: String,
+    pub verdict: Verdict,
+    /// When the change was recorded; with the line counts, `None` unless `changed`.
+    pub changed_at: Option<String>,
+    /// `None` also when the stored diff was omitted because the safety policy tightened.
+    pub lines_added: Option<u64>,
+    pub lines_removed: Option<u64>,
+    /// The stored diff was cut at its size cap, so the counts are too low.
+    pub diff_truncated: bool,
+    pub cited_at: Vec<Citation>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Summary {
+    pub files_scanned: usize,
+    /// Distinct URLs, as compared with Pages.
+    pub urls: usize,
+    pub gone: usize,
+    pub failing: usize,
+    pub changed: usize,
+    pub current: usize,
+    pub not_in_vault: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    /// The affected Pages only, by verdict, URI and Source.
+    pub pages: Vec<AffectedPage>,
+    pub summary: Summary,
+    pub warnings: Vec<String>,
+}
+
+/// The parts of a URL that decide which Page it cites.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct UrlKey {
+    host: String,
+    port: Option<u16>,
+    path: String,
+    query: Option<String>,
+}
+
+impl UrlKey {
+    /// `None` for anything but an `http(s)` URL with a host. The scheme and the fragment are
+    /// left out, as are a trailing `/` and index file name.
+    fn parse(raw: &str) -> Option<Self> {
+        let url = Url::parse(raw).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let path = url.path().trim_end_matches('/');
+        let path = ["/index.html", "/index.htm", "/index"]
+            .iter()
+            .find_map(|index| path.strip_suffix(index))
+            .unwrap_or(path)
+            .trim_end_matches('/');
+        Some(Self {
+            host: url.host_str()?.to_string(),
+            port: url.port(),
+            path: path.to_string(),
+            query: url.query().filter(|q| !q.is_empty()).map(str::to_string),
+        })
+    }
+}
+
+/// One stored Page that a cited URL can match.
+struct StoredPage {
+    id: i64,
+    source: String,
+    uri: String,
+    verdict: Verdict,
+    changed_at: Option<String>,
+}
+
+/// Report on the Pages cited by the files at `root`, counting changes of the last
+/// `since_secs` seconds.
+pub fn impact(
+    config: &VaultConfig,
+    root: &Path,
+    since_secs: i64,
+    excludes: &[String],
+) -> Result<Report> {
+    if since_secs <= 0 {
+        return Err(VaultError::Validation(
+            "--since must be longer than zero".into(),
+        ));
+    }
+    let scan = scan::scan(root, excludes)?;
+    let mut cited: BTreeMap<UrlKey, BTreeSet<Citation>> = BTreeMap::new();
+    for found in scan.urls {
+        if let Some(key) = UrlKey::parse(&found.url) {
+            cited.entry(key).or_default().insert(Citation {
+                file: found.file,
+                line: found.line,
+            });
+        }
+    }
+    let mut summary = Summary {
+        files_scanned: scan.files_scanned,
+        urls: cited.len(),
+        ..Summary::default()
+    };
+    let matched = read_vault(
+        config,
+        || Ok(None),
+        |conn| match_pages(conn, &cited, since_secs, &mut summary).map(Some),
+    )?;
+    let mut pages = matched.unwrap_or_else(|| {
+        summary.not_in_vault = cited.len();
+        Vec::new()
+    });
+    pages.sort_by(|a, b| (a.verdict, &a.uri, &a.source).cmp(&(b.verdict, &b.uri, &b.source)));
+    Ok(Report {
+        pages,
+        summary,
+        warnings: scan.warnings,
+    })
+}
+
+/// Match every cited URL to its Pages, count them by verdict and return the affected ones.
+fn match_pages(
+    conn: &Connection,
+    cited: &BTreeMap<UrlKey, BTreeSet<Citation>>,
+    since_secs: i64,
+    summary: &mut Summary,
+) -> Result<Vec<AffectedPage>> {
+    let index = index_pages(conn, since_secs)?;
+    let mut hits: BTreeMap<i64, (&StoredPage, BTreeSet<Citation>)> = BTreeMap::new();
+    for (key, citations) in cited {
+        let found = index.get(key).or_else(|| {
+            key.query.as_ref()?;
+            index.get(&UrlKey {
+                query: None,
+                ..key.clone()
+            })
+        });
+        let Some(found) = found else {
+            summary.not_in_vault += 1;
+            continue;
+        };
+        for page in found.values() {
+            hits.entry(page.id)
+                .or_insert_with(|| (page, BTreeSet::new()))
+                .1
+                .extend(citations.iter().cloned());
+        }
+    }
+
+    let mut diff_of = conn.prepare("SELECT unified_diff FROM page_revisions WHERE page_id = ?1")?;
+    let mut affected = Vec::new();
+    for (page, citations) in hits.into_values() {
+        let count = match page.verdict {
+            Verdict::Gone => &mut summary.gone,
+            Verdict::Failing => &mut summary.failing,
+            Verdict::Changed => &mut summary.changed,
+            Verdict::Current => &mut summary.current,
+        };
+        *count += 1;
+        if page.verdict == Verdict::Current {
+            continue;
+        }
+        let mut entry = AffectedPage {
+            source: page.source.clone(),
+            uri: page.uri.clone(),
+            verdict: page.verdict,
+            changed_at: None,
+            lines_added: None,
+            lines_removed: None,
+            diff_truncated: false,
+            cited_at: citations.into_iter().collect(),
+        };
+        if page.verdict == Verdict::Changed {
+            entry.changed_at = page.changed_at.clone();
+            let diff: String = diff_of.query_row([page.id], |row| row.get(0))?;
+            if diff != DIFF_OMITTED {
+                let (added, removed) = count_lines(&diff);
+                entry.lines_added = Some(added);
+                entry.lines_removed = Some(removed);
+                entry.diff_truncated = diff.ends_with(DIFF_TRUNCATION_SUFFIX);
+            }
+        }
+        affected.push(entry);
+    }
+    Ok(affected)
+}
+
+/// The vault's Pages by URL, one per Source: URIs of one Source that compare equal are
+/// copies of one document (a Sync marks a merged URL alias Stale), so the active one
+/// speaks for it, a changed one first, then an Error page.
+fn index_pages(
+    conn: &Connection,
+    since_secs: i64,
+) -> Result<HashMap<UrlKey, BTreeMap<i64, StoredPage>>> {
+    // A revision of an empty previous hash is the first content of a Page whose first
+    // fetch failed, not a change.
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.source_id, s.name, p.uri, p.status, r.changed_at,
+                COALESCE(r.previous_hash != '' AND r.changed_at >= strftime(
+                    '%Y-%m-%dT%H:%M:%SZ', max(unixepoch('now') - ?1, 0), 'unixepoch'), 0)
+         FROM pages p
+         JOIN sources s ON s.id = p.source_id
+         LEFT JOIN page_revisions r ON r.page_id = p.id
+         ORDER BY p.uri",
+    )?;
+    let mut rows = stmt.query(params![since_secs])?;
+    let mut index: HashMap<UrlKey, BTreeMap<i64, StoredPage>> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let uri: String = row.get(3)?;
+        let Some(key) = UrlKey::parse(&uri) else {
+            continue;
+        };
+        let status: String = row.get(4)?;
+        let verdict = match status.as_str() {
+            "stale" => Verdict::Gone,
+            "error" => Verdict::Failing,
+            _ if row.get(6)? => Verdict::Changed,
+            _ => Verdict::Current,
+        };
+        let page = StoredPage {
+            id: row.get(0)?,
+            source: row.get(2)?,
+            uri,
+            verdict,
+            changed_at: row.get(5)?,
+        };
+        let by_source = index.entry(key).or_default();
+        let source_id = row.get(1)?;
+        if by_source
+            .get(&source_id)
+            .is_none_or(|held| preference(page.verdict) < preference(held.verdict))
+        {
+            by_source.insert(source_id, page);
+        }
+    }
+    Ok(index)
+}
+
+/// Which of one Source's copies of a document to report: the lowest.
+fn preference(verdict: Verdict) -> u8 {
+    match verdict {
+        Verdict::Changed => 0,
+        Verdict::Current => 1,
+        Verdict::Failing => 2,
+        Verdict::Gone => 3,
+    }
+}
+
+/// Lines added and removed by a stored unified diff: those inside its hunks.
+fn count_lines(diff: &str) -> (u64, u64) {
+    diff.lines()
+        .skip_while(|line| !line.starts_with("@@"))
+        .fold((0, 0), |(added, removed), line| match line.chars().next() {
+            Some('+') => (added + 1, removed),
+            Some('-') => (added, removed + 1),
+            _ => (added, removed),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const RECENT: &str = "-1 day";
+    const OLD: &str = "-60 days";
+    const MONTH: i64 = 30 * 86_400;
+
+    struct Fixture {
+        vault: TempDir,
+        repo: TempDir,
+        config: VaultConfig,
+        conn: Connection,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let vault = tempfile::tempdir().expect("vault");
+            let repo = tempfile::tempdir().expect("repo");
+            let config = VaultConfig::new(vault.path());
+            let conn = crate::db::open_rw_db(&config.db_path()).expect("db");
+            for (id, name) in [(1, "alpha"), (2, "beta")] {
+                conn.execute(
+                    "INSERT INTO sources (id, name, kind, origin) VALUES (?1, ?2, 'web', ?2)",
+                    params![id, name],
+                )
+                .expect("source");
+            }
+            Self {
+                vault,
+                repo,
+                config,
+                conn,
+            }
+        }
+
+        fn page(&self, source_id: i64, uri: &str, status: &str) -> i64 {
+            self.conn
+                .execute(
+                    "INSERT INTO pages (source_id, uri, content_md, content_hash, status)
+                     VALUES (?1, ?2, 'body', 'h', ?3)",
+                    params![source_id, uri, status],
+                )
+                .expect("page");
+            self.conn.last_insert_rowid()
+        }
+
+        fn change(&self, page_id: i64, previous_hash: &str, diff: &str, age: &str) {
+            self.conn
+                .execute(
+                    "INSERT INTO page_revisions
+                         (page_id, previous_hash, new_hash, unified_diff, changed_at)
+                     VALUES (?1, ?2, 'n', ?3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?4))",
+                    params![page_id, previous_hash, diff, age],
+                )
+                .expect("revision");
+        }
+
+        fn cite(&self, file: &str, content: &str) {
+            fs::write(self.repo.path().join(file), content).expect("write");
+        }
+
+        fn run(&self) -> Report {
+            impact(&self.config, self.repo.path(), MONTH, &[]).expect("impact")
+        }
+    }
+
+    fn found(report: &Report) -> Vec<(Verdict, &str, &str)> {
+        report
+            .pages
+            .iter()
+            .map(|p| (p.verdict, p.uri.as_str(), p.source.as_str()))
+            .collect()
+    }
+
+    fn lines(citations: &[Citation]) -> Vec<u32> {
+        citations.iter().map(|c| c.line).collect()
+    }
+
+    #[test]
+    fn urls_match_pages_whatever_their_scheme_slash_index_or_fragment() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/guide", "stale");
+        f.page(1, "https://ex.com/", "stale");
+        f.cite(
+            "a.md",
+            "http://EX.com/guide\nhttps://ex.com:443/guide/#intro\n\
+             https://ex.com/guide/index.html https://ex.com/guide/index.htm\n\
+             https://ex.com/guide/index\nhttps://ex.com/index.html\n\
+             https://ex.com:8443/guide https://ex.com/guides https://ex.com/Guide",
+        );
+        let report = f.run();
+        assert_eq!(
+            found(&report),
+            [
+                (Verdict::Gone, "https://ex.com/", "alpha"),
+                (Verdict::Gone, "https://ex.com/guide", "alpha"),
+            ]
+        );
+        assert_eq!(lines(&report.pages[1].cited_at), [1, 2, 3, 4]);
+        assert_eq!(report.summary.gone, 2);
+        assert_eq!(report.summary.not_in_vault, 3);
+        assert_eq!(report.summary.urls, 5);
+    }
+
+    #[test]
+    fn a_query_matches_its_own_page_before_the_page_without_one() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/a", "stale");
+        f.page(1, "https://ex.com/a?v=2", "error");
+        f.page(1, "https://ex.com/b?v=2", "stale");
+        f.cite(
+            "a.md",
+            "https://ex.com/a?v=2\nhttps://ex.com/a?v=3\nhttps://ex.com/b",
+        );
+        let report = f.run();
+        assert_eq!(
+            found(&report),
+            [
+                (Verdict::Gone, "https://ex.com/a", "alpha"),
+                (Verdict::Failing, "https://ex.com/a?v=2", "alpha"),
+            ]
+        );
+        assert_eq!(lines(&report.pages[0].cited_at), [2]);
+        assert_eq!(report.summary.not_in_vault, 1);
+    }
+
+    #[test]
+    fn a_page_in_two_sources_counts_once_for_each() {
+        let f = Fixture::new();
+        f.page(2, "https://ex.com/a", "stale");
+        f.page(1, "https://ex.com/a", "stale");
+        f.cite("a.md", "https://ex.com/a https://ex.com/a/\n");
+        let report = f.run();
+        assert_eq!(
+            found(&report),
+            [
+                (Verdict::Gone, "https://ex.com/a", "alpha"),
+                (Verdict::Gone, "https://ex.com/a", "beta"),
+            ]
+        );
+        assert_eq!(lines(&report.pages[0].cited_at), [1]);
+    }
+
+    #[test]
+    fn an_active_copy_speaks_for_a_stale_alias_of_the_same_source() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/a", "active");
+        f.page(1, "https://ex.com/a/", "stale");
+        f.cite("a.md", "https://ex.com/a/");
+        let report = f.run();
+        assert!(report.pages.is_empty(), "{:?}", report.pages);
+        assert_eq!(report.summary.current, 1);
+    }
+
+    #[test]
+    fn verdicts_follow_status_then_the_window() {
+        let f = Fixture::new();
+        let gone = f.page(1, "https://ex.com/gone", "stale");
+        f.change(gone, "p", "", RECENT);
+        f.page(1, "https://ex.com/failing", "error");
+        let changed = f.page(1, "https://ex.com/changed", "active");
+        f.change(changed, "p", "@@ -1 +1,2 @@\n-a\n+b\n+c\n", RECENT);
+        let old = f.page(1, "https://ex.com/old", "active");
+        f.change(old, "p", "@@ -1 +1 @@\n-a\n+b\n", OLD);
+        f.page(1, "https://ex.com/new", "active");
+        let first_content = f.page(1, "https://ex.com/first", "active");
+        f.change(first_content, "", "@@ -0,0 +1 @@\n+a\n", RECENT);
+        f.cite(
+            "a.md",
+            "https://ex.com/new https://ex.com/old https://ex.com/first\n\
+             https://ex.com/changed https://ex.com/failing https://ex.com/gone",
+        );
+        let report = f.run();
+        assert_eq!(
+            found(&report),
+            [
+                (Verdict::Gone, "https://ex.com/gone", "alpha"),
+                (Verdict::Failing, "https://ex.com/failing", "alpha"),
+                (Verdict::Changed, "https://ex.com/changed", "alpha"),
+            ]
+        );
+        let s = &report.summary;
+        assert_eq!((s.gone, s.failing, s.changed, s.current), (1, 1, 1, 3));
+        assert!(report.pages[0].changed_at.is_none());
+        assert_eq!(report.pages[0].lines_added, None);
+        let changed = &report.pages[2];
+        assert!(changed.changed_at.is_some());
+        assert_eq!(
+            (changed.lines_added, changed.lines_removed),
+            (Some(2), Some(1))
+        );
+        assert!(!changed.diff_truncated);
+
+        // A longer window takes the old change in.
+        let wide = impact(&f.config, f.repo.path(), 90 * 86_400, &[]).expect("impact");
+        assert_eq!(wide.summary.changed, 2);
+        // A window reaching before 1970 takes every change in.
+        let all = impact(&f.config, f.repo.path(), i64::MAX, &[]).expect("impact");
+        assert_eq!(all.summary.changed, 2);
+    }
+
+    #[test]
+    fn counts_hunk_lines_only_and_marks_cut_or_omitted_diffs() {
+        let f = Fixture::new();
+        let cut = f.page(1, "https://ex.com/a", "active");
+        let diff = format!(
+            "--- previous\n+++ current\n@@ -1 +1 @@\n+++ x\n--- y\n z{DIFF_TRUNCATION_SUFFIX}"
+        );
+        f.change(cut, "p", &diff, RECENT);
+        let omitted = f.page(1, "https://ex.com/b", "active");
+        f.change(omitted, "p", DIFF_OMITTED, RECENT);
+        f.cite("a.md", "https://ex.com/a https://ex.com/b");
+        let report = f.run();
+        let cut = &report.pages[0];
+        assert_eq!((cut.lines_added, cut.lines_removed), (Some(1), Some(1)));
+        assert!(cut.diff_truncated);
+        let omitted = &report.pages[1];
+        assert_eq!((omitted.lines_added, omitted.lines_removed), (None, None));
+        assert!(omitted.changed_at.is_some());
+    }
+
+    #[test]
+    fn a_window_of_zero_is_refused() {
+        let f = Fixture::new();
+        let err = impact(&f.config, f.repo.path(), 0, &[]).expect_err("zero");
+        assert!(matches!(err, VaultError::Validation(_)), "{err}");
+    }
+
+    #[test]
+    fn a_run_leaves_the_vault_as_it_was() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/a", "stale");
+        f.cite("a.md", "https://ex.com/a");
+        let db = f.config.db_path();
+        let wal = f.vault.path().join("vault.db-wal");
+        let before = (fs::read(&db).expect("db"), fs::read(&wal).expect("wal"));
+        f.run();
+        assert_eq!(
+            before,
+            (fs::read(&db).expect("db"), fs::read(&wal).expect("wal"))
+        );
+    }
+
+    #[test]
+    fn a_missing_vault_is_not_created() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path().join("vault"));
+        fs::write(dir.path().join("a.md"), "https://ex.com/a").expect("write");
+        let report = impact(&config, dir.path(), MONTH, &[]).expect("impact");
+        assert_eq!(report.summary.not_in_vault, 1);
+        assert!(report.pages.is_empty());
+        assert!(!config.data_dir.exists());
+    }
+}
