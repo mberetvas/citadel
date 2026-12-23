@@ -387,8 +387,8 @@ fn rank(page: &StoredPage, group: usize, cited: &[u8]) -> (bool, usize, u8, u8) 
     let state = match page.verdict {
         Verdict::Changed => 0,
         Verdict::Current => 1,
-        Verdict::Failing => 2,
-        Verdict::Gone => 3,
+        // Gone already ranks last on its own.
+        Verdict::Failing | Verdict::Gone => 2,
     };
     (page.verdict == Verdict::Gone, group, spelling, state)
 }
@@ -749,6 +749,10 @@ mod tests {
                 ["/a/index.md", "/a/index.html.md"],
                 "/a/index.html.md",
             ),
+            // The page before a Markdown address, though its URI sorts after it.
+            ("/a/index.md", ["/a.md", "/a/index.html"], "/a/index.html"),
+            // The cited query before the cited spelling.
+            ("/a.md?v=1", ["/a.md", "/a?v=1"], "/a?v=1"),
             // The cited spelling before the page.
             ("/a/index.md", ["/a", "/a/index.md"], "/a/index.md"),
             // Without its query before the page of a Markdown address.
@@ -769,6 +773,18 @@ mod tests {
                 "{cited} {stored:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_cited_spelling_speaks_before_the_state_of_another() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/a", "error");
+        f.page(1, "https://ex.com/a.md", "active");
+        f.cite("a.md", "https://ex.com/a");
+        assert_eq!(
+            found(&f.run()),
+            [(Verdict::Failing, "https://ex.com/a", "alpha")]
+        );
     }
 
     #[test]
