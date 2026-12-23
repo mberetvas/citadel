@@ -140,10 +140,11 @@ src/
       markdown.rs
       stamp.rs       # `SafetyStamp`: a Page's applied levels vs its Source (pending, replayable)
   changes/
-    mod.rs           # `citadel changes`: batched vault read, ranking, text rendering
+    mod.rs           # `citadel changes`: batched vault read and ranking
     signals.rs       # Breaking signals from a stored diff and the current Page content
   cli/
     mod.rs           # clap commands and their output
+    changes.rs       # Text and JSON output of `citadel changes`
     escape.rs        # Terminal escaping of remote text (controls, ESC, covert Unicode)
   mcp/
     mod.rs           # stdio JSON-RPC server + `query` and `manage` tool handlers
@@ -592,7 +593,7 @@ Reads each Page with a `page_revisions` row inside the `--since` window (any sta
 
 The Page's previous version is rebuilt by applying the stored diff in reverse to the current content, and both versions are read as whole Markdown documents:
 
-- **`removed_code`:** an identifier from a code span or code block of the previous version that the current content no longer names. A name is still there when it occurs with no letter, digit or `_` directly before or after it and is not part of a longer `-`, `.` or `:` name.
+- **`removed_code`:** an identifier from a code span or code block of the previous version that the current content no longer names. A name is still there when it occurs with no letter, digit or `_` directly before or after it, is not continued by `-`, `.` or `:` and a letter or digit, and is not preceded by a letter or digit and `-`; letters of scripts written without spaces do not count.
 - **`removed_heading`:** an ATX or setext heading of the previous version whose plain text the current content has no heading for (case, whitespace and level ignored).
 - **`deprecation`:** an added line whose plain text holds an English deprecation phrase (`deprecated`, `no longer supported`, `will be removed`, `sunset`, ...) that no removed line of the Page had.
 
