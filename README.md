@@ -297,6 +297,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel list [--json] [--totals]` | List configured sources, page counts, health status, safety level (`SAFETY`), pages with stripped content (`STRIPS`), and the storage size of each source (`SIZE` column, an estimate in B/KB/MB/GB), with a total line under the table: `Sources: 412.0 MB · database file: 530.4 MB`. `--json` adds `size_bytes` per source; `--totals` prints only the total line (`--totals --json`: `sources_bytes`, `database_file_bytes`). |
 | `citadel show <NAME> [--json]` | Inspect source details, safety level (pages pending re-sanitization, pages with strips), size breakdown (page text, sections, search index, last changes), recent sync runs, and stale/error pages. |
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
+| `citadel gaps [NAME] [--limit N] [--json]` | Report what web Sources' active pages link to and the vault lacks. Reads only; see [Coverage gaps](#coverage-gaps). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
 | `citadel ui [--port PORT] [--no-open]` | Launch the embedded local Web UI server on `127.0.0.1` (default port 4317; falls back to a free port if 4317 is taken). |
@@ -309,6 +310,42 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux). |
 
 All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the vault data directory.
+
+### Coverage gaps
+
+```text
+$ citadel gaps docs
+docs: 2 pages stored (max_pages 2)
+  missed (1 URL; linking pages, URL):
+       2  https://docs.example.org/guide/reference
+  out of scope (1 URL):
+    /api/  1 URL, linked from 1 page
+  external (1 URL):
+    github.com  1 URL, linked from 1 page
+  hint: The page budget is probably used up (2 pages stored, max_pages 2): `citadel edit docs --max-pages 100 --sync`. A new Source or --include patterns would cover the top out-of-scope group. --include patterns replace the path prefix, so list that too.
+```
+
+- `missed`: the Source's scope would store it, but no page is stored under this URL. `out of scope`: same host and port (equal when both use their own scheme's default port, or both name the same other port), but the path prefix or a pattern keeps it out. `external`: another host or port.
+- A URL can stay `missed` for several reasons. The known ones include:
+  - the page budget (`--max-pages`) ran out; Markdown twins, redirects and duplicates use it too, so it can run out before that many pages are stored;
+  - its path is deeper than `--max-depth` allows, or `robots.txt` disallows it;
+  - the crawl never finds it: links are followed from HTML pages, not from Markdown ones, and not to some file endings, such as `.txt`, `.yaml`, `.xml` or `.csv` (`sitemap.xml` or `llms.txt` can list such a URL);
+  - it redirects: only the destination is stored (as an error page when it fails), and nothing when the destination is outside the Source. No Sync or budget clears this;
+  - it is the Markdown twin a page declares at another address (`rel="alternate"`): its text is stored under the page's URL. No Sync or budget clears this;
+  - it is a duplicate by `rel="canonical"` (the same path with another query): only the canonical URL is stored. No Sync or budget clears this, unless a page is stored at the URL without its query;
+  - it was read from a relative link and does not exist (below), or no Sync has run since the link or your settings changed.
+
+  A URL whose fetch failed or returned an error status is not `missed`: it is stored as an error page.
+- Links converted from HTML are stored percent-decoded, so a missing URL can differ from the address on the site.
+- For the same reason a real gap can be hidden: `/docs/h` counts as stored when only `/docs/h%23z` is.
+- A link whose URL or text has unusual characters can be changed or lost when a page is converted to Markdown; its page may then be reported although stored, or a gap not reported (for example an unbalanced parenthesis in the URL, an unbalanced `]` in the link text, or `%2F` in a page-relative link).
+- The commands a hint prints carry no `--data-dir`: add yours if you gave one.
+- `--include` patterns replace the Source's path prefix: list the prefix too, or the next complete Sync marks the Pages outside them stale (`--prune` deletes them).
+- A run during a Sync is not one snapshot; run it again when the Sync has ended.
+- A Source without active pages has nothing to check: it says so and suggests `citadel sync <name>`. In `--json`, `active_pages` is the number of pages read.
+- `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
+- Only links in the stored text are seen. Converting a web page removes navigation, footers, sidebars (`<aside>`, role complementary) and dialogs, so a page linked only from there can be missed.
+- The vault does not record what a relative link was relative to. A reported URL that came from one may not exist (a Markdown twin in another directory, or a `<base href>`), another Sync does not clear it, and a real gap can stay hidden when another reading of the link matches a stored page.
 
 ### Update checks
 

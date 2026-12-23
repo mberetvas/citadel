@@ -11,10 +11,12 @@ pub use crate::skill::SkillTarget;
 use crate::config::VaultConfig;
 use crate::db::{execute_readonly_query, QueryResult};
 use crate::ingest::safety::{DocInput, DocKind, MAX_RAW_HTML_BYTES};
+use crate::ingest::web::gaps::{coverage_gaps, GapReport};
 use crate::ingest::{
     self, parse_duration_secs, sanitize_document, SafetyLevel, SafetyReport, SourceDetail,
     SourceSummary, SyncSummary,
 };
+use crate::plural;
 use crate::setup::agents::{AgentKind, McpTransport, SetupComponents, SetupScope};
 use crate::sources::{
     AddSourceParams, MutationPolicy, Removal, SourceLifecycle, SourceSyncResult, SyncOutcome,
@@ -169,6 +171,21 @@ pub enum Commands {
         /// Source slug name.
         name: String,
         /// Output as JSON (sizes in exact bytes).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Report links of web Sources' active pages to URLs no page is stored under. Reads only.
+    /// A Source without active pages is reported as not checked.
+    Gaps {
+        /// Web Source name (every web Source when omitted).
+        name: Option<String>,
+
+        /// Entries shown per list and Source.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
+
+        /// Output as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -468,6 +485,7 @@ fn checks_for_update(command: &Commands) -> bool {
             | Commands::Doctor { .. }
             | Commands::List { json: true, .. }
             | Commands::Show { json: true, .. }
+            | Commands::Gaps { json: true, .. }
             | Commands::Query {
                 format: QueryFormat::Json,
                 ..
@@ -618,6 +636,16 @@ fn dispatch_command<W: Write>(
                 writeln!(out)?;
             } else {
                 write_source_detail(out, &detail)?;
+            }
+            Ok(())
+        }
+        Commands::Gaps { name, limit, json } => {
+            let report = coverage_gaps(&config, name.as_deref(), limit as usize)?;
+            if json {
+                serde_json::to_writer_pretty(&mut *out, &report)?;
+                writeln!(out)?;
+            } else {
+                write_gaps(out, &report)?;
             }
             Ok(())
         }
@@ -977,14 +1005,6 @@ fn write_sync_summary<W: Write>(out: &mut W, sum: &SyncSummary) -> std::io::Resu
     Ok(())
 }
 
-fn plural(count: usize) -> &'static str {
-    if count == 1 {
-        ""
-    } else {
-        "s"
-    }
-}
-
 /// "1 page with strips" / "3 pages with strips".
 fn pages_with_strips(count: usize) -> String {
     format!("{count} page{} with strips", plural(count))
@@ -1288,6 +1308,112 @@ fn write_size_breakdown<W: Write>(out: &mut W, detail: &SourceDetail) -> std::io
         writeln!(out, "  {label:<15}{}", ingest::format_bytes(bytes))?;
     }
     Ok(())
+}
+
+/// The text of `citadel gaps`.
+fn write_gaps<W: Write>(out: &mut W, report: &GapReport) -> std::io::Result<()> {
+    if report.sources.is_empty() {
+        return writeln!(out, "No web Sources to check.");
+    }
+    for (index, source) in report.sources.iter().enumerate() {
+        if index > 0 {
+            writeln!(out)?;
+        }
+        let read = if source.error.is_none() && source.active_pages != source.pages {
+            format!(", {} read", source.active_pages)
+        } else {
+            String::new()
+        };
+        writeln!(
+            out,
+            "{}: {} stored{read} (max_pages {})",
+            source.name,
+            counted(usize::try_from(source.pages).unwrap_or(usize::MAX), "page"),
+            source.max_pages
+        )?;
+        if let Some(error) = &source.error {
+            writeln!(out, "  error: {}", format_terminal_escaped(error))?;
+            continue;
+        }
+        if !source.missed.is_empty() {
+            writeln!(
+                out,
+                "  missed ({}; linking pages, URL):",
+                counted(source.totals.missed, "URL")
+            )?;
+            for gap in &source.missed {
+                writeln!(
+                    out,
+                    "    {:>4}  {}",
+                    gap.linked_from,
+                    format_terminal_escaped(&gap.url)
+                )?;
+            }
+            write_left_out(out, source.totals.missed - source.missed.len())?;
+        }
+        if !source.out_of_scope.is_empty() {
+            writeln!(
+                out,
+                "  out of scope ({}):",
+                counted(source.totals.out_of_scope, "URL")
+            )?;
+            for group in &source.out_of_scope {
+                write_group(out, &group.prefix, group.urls, group.linked_from)?;
+            }
+            let left = source.out_of_scope_groups - source.out_of_scope.len();
+            write_left_out(out, left)?;
+        }
+        if !source.external.is_empty() {
+            writeln!(
+                out,
+                "  external ({}):",
+                counted(source.totals.external, "URL")
+            )?;
+            for group in &source.external {
+                write_group(out, &group.host, group.urls, group.linked_from)?;
+            }
+            let left = source.external_groups - source.external.len();
+            write_left_out(out, left)?;
+        }
+        if source.active_pages == 0 {
+            writeln!(out, "  no active pages to check")?;
+        } else if source.missed.is_empty()
+            && source.out_of_scope.is_empty()
+            && source.external.is_empty()
+        {
+            writeln!(out, "  no gaps")?;
+        }
+        if let Some(hint) = &source.hint {
+            writeln!(out, "  hint: {hint}")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_group<W: Write>(
+    out: &mut W,
+    name: &str,
+    urls: usize,
+    linked_from: usize,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "    {}  {}, linked from {}",
+        format_terminal_escaped(name),
+        counted(urls, "URL"),
+        counted(linked_from, "page")
+    )
+}
+
+fn write_left_out<W: Write>(out: &mut W, left: usize) -> std::io::Result<()> {
+    if left > 0 {
+        writeln!(out, "    ... and {left} more (raise --limit)")?;
+    }
+    Ok(())
+}
+
+fn counted(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", plural(n))
 }
 
 /// The vault total line: the Sources' sum next to the database file size.
@@ -1727,6 +1853,301 @@ mod tests {
         let mut buf = Vec::new();
         run_cli_with_writer(cli, &mut buf)?;
         Ok(String::from_utf8(buf)?)
+    }
+
+    fn vault_with_gaps() -> tempfile::TempDir {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        let conn = crate::db::open_rw_db(&config.db_path()).expect("db");
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, kind, origin, max_pages) VALUES
+                 (1, 'docs', 'web', 'https://ex.com/docs', 100),
+                 (2, 'quiet', 'web', 'https://quiet.io/', 500);
+             INSERT INTO pages (source_id, uri, title, content_md, content_hash) VALUES
+                 (1, 'https://ex.com/docs/a', 'A',
+                  '[1](b) [2](c) [3](/api/x) [4](https://gh.io/y)', 'h'),
+                 (2, 'https://quiet.io/', 'Q', 'No links.', 'h');",
+        )
+        .expect("seed");
+        dir
+    }
+
+    #[test]
+    fn gaps_prints_each_list_the_hint_and_no_gaps() {
+        let vault = vault_with_gaps();
+        let before = std::fs::read(vault.path().join("vault.db")).expect("db bytes");
+        let text = run_args(vault.path(), &["gaps", "--limit", "1"]).expect("gaps");
+        for needle in [
+            "docs: 1 page stored (max_pages 100)",
+            "missed (2 URLs;",
+            "https://ex.com/docs/b",
+            "and 1 more (raise --limit)",
+            "out of scope (1 URL):",
+            "/api/  1 URL, linked from 1 page",
+            "external (1 URL):",
+            "gh.io",
+            "hint: Run `citadel sync docs`",
+            "quiet: 1 page stored",
+            "no gaps",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        assert!(!text.contains("https://ex.com/docs/c"), "{text}");
+        assert!(
+            text.ends_with("\n\nquiet: 1 page stored (max_pages 500)\n  no gaps\n"),
+            "{text}"
+        );
+        let after = std::fs::read(vault.path().join("vault.db")).expect("db bytes");
+        assert_eq!(before, after, "gaps never writes");
+    }
+
+    #[test]
+    fn the_readme_sample_is_the_real_output() {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        let conn = crate::db::open_rw_db(&config.db_path()).expect("db");
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, kind, origin, max_pages)
+                 VALUES (1, 'docs', 'web', 'https://docs.example.org/guide', 2);
+             INSERT INTO pages (source_id, uri, content_md, content_hash) VALUES
+                 (1, 'https://docs.example.org/guide/start',
+                  '[ref](reference) [api](/api/client) [gh](https://github.com/x/y)', 'h'),
+                 (1, 'https://docs.example.org/guide/install', '[ref](reference)', 'h2');",
+        )
+        .expect("seed");
+        let (_, rest) = include_str!("../../README.md")
+            .split_once("```text\n$ citadel gaps docs\n")
+            .expect("sample");
+        let (sample, _) = rest.split_once("```").expect("end of sample");
+        assert_eq!(
+            run_args(dir.path(), &["gaps", "docs"]).expect("gaps"),
+            sample
+        );
+    }
+
+    #[test]
+    fn gaps_json_carries_every_field() {
+        let vault = vault_with_gaps();
+        let text = run_args(vault.path(), &["gaps", "docs", "--json"]).expect("gaps");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({"sources": [{
+                "name": "docs",
+                "pages": 1,
+                "active_pages": 1,
+                "max_pages": 100,
+                "error": null,
+                "missed": [
+                    {"url": "https://ex.com/docs/b", "linked_from": 1},
+                    {"url": "https://ex.com/docs/c", "linked_from": 1},
+                ],
+                "out_of_scope": [{"prefix": "/api/", "urls": 1, "linked_from": 1}],
+                "external": [{"host": "gh.io", "urls": 1, "linked_from": 1}],
+                "totals": {"missed": 2, "out_of_scope": 1, "external": 1},
+                "hint": "Run `citadel sync docs`. If some stay missed, check the page budget \
+                         (twins, redirects and duplicates use it too; `citadel edit docs \
+                         --max-pages 200 --sync` raises it), max depth, robots.txt, redirects, \
+                         duplicates and relative links. A new Source or --include patterns would cover the top \
+                         out-of-scope group. --include patterns replace the path prefix, so list \
+                         that too.",
+            }]})
+        );
+    }
+
+    #[test]
+    fn gaps_json_suppresses_the_update_notice_and_limit_starts_at_one() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        let json = parse(&["citadel", "gaps", "--json"]).expect("parse");
+        assert!(!checks_for_update(&json));
+        let text = parse(&["citadel", "gaps"]).expect("parse");
+        assert!(checks_for_update(&text));
+        assert!(parse(&["citadel", "gaps", "--limit", "0"]).is_err());
+        assert!(matches!(text, Commands::Gaps { limit: 10, .. }));
+    }
+
+    #[test]
+    fn gaps_escapes_remote_text_and_leaves_a_missing_vault_missing() {
+        let dir = tempdir().expect("tempdir");
+        let text = run_args(dir.path(), &["gaps"]).expect("gaps");
+        assert!(text.contains("No web Sources"), "{text}");
+        assert!(!dir.path().join("vault.db").exists());
+
+        let mut report = gap_report("a", 1);
+        let source = &mut report.sources[0];
+        source.error = Some("bad\u{1b}[31m\u{202e}".into());
+        source.missed.clear();
+        source.out_of_scope.clear();
+        source.external.clear();
+        let text = gap_text(&report);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert!(!text.contains("no gaps"), "{text}");
+    }
+
+    /// One Source's report with one entry per list, out of `n` of each.
+    fn gap_report(name: &str, n: usize) -> GapReport {
+        use crate::ingest::web::gaps::{GapTotals, HostGap, MissedUrl, PrefixGap, SourceGaps};
+        GapReport {
+            sources: vec![SourceGaps {
+                name: "docs".into(),
+                pages: 2,
+                active_pages: 2,
+                max_pages: 5,
+                error: None,
+                missed: vec![MissedUrl {
+                    url: format!("https://ex.com/{name}"),
+                    linked_from: 1,
+                }],
+                out_of_scope: vec![PrefixGap {
+                    prefix: format!("/{name}/"),
+                    urls: 1,
+                    linked_from: 2,
+                }],
+                external: vec![HostGap {
+                    host: format!("{name}.io"),
+                    urls: 2,
+                    linked_from: 1,
+                }],
+                totals: GapTotals {
+                    missed: n,
+                    out_of_scope: n,
+                    external: n,
+                },
+                hint: None,
+                out_of_scope_groups: n,
+                external_groups: n,
+            }],
+        }
+    }
+
+    fn gap_text(report: &GapReport) -> String {
+        let mut out = Vec::new();
+        write_gaps(&mut out, report).expect("write");
+        String::from_utf8(out).expect("utf8")
+    }
+
+    #[test]
+    fn gaps_says_what_each_list_leaves_out_and_counts_in_the_singular() {
+        assert_eq!(
+            gap_text(&gap_report("a", 4)),
+            "docs: 2 pages stored (max_pages 5)\n\
+             \x20 missed (4 URLs; linking pages, URL):\n\
+             \x20      1  https://ex.com/a\n\
+             \x20   ... and 3 more (raise --limit)\n\
+             \x20 out of scope (4 URLs):\n\
+             \x20   /a/  1 URL, linked from 2 pages\n\
+             \x20   ... and 3 more (raise --limit)\n\
+             \x20 external (4 URLs):\n\
+             \x20   a.io  2 URLs, linked from 1 page\n\
+             \x20   ... and 3 more (raise --limit)\n"
+        );
+        let one = gap_text(&gap_report("a", 1));
+        assert!(one.contains("missed (1 URL;"), "{one}");
+        assert!(!one.contains("more"), "{one}");
+    }
+
+    #[test]
+    fn gaps_says_no_gaps_only_when_every_list_is_empty() {
+        for kept in 0..3 {
+            let mut report = gap_report("a", 1);
+            let source = &mut report.sources[0];
+            if kept != 0 {
+                source.missed.clear();
+            }
+            if kept != 1 {
+                source.out_of_scope.clear();
+            }
+            if kept != 2 {
+                source.external.clear();
+            }
+            let text = gap_text(&report);
+            assert!(!text.contains("no gaps"), "{text}");
+        }
+        let mut report = gap_report("a", 1);
+        report.sources[0].pages = 0;
+        assert!(gap_text(&report).starts_with("docs: 0 pages stored"));
+    }
+
+    #[test]
+    fn gaps_gives_no_read_count_for_a_source_it_could_not_check() {
+        let mut report = gap_report("a", 1);
+        report.sources[0].error = Some("bad pattern".to_string());
+        report.sources[0].active_pages = 0;
+        assert_eq!(
+            gap_text(&report),
+            "docs: 2 pages stored (max_pages 5)\n  error: bad pattern\n"
+        );
+    }
+
+    #[test]
+    fn gaps_says_when_a_source_has_no_active_page_to_check() {
+        // (statuses of the stored Pages, header, active Pages, checked)
+        let cases: [(&[&str], &str, u64, bool); 4] = [
+            (&[], "docs: 0 pages stored (max_pages 500)", 0, false),
+            (
+                &["error", "error"],
+                "docs: 2 pages stored, 0 read (max_pages 500)",
+                0,
+                false,
+            ),
+            (
+                &["stale"],
+                "docs: 1 page stored, 0 read (max_pages 500)",
+                0,
+                false,
+            ),
+            (
+                &["active", "active", "stale", "error"],
+                "docs: 4 pages stored, 2 read (max_pages 500)",
+                2,
+                true,
+            ),
+        ];
+        for (statuses, header, active, checked) in cases {
+            let vault = tempdir().expect("tempdir");
+            let conn = crate::db::open_rw_db(&vault.path().join("vault.db")).expect("db");
+            conn.execute_batch(
+                "INSERT INTO sources (name, kind, origin) VALUES ('docs', 'web', 'https://ex.com/docs')",
+            )
+            .expect("source");
+            for (n, status) in statuses.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO pages (source_id, uri, content_md, content_hash, status)
+                     VALUES (1, ?1, '', 'h', ?2)",
+                    [&format!("https://ex.com/docs/{n}"), *status],
+                )
+                .expect("page");
+            }
+            let text = run_args(vault.path(), &["gaps"]).expect("gaps");
+            assert!(text.starts_with(&format!("{header}\n")), "{text}");
+            let unchecked = "  no active pages to check\n  hint: Run `citadel sync docs`.\n";
+            assert_eq!(text.contains(unchecked), !checked, "{text}");
+            assert_eq!(text.contains("no gaps"), checked, "{text}");
+            let json = run_args(vault.path(), &["gaps", "--json"]).expect("json");
+            let json: serde_json::Value = serde_json::from_str(&json).expect("json");
+            let source = &json["sources"][0];
+            assert_eq!(source["active_pages"], active, "{source}");
+            assert_eq!(source["pages"], statuses.len(), "{source}");
+            let hint = if checked {
+                serde_json::Value::Null
+            } else {
+                "Run `citadel sync docs`.".into()
+            };
+            assert_eq!(source["hint"], hint, "{source}");
+        }
+    }
+
+    #[test]
+    fn gaps_escapes_every_url_prefix_and_host() {
+        let text = gap_text(&gap_report("x\u{1b}\u{202e}", 1));
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert_eq!(text.matches("x\\x1b\\u{202E}").count(), 3, "{text}");
     }
 
     #[test]

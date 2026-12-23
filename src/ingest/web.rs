@@ -19,9 +19,13 @@ use crate::sources::origin::{HostLookup, OriginRoute};
 
 mod collected;
 mod connect;
+pub(crate) mod gaps;
 
 pub(crate) use collected::extract_html_markdown_and_title;
-use collected::{fetched_ok, Collected, CollectedPages, LaterCrawl, PageCounts, NAVIGATED_AWAY};
+use collected::{
+    fetched_ok, markdown_twin_urls, Collected, CollectedPages, LaterCrawl, PageCounts,
+    NAVIGATED_AWAY,
+};
 
 const DEFAULT_CONCURRENCY: usize = 4;
 const DEFAULT_CRAWL_DELAY_MS: u64 = 100;
@@ -416,6 +420,12 @@ impl WebScope {
             .is_some_and(|h| h.eq_ignore_ascii_case(&self.origin_host));
         let port_ok = url.port_or_known_default() == self.origin_port;
         scheme_ok && host_ok && port_ok
+    }
+
+    /// Whether `url` names a file a web Sync never stores, on any host.
+    fn is_static_asset(&self, url: &Url) -> bool {
+        // The asset rule is the first of the deny set.
+        self.deny_set.matches(url.as_str()).matched(0)
     }
 
     fn should_crawl(&self, url: &Url) -> bool {
@@ -1754,7 +1764,13 @@ fn document_key(url: &Url) -> String {
 
 /// `url`'s path without a trailing slash or `/index`, `/index.html` or `/index.htm` segment.
 fn document_path(url: &Url) -> &str {
-    let path = url.path().trim_end_matches('/');
+    trim_index(url.path())
+}
+
+/// `path` without its trailing slashes and then without one last `/index`, `/index.html` or
+/// `/index.htm` segment.
+fn trim_index(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
     ["/index.html", "/index.htm", "/index"]
         .iter()
         .find_map(|suffix| path.strip_suffix(suffix))
@@ -4890,6 +4906,109 @@ new MutationObserver(function () {{
                 },
             )
             .await
+        }
+
+        /// The converter percent-decodes every `href` once before it writes the link, while a
+        /// Page's URI keeps its escapes.
+        #[tokio::test]
+        async fn a_stored_page_covers_the_link_the_converter_writes_to_it() {
+            let paths = [
+                "/docs/@s%2Fpkg",
+                "/docs/Foo_%28bar%29",
+                "/docs/sp%2Bp",
+                "/docs/q?u=a%2Fb&w=1",
+                "/docs/q%3Fz",
+                "/docs/h%23z",
+                "/docs/a%28b%29",
+                "/docs/br%5Bk%5D",
+                "/docs/pk%2Fg",
+            ];
+            let state = FixtureState::default();
+            state.set_text("/robots.txt", StatusCode::OK, "User-agent: *\nAllow: /\n");
+            state.set_html(
+                "/docs/",
+                StatusCode::OK,
+                &html_page("Home", None, &paths, "Welcome."),
+            );
+            for path in paths {
+                let route = path.split('?').next().unwrap_or(path);
+                state.set_html(route, StatusCode::OK, &html_page(path, None, &[], path));
+            }
+            let site = add_unsynced_docs_source(&state, AddSourceParams::default()).await;
+            sync(&site, false).await;
+            site.server.abort();
+
+            let stored = active_uris(&site);
+            assert_eq!(stored.len(), 1 + paths.len(), "{stored:?}");
+            let report =
+                crate::ingest::web::gaps::coverage_gaps(&site.cfg, None, 50).expect("gaps");
+            assert_eq!(
+                report.sources[0].totals.missed, 0,
+                "{:?}",
+                report.sources[0].missed
+            );
+        }
+
+        /// A twin's relative links are stored under the HTML page's URI, so `citadel gaps`
+        /// has to read them from where the twin was.
+        #[tokio::test]
+        async fn relative_links_of_a_twin_are_read_from_the_twins_address() {
+            let state = FixtureState::default();
+            state.set_text("/robots.txt", StatusCode::OK, "User-agent: *\nAllow: /\n");
+            // (page, twin, the twin's relative link, where it leads, a page that does not exist)
+            let pages = [
+                ("/docs/a/", "/docs/a.md", "./ta", "/docs/ta", "gone-a"),
+                ("/docs/b", "/docs/b/index.md", "tb", "/docs/b/tb", "gone-b"),
+                ("/docs/c/", "/docs/c/index.md", "tc", "/docs/c/tc", "gone-c"),
+                ("/docs/d", "/docs/d.md", "td", "/docs/td", "gone-d"),
+            ];
+            let anchors: Vec<&str> = pages
+                .iter()
+                .flat_map(|(page, twin, _, target, _)| [*page, *twin, *target])
+                .collect();
+            state.set_html(
+                "/docs/",
+                StatusCode::OK,
+                &html_page("Home", None, &anchors, "Welcome."),
+            );
+            for (page, twin, href, target, gone) in pages {
+                state.set_html(page, StatusCode::OK, &html_page(page, None, &[twin], page));
+                state.set_markdown(
+                    twin,
+                    StatusCode::OK,
+                    &markdown_page(page, &format!("[t]({href}) [g]({gone})")),
+                );
+                state.set_html(
+                    target,
+                    StatusCode::OK,
+                    &html_page(target, None, &[], target),
+                );
+            }
+            let site = add_unsynced_docs_source(&state, AddSourceParams::default()).await;
+            sync(&site, false).await;
+            site.server.abort();
+
+            let stored = active_uris(&site);
+            assert_eq!(stored.len(), 9, "one Page per pair: {stored:?}");
+            let report =
+                crate::ingest::web::gaps::coverage_gaps(&site.cfg, None, 50).expect("gaps");
+            let base = format!("http://{}", site.addr);
+            let mut missed: Vec<&str> = report.sources[0]
+                .missed
+                .iter()
+                .map(|gap| gap.url.trim_start_matches(&base))
+                .collect();
+            missed.sort_unstable();
+            // Only the links to pages that do not exist, each read from its Page's URI.
+            assert_eq!(
+                missed,
+                [
+                    "/docs/a/gone-a",
+                    "/docs/c/gone-c",
+                    "/docs/gone-b",
+                    "/docs/gone-d"
+                ]
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
