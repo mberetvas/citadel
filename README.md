@@ -330,11 +330,14 @@ docs: 2 pages stored (max_pages 2)
   - the page budget (`--max-pages`) ran out; Markdown twins, redirects and duplicates use it too, so it can run out before that many pages are stored;
   - its path is deeper than `--max-depth` allows, or `robots.txt` disallows it;
   - the crawl never finds it: links are followed from HTML pages, not from Markdown ones, and not to some file endings, such as `.txt`, `.yaml`, `.xml` or `.csv` (`sitemap.xml` or `llms.txt` can list such a URL);
-  - it redirects: only the destination is stored, and nothing when that leaves the Source or fails. No Sync or budget clears this;
+  - it redirects: only the destination is stored (as an error page when it fails), and nothing when the destination is outside the Source. No Sync or budget clears this;
   - it is the Markdown twin a page declares at another address (`rel="alternate"`): its text is stored under the page's URL. No Sync or budget clears this;
   - it was read from a relative link and does not exist (below), or no Sync has run since the link or your settings changed.
 
   A URL whose fetch failed or returned an error status is not `missed`: it is stored as an error page.
+- Links are stored percent-decoded, so a missing URL is shown decoded and may differ from the address on the site.
+- For the same reason a real gap can be hidden: `/docs/h` counts as stored when only `/docs/h%23z` is.
+- Converting a page changes a few unusual URLs beyond recovery (an unbalanced parenthesis, a double space, a backslash, an invisible or control character, `&#x27;` and the like), so such a link can be reported under a URL that does not exist, or not at all.
 - `--include` patterns replace the Source's path prefix: list the prefix too, or the next complete Sync marks the Pages outside them stale (`--prune` deletes them).
 - A run during a Sync is not one snapshot; run it again when the Sync has ended.
 - `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
