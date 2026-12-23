@@ -43,6 +43,7 @@ These are part of the contract; where one is more precise than the text above, i
 - **Comparison:** userinfo is ignored. Every trailing `/` and index name is stripped, not only one, so that `/a/index/`, `/a/index/index.html` and `/a` are one key. An empty query is no query. `urls` counts the distinct keys.
 - **Copies within one Source:** several stored URIs of one Source with the same key are one document and count once: a changed active Page, else an active one, else an Error page, else a Stale one.
 - **First content:** a revision whose previous hash is empty (first content after a failed first fetch) is not a change.
+- **Line counts:** the `+` and `-` lines of the stored diff's hunks. Stored content has no final newline, so lines appended or removed at its end make the diff remove the line that was or becomes last and add it again. In the block of `-` and `+` lines that ends the diff (for a cut diff: ends what is left of it), if the last removed line is among the added ones, or else the last added line among the removed ones, that one pair counts on neither side. Equal lines anywhere else count: a moved line is one removed and one added.
 - **Omitted diff:** a `changed` Page whose diff was omitted by a tightened safety policy has `null` line counts.
 - **Consistency:** Pages and diffs are read in one read transaction.
 
