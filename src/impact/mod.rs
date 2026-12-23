@@ -159,19 +159,21 @@ struct UrlKey {
 }
 
 impl UrlKey {
-    /// `None` for anything but an `http(s)` URL with a host. The scheme and the fragment are
-    /// left out, as are a trailing `/` and index file name.
+    /// `None` for anything but an `http(s)` URL with a host. The scheme, the fragment and
+    /// userinfo are left out, as are trailing `/`s and index names: all of them, so that
+    /// `/a/index/` and `/a/index/index.html` stay one key.
     fn parse(raw: &str) -> Option<Self> {
         let url = Url::parse(raw).ok()?;
         if !matches!(url.scheme(), "http" | "https") {
             return None;
         }
-        let path = url.path().trim_end_matches('/');
-        let path = ["/index.html", "/index.htm", "/index"]
+        let mut path = url.path().trim_end_matches('/');
+        while let Some(shorter) = ["/index.html", "/index.htm", "/index"]
             .iter()
             .find_map(|index| path.strip_suffix(index))
-            .unwrap_or(path)
-            .trim_end_matches('/');
+        {
+            path = shorter.trim_end_matches('/');
+        }
         Some(Self {
             host: url.host_str()?.to_string(),
             port: url.port(),
@@ -221,7 +223,7 @@ pub fn impact(
     let matched = read_vault(
         config,
         || Ok(None),
-        |conn| match_pages(conn, &cited, since_secs, &mut summary).map(Some),
+        |conn| match_pages(conn, &cited, since_secs, &mut summary, || ()).map(Some),
     )?;
     let mut pages = matched.unwrap_or_else(|| {
         summary.not_in_vault = cited.len();
@@ -241,8 +243,14 @@ fn match_pages(
     cited: &BTreeMap<UrlKey, BTreeSet<Citation>>,
     since_secs: i64,
     summary: &mut Summary,
+    // Where a test writes to the vault between the two reads.
+    after_index: impl FnOnce(),
 ) -> Result<Vec<AffectedPage>> {
-    let index = index_pages(conn, since_secs)?;
+    // One snapshot for both reads: a Sync that commits between them must not pair a
+    // change time with another change's diff, or take away the revision of a changed Page.
+    let tx = conn.unchecked_transaction()?;
+    let index = index_pages(&tx, since_secs)?;
+    after_index();
     let mut hits: BTreeMap<i64, (&StoredPage, BTreeSet<Citation>)> = BTreeMap::new();
     for (key, citations) in cited {
         let found = index.get(key).or_else(|| {
@@ -264,7 +272,7 @@ fn match_pages(
         }
     }
 
-    let mut diff_of = conn.prepare("SELECT unified_diff FROM page_revisions WHERE page_id = ?1")?;
+    let mut diff_of = tx.prepare("SELECT unified_diff FROM page_revisions WHERE page_id = ?1")?;
     let mut affected = Vec::new();
     for (page, citations) in hits.into_values() {
         let count = match page.verdict {
@@ -506,6 +514,18 @@ mod tests {
     }
 
     #[test]
+    fn a_page_with_the_query_in_any_source_beats_the_page_without_it() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/a?v=2", "stale");
+        f.page(2, "https://ex.com/a", "stale");
+        f.cite("a.md", "https://ex.com/a?v=2");
+        assert_eq!(
+            found(&f.run()),
+            [(Verdict::Gone, "https://ex.com/a?v=2", "alpha")]
+        );
+    }
+
+    #[test]
     fn a_page_in_two_sources_counts_once_for_each() {
         let f = Fixture::new();
         f.page(2, "https://ex.com/a", "stale");
@@ -621,6 +641,147 @@ mod tests {
         assert!(text.contains("?q=\\u{202E}"), "{text}");
         assert!(text.contains("could not read a\\x07b"), "{text}");
         assert!(!text.contains(['\u{1b}', '\u{202e}', '\u{7}']), "{text}");
+    }
+
+    #[test]
+    fn a_commit_between_the_reads_changes_nothing_in_the_run() {
+        let f = Fixture::new();
+        let page = f.page(1, "https://ex.com/a", "active");
+        f.change(page, "p", "@@ -1 +1 @@\n+x\n", RECENT);
+        let key = UrlKey::parse("https://ex.com/a").expect("key");
+        let cited = BTreeMap::from([(key, BTreeSet::new())]);
+        let reader = Connection::open(f.config.db_path()).expect("reader");
+        let mut summary = Summary::default();
+        let pages = match_pages(&reader, &cited, MONTH, &mut summary, || {
+            f.conn
+                .execute("DELETE FROM page_revisions", [])
+                .expect("write");
+        })
+        .expect("match");
+        assert_eq!(pages[0].lines_added, Some(1));
+    }
+
+    #[test]
+    fn index_names_and_trailing_slashes_are_all_left_out_of_a_url() {
+        let key = |url: &str| UrlKey::parse(url).expect(url);
+        let docs = key("https://ex.com/docs");
+        for url in [
+            "https://ex.com/docs/index",
+            "https://ex.com/docs/index/",
+            "https://ex.com/docs/index.htm/",
+            "https://ex.com/docs/index/index.html",
+            "https://ex.com/docs//index.html",
+        ] {
+            assert_eq!(key(url), docs, "{url}");
+        }
+        assert_eq!(key("http://user:secret@ex.com/docs"), docs);
+        assert_ne!(key("https://ex.com/docs/myindex"), docs);
+        assert_eq!(UrlKey::parse("ftp://ex.com/docs"), None);
+    }
+
+    #[test]
+    fn an_empty_query_is_no_query() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/a?", "stale");
+        f.cite("a.md", "https://ex.com/a?#x\nhttps://ex.com/a");
+        let report = f.run();
+        assert_eq!(report.summary.urls, 1);
+        assert_eq!(report.summary.gone, 1);
+    }
+
+    #[test]
+    fn one_page_cited_by_two_urls_merges_their_places() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/a", "stale");
+        f.cite(
+            "a.md",
+            "https://ex.com/a?v=1\nhttps://ex.com/a\nhttps://ex.com/a?v=2",
+        );
+        let report = f.run();
+        assert_eq!(report.summary.gone, 1);
+        assert_eq!(lines(&report.pages[0].cited_at), [1, 2, 3]);
+    }
+
+    #[test]
+    fn copies_within_a_source_are_spoken_for_in_a_fixed_order() {
+        // Each pair: the copy that wins, then the one it beats; tried under both URIs.
+        let order = [
+            (Verdict::Changed, Verdict::Current),
+            (Verdict::Current, Verdict::Failing),
+            (Verdict::Failing, Verdict::Gone),
+        ];
+        for (winner, loser) in order {
+            for uris in [["/p", "/p/"], ["/p/", "/p"]] {
+                let f = Fixture::new();
+                for (path, verdict) in uris.iter().zip([winner, loser]) {
+                    let status = match verdict {
+                        Verdict::Gone => "stale",
+                        Verdict::Failing => "error",
+                        _ => "active",
+                    };
+                    let page = f.page(1, &format!("https://ex.com{path}"), status);
+                    if verdict == Verdict::Changed {
+                        f.change(page, "p", "", RECENT);
+                    }
+                }
+                f.cite("a.md", "https://ex.com/p");
+                let s = f.run().summary;
+                let counted = [
+                    (Verdict::Gone, s.gone),
+                    (Verdict::Failing, s.failing),
+                    (Verdict::Changed, s.changed),
+                    (Verdict::Current, s.current),
+                ];
+                for (verdict, count) in counted {
+                    assert_eq!(count, usize::from(verdict == winner), "{winner:?} {uris:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_page_with_a_recent_change_is_failing() {
+        let f = Fixture::new();
+        let page = f.page(1, "https://ex.com/a", "error");
+        f.change(page, "p", "", RECENT);
+        f.cite("a.md", "https://ex.com/a");
+        assert_eq!(f.run().summary.failing, 1);
+    }
+
+    #[test]
+    fn a_change_at_the_cutoff_is_inside_the_window() {
+        let f = Fixture::new();
+        let page = f.page(1, "https://ex.com/a", "active");
+        f.change(page, "p", "", RECENT);
+        f.conn
+            .execute(
+                "UPDATE page_revisions SET changed_at = '1970-01-01T00:00:00Z'",
+                [],
+            )
+            .expect("epoch");
+        f.cite("a.md", "https://ex.com/a");
+        let report = impact(&f.config, f.repo.path(), i64::MAX, &[]).expect("impact");
+        assert_eq!(report.summary.changed, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn text_output_escapes_source_and_file_names() {
+        let f = Fixture::new();
+        f.conn
+            .execute(
+                "UPDATE sources SET name = 'al' || char(27) || 'pha' WHERE id = 1",
+                [],
+            )
+            .expect("rename");
+        f.page(1, "https://ex.com/a", "stale");
+        f.cite("a\u{7}.md", "https://ex.com/a");
+        let mut out = Vec::new();
+        f.run().write_text(&mut out).expect("write");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("al\\x1bpha"), "{text}");
+        assert!(text.contains("a\\x07.md:1"), "{text}");
+        assert!(!text.contains(['\u{1b}', '\u{7}']), "{text}");
     }
 
     #[test]

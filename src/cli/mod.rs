@@ -2439,6 +2439,10 @@ mod safety_cli_tests {
         assert!(!checks_for_update(&json.command));
         let text = Cli::try_parse_from(["citadel", "impact"]).expect("parse");
         assert!(checks_for_update(&text.command));
+        let Commands::Impact { since, path, .. } = text.command else {
+            panic!("impact");
+        };
+        assert_eq!((since.as_str(), path), ("30d", PathBuf::from(".")));
     }
 
     #[test]

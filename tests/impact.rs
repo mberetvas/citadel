@@ -122,6 +122,41 @@ fn check_exits_1_with_the_report_only_when_a_page_is_affected() {
 }
 
 #[test]
+fn check_passes_when_every_cited_page_is_current_or_unknown() {
+    let env = Env::new();
+    std::fs::write(
+        env.tmp.path().join("project/src/a.rs"),
+        "https://ex.com/unknown",
+    )
+    .expect("write");
+    assert_eq!(env.impact(&["--check"]).status.code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tree_deeper_than_the_open_file_limit_is_scanned_whole() {
+    let env = Env::new();
+    let mut deep = env.tmp.path().join("project/deep");
+    for _ in 0..100 {
+        deep.push("d");
+    }
+    std::fs::create_dir_all(&deep).expect("dirs");
+    std::fs::write(deep.join("a.md"), "https://ex.com/gone").expect("write");
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -n 64 && exec \"$0\" impact deep")
+        .arg(env!("CARGO_BIN_EXE_citadel"))
+        .env("CITADEL_HOME", env.tmp.path().join("data"))
+        .env("CITADEL_NO_UPDATE_CHECK", "1")
+        .current_dir(env.tmp.path().join("project"))
+        .output()
+        .expect("run");
+    let text = stdout(&out);
+    assert!(text.contains("d/d/a.md:1"), "{text}");
+    assert!(!text.contains("Warning"), "{text}");
+}
+
+#[test]
 fn since_narrows_the_window_and_is_validated() {
     let env = Env::new();
     std::thread::sleep(std::time::Duration::from_millis(2100));

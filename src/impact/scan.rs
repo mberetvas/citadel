@@ -59,50 +59,64 @@ pub fn scan(root: &Path, excludes: &[String]) -> Result<Scan> {
     })?;
     let mut scan = Scan::default();
     if metadata.is_dir() {
-        walk(root, "", &excludes, &mut scan);
+        walk(root, root, "", &excludes, &mut scan);
     } else if metadata.is_file() {
-        read_file(root, &root.to_string_lossy(), &mut scan);
+        let shown = root.to_string_lossy();
+        // Named by the user, so say why it was not read: silence would pass `--check`.
+        if let Some(why) = read_file(root, &shown, &mut scan) {
+            scan.warnings.push(format!("skipped {shown}: {why}"));
+        }
+    } else {
+        // A pipe or a device would scan as empty, or block.
+        return Err(VaultError::Validation(format!(
+            "cannot scan '{}': not a file or directory",
+            root.display()
+        )));
     }
     Ok(scan)
 }
 
-/// Scan the directory at `relative` under `root` (`""` for `root` itself).
-fn walk(root: &Path, relative: &str, excludes: &[Pattern], scan: &mut Scan) {
+/// Scan `dir`, found at `relative` under `root` (`""` for `root` itself).
+fn walk(root: &Path, dir: &Path, relative: &str, excludes: &[Pattern], scan: &mut Scan) {
     let shown = shown_path(root, relative);
     let mut entries = Vec::new();
-    match fs::read_dir(root.join(relative)) {
+    match fs::read_dir(dir) {
         Ok(listing) => {
             for entry in listing {
                 match entry {
-                    Ok(entry) => entries.push(entry),
+                    // A `DirEntry` keeps its directory open; holding one per level would
+                    // run a deep tree out of file descriptors.
+                    Ok(entry) => entries.push((entry.file_name(), entry.file_type())),
                     Err(err) => scan.warnings.push(unreadable(&shown, &err)),
                 }
             }
         }
         Err(err) => scan.warnings.push(unreadable(&shown, &err)),
     }
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (file_name, kind) in entries {
+        let name = file_name.to_string_lossy();
         let child = if relative.is_empty() {
-            name.clone()
+            name.to_string()
         } else {
             format!("{relative}/{name}")
         };
         if excludes.iter().any(|p| p.matches(&child)) {
             continue;
         }
+        // The path as the file system spells it; `child` is lossy for a non-UTF-8 name.
+        let path = dir.join(&file_name);
         // Does not follow symlinks, so a link is neither a directory nor a file here; nor
         // is a pipe or a socket, which would block a read.
-        match entry.file_type() {
+        match kind {
             Ok(kind) if kind.is_dir() => {
                 let hidden = name.starts_with('.') && name != ".github";
-                if !hidden && !SKIPPED_DIRS.contains(&name.as_str()) {
-                    walk(root, &child, excludes, scan);
+                if !hidden && !SKIPPED_DIRS.contains(&&*name) {
+                    walk(root, &path, &child, excludes, scan);
                 }
             }
             Ok(kind) if kind.is_file() => {
-                read_file(&entry.path(), &shown_path(root, &child), scan);
+                read_file(&path, &shown_path(root, &child), scan);
             }
             Ok(_) => {}
             Err(err) => scan
@@ -127,18 +141,20 @@ fn unreadable(path: &str, err: &std::io::Error) -> String {
     format!("could not read {path}: {err}")
 }
 
-/// Add the URLs of one file, unless it is too large or binary.
-fn read_file(path: &Path, shown: &str, scan: &mut Scan) {
+/// Add the URLs of one file. Returns why, when the file is skipped as too large or binary.
+fn read_file(path: &Path, shown: &str, scan: &mut Scan) -> Option<&'static str> {
     let mut bytes = Vec::new();
     let read =
         fs::File::open(path).and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes));
     if let Err(err) = read {
         scan.warnings.push(unreadable(shown, &err));
-        return;
+        return None;
     }
-    let sniffed = &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)];
-    if bytes.len() as u64 > MAX_FILE_BYTES || sniffed.contains(&0) {
-        return;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Some("larger than 1 MiB");
+    }
+    if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
+        return Some("binary");
     }
     scan.files_scanned += 1;
     for (line, number) in String::from_utf8_lossy(&bytes).split('\n').zip(1..) {
@@ -150,6 +166,7 @@ fn read_file(path: &Path, shown: &str, scan: &mut Scan) {
             });
         }
     }
+    None
 }
 
 /// The `http(s)://` URLs in one line of text.
@@ -169,29 +186,25 @@ fn extract_urls(line: &str) -> Vec<&str> {
         }) else {
             continue;
         };
-        let end = line[authority..]
-            .find(ends_url)
-            .map_or(line.len(), |length| authority + length);
-        let url = trim_url(&line[start..end]);
-        from = authority.max(start + url.len());
-        urls.push(url);
+        let end = authority + url_length(&line[authority..]);
+        // The punctuation trimmed here cannot start another URL, so the search goes on
+        // after it: each byte of the line is looked at a bounded number of times.
+        from = end;
+        urls.push(line[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']));
     }
     urls
 }
 
-fn ends_url(ch: char) -> bool {
-    ch.is_whitespace() || ch.is_control() || "<>\"'`\\{}|^".contains(ch)
-}
-
-/// Cut `url` at the first `)` or `]` it did not open, then drop trailing punctuation. Cutting
-/// there, not only at the end, keeps the two URLs of a Markdown link `[url](url)` apart.
-fn trim_url(url: &str) -> &str {
+/// How much of `rest` (what follows `://`) belongs to the URL: up to a character no URL
+/// holds, or the first `)` or `]` it did not open. Cutting there, not only at the end, keeps
+/// the two URLs of a Markdown link `[url](url)` apart.
+fn url_length(rest: &str) -> usize {
     let (mut parens, mut brackets) = (0_usize, 0_usize);
-    let unmatched = url.char_indices().find(|&(_, ch)| {
+    let end = rest.char_indices().find(|&(_, ch)| {
         let (depth, opens) = match ch {
             '(' | ')' => (&mut parens, ch == '('),
             '[' | ']' => (&mut brackets, ch == '['),
-            _ => return false,
+            _ => return ch.is_whitespace() || ch.is_control() || "<>\"'`\\{}|^".contains(ch),
         };
         if opens {
             *depth += 1;
@@ -202,8 +215,7 @@ fn trim_url(url: &str) -> &str {
         }
         false
     });
-    let url = unmatched.map_or(url, |(at, _)| &url[..at]);
-    url.trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_'])
+    end.map_or(rest.len(), |(at, _)| at)
 }
 
 #[cfg(test)]
@@ -249,9 +261,32 @@ mod tests {
     }
 
     #[test]
+    fn trailing_punctuation_is_not_part_of_a_url() {
+        for tail in [".", ",", ";", ":", "!", "?", "*", "_", "?!.;"] {
+            assert_eq!(
+                extract_urls(&format!("https://ex.com/a{tail} b")),
+                ["https://ex.com/a"],
+                "{tail}"
+            );
+        }
+        // Brackets are counted apart from parentheses.
+        assert_eq!(extract_urls("https://ex.com/a(]b)"), ["https://ex.com/a("]);
+        assert_eq!(extract_urls("https://ex.com/a[)b]"), ["https://ex.com/a["]);
+    }
+
+    #[test]
+    fn a_minified_line_full_of_links_is_scanned_once() {
+        let line = "](https://a".repeat(20_000);
+        let started = std::time::Instant::now();
+        assert_eq!(extract_urls(&line).len(), 20_000);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
+    #[test]
     fn a_url_ends_at_whitespace_controls_and_delimiters() {
         for end in [
-            " ", "\t", "\u{1b}", "<", ">", "\"", "'", "`", "\\", "{", "}", "|", "^",
+            " ", "\t", "\u{a0}", "\u{3000}", "\u{1b}", "<", ">", "\"", "'", "`", "\\", "{", "}",
+            "|", "^",
         ] {
             assert_eq!(
                 extract_urls(&format!("https://ex.com/a{end}b")),
@@ -363,6 +398,46 @@ mod tests {
             scan(root, &["[".to_string()]),
             Err(VaultError::Validation(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_no_file_or_directory_is_an_error() {
+        let err = scan(Path::new("/dev/null"), &[]).expect_err("device");
+        assert!(matches!(err, VaultError::Validation(_)), "{err}");
+        assert!(err.to_string().contains("/dev/null"), "{err}");
+    }
+
+    #[test]
+    fn a_skipped_explicit_file_is_a_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "nul.bin", b"https://ex.com/a \0");
+        write(dir.path(), "big.txt", vec![b'a'; 1024 * 1024 + 1]);
+        for (name, why) in [("nul.bin", "binary"), ("big.txt", "larger than 1 MiB")] {
+            let scan = scan(&dir.path().join(name), &[]).expect("scan");
+            assert_eq!(scan.files_scanned, 0);
+            assert_eq!(scan.warnings.len(), 1, "{:?}", scan.warnings);
+            assert!(
+                scan.warnings[0].contains(name) && scan.warnings[0].contains(why),
+                "{:?}",
+                scan.warnings
+            );
+        }
+        // Found by a walk, the same files are passed over without a word.
+        assert!(scan(dir.path(), &[]).expect("walk").warnings.is_empty());
+    }
+
+    // Only Linux file systems hold names that are not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn walks_a_directory_whose_name_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let odd = dir.path().join(std::ffi::OsStr::from_bytes(b"d\xff"));
+        fs::create_dir(&odd).expect("dir");
+        fs::write(odd.join("a.md"), "https://ex.com/a").expect("write");
+        let scan = scan(dir.path(), &[]).expect("scan");
+        assert_eq!(scan.urls.len(), 1, "{:?}", scan.warnings);
     }
 
     #[test]
