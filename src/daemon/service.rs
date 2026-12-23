@@ -54,7 +54,7 @@ pub fn generate_systemd_unit(bin_path: &Path, data_dir: &Path) -> String {
     let exec_bin = if bin_str.contains(char::is_whitespace) || bin_str.contains('"') {
         format!("\"{}\"", systemd_escape(&bin_str))
     } else {
-        bin_str.into_owned()
+        escape_specifiers(&bin_str)
     };
     let env_dir = systemd_escape(&data_dir.to_string_lossy());
 
@@ -489,8 +489,22 @@ fn xml_escape(input: &str) -> String {
     out
 }
 
+/// `input` for a double-quoted value of a unit file.
 fn systemd_escape(input: &str) -> String {
-    input.replace('\\', "\\\\").replace('"', "\\\"")
+    escape_specifiers(input)
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+/// `input` with every `%` doubled: systemd expands specifiers (`%h`) in a unit's settings,
+/// quoted or not.
+fn escape_specifiers(input: &str) -> String {
+    input.replace('%', "%%")
+}
+
+/// Undo [`escape_specifiers`]. A lone `%`, in a unit written before it was escaped, stays.
+fn unescape_specifiers(input: &str) -> String {
+    input.replace("%%", "%")
 }
 
 fn xml_unescape(input: &str) -> String {
@@ -566,11 +580,11 @@ pub fn parse_systemd_unit(text: &str) -> (Option<PathBuf>, Option<PathBuf>) {
         if let Some(value) = line.strip_prefix("ExecStart=") {
             let token = first_exec_token(value);
             if !token.is_empty() {
-                binary = Some(PathBuf::from(token));
+                binary = Some(PathBuf::from(unescape_specifiers(&token)));
             }
         } else if let Some(value) = line.strip_prefix("Environment=\"CITADEL_HOME=") {
             if let Some(value) = value.strip_suffix('"') {
-                data_dir = Some(PathBuf::from(systemd_unescape(value)));
+                data_dir = Some(PathBuf::from(unescape_specifiers(&systemd_unescape(value))));
             }
         }
     }
@@ -641,6 +655,25 @@ mod tests {
             parse_systemd_unit(&text),
             (p("/opt/my citadel/citadel"), p("/data"))
         );
+    }
+
+    /// systemd expands `%` specifiers in both settings: `%h` is the home directory.
+    #[test]
+    fn a_percent_sign_in_a_path_is_escaped_for_systemd() {
+        for bin in [
+            "/opt/100%/citadel",
+            "/opt/my %h/citadel",
+            "/opt/a%%b/citadel",
+        ] {
+            let text = generate_systemd_unit(Path::new(bin), Path::new("/data/50%u \\ x"));
+            let escaped = bin.replace('%', "%%");
+            assert!(text.contains(&escaped), "{text}");
+            assert!(text.contains("CITADEL_HOME=/data/50%%u "), "{text}");
+            assert_eq!(parse_systemd_unit(&text), (p(bin), p("/data/50%u \\ x")));
+        }
+        // A unit written before `%` was escaped still names its vault.
+        let old = "ExecStart=/opt/100%/citadel daemon\nEnvironment=\"CITADEL_HOME=/50%\"\n";
+        assert_eq!(parse_systemd_unit(old), (p("/opt/100%/citadel"), p("/50%")));
     }
 
     #[test]
