@@ -330,6 +330,7 @@ docs: 2 pages stored (max_pages 2)
 - A run during a Sync is not one snapshot; run it again when the Sync has ended.
 - `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
 - Only links in the stored text are seen. Converting a web page removes navigation, footers, sidebars (`<aside>`, role complementary) and dialogs, so a page linked only from there can be missed.
+- The vault does not record what a relative link was relative to. A reported URL that came from one may not exist (a Markdown twin in another directory, or a `<base href>`), another Sync does not clear it, and a real gap can stay hidden when another reading of the link matches a stored page.
 
 ### Update checks
 
