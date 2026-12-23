@@ -823,6 +823,7 @@ const UNSPACED: &[(char, char)] = &[
     ('\u{FFD2}', '\u{FFD7}'),
     ('\u{FFDA}', '\u{FFDC}'),
     ('\u{16FE2}', '\u{16FE3}'),
+    ('\u{16FF0}', '\u{16FF6}'),
     ('\u{1AFF0}', '\u{1AFF3}'),
     ('\u{1AFF5}', '\u{1AFFB}'),
     ('\u{1AFFD}', '\u{1AFFE}'),
@@ -1766,8 +1767,9 @@ mod tests {
 
     #[test]
     fn every_range_of_the_unspaced_scripts_is_known() {
-        // One letter or digit of each range in the table.
-        for ch in "\u{0E01}\u{0E40}\u{1100}\u{3005}\u{3021}\u{3031}\u{3038}\u{3041}\u{309D}\u{30FC}\u{3131}\u{3192}\u{31F0}\u{3220}\u{3280}\u{3400}\u{4E00}\u{A960}\u{AC00}\u{D7B0}\u{D7CB}\u{F900}\u{FA70}\u{FF66}\u{FFC2}\u{FFCA}\u{FFD2}\u{FFDA}\u{16FE3}\u{1AFF0}\u{1AFF5}\u{1AFFD}\u{1B000}\u{1B132}\u{1B150}\u{1B155}\u{1B164}\u{1D360}\u{20000}\u{2A700}\u{2B820}\u{2CEB0}\u{2EBF0}\u{2F800}\u{30000}\u{31350}".chars() {
+        // One letter or digit of each range, listed from the Unicode data and not from the
+        // table: a range the table loses is noticed.
+        for ch in "\u{16FF0}\u{0E01}\u{0E40}\u{1100}\u{3005}\u{3021}\u{3031}\u{3038}\u{3041}\u{309D}\u{30FC}\u{3131}\u{3192}\u{31F0}\u{3220}\u{3280}\u{3400}\u{4E00}\u{A960}\u{AC00}\u{D7B0}\u{D7CB}\u{F900}\u{FA70}\u{FF66}\u{FFC2}\u{FFCA}\u{FFD2}\u{FFDA}\u{16FE3}\u{1AFF0}\u{1AFF5}\u{1AFFD}\u{1B000}\u{1B132}\u{1B150}\u{1B155}\u{1B164}\u{1D360}\u{20000}\u{2A700}\u{2B820}\u{2CEB0}\u{2EBF0}\u{2F800}\u{30000}\u{31350}".chars() {
             let new = format!("{ch}max_pages{ch}\n");
             assert_eq!(code("`max_pages`\n", &new), NONE, "{ch:?}");
         }

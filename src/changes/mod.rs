@@ -109,8 +109,16 @@ pub fn report(config: &VaultConfig, query: &ChangesQuery) -> Result<Report> {
     Ok(report)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most changes a report has held at once on this thread.
+    static LARGEST_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Sort by rank and drop what is past `limit`; returns how many were dropped.
 fn rank_and_cut(changes: &mut Vec<Change>, limit: usize) -> usize {
+    #[cfg(test)]
+    LARGEST_HELD.set(LARGEST_HELD.get().max(changes.len()));
     changes.sort_by(|a, b| {
         // Signals are what make a change likely breaking, so this puts those first too.
         b.signals
@@ -507,6 +515,25 @@ mod tests {
 
         assert_eq!(report.summary.incomplete, 2);
         assert_eq!(report.summary.routine, 1);
+        // The counts are over every selected Page, the ones left out too.
+        for (breaking, limit) in [(true, 50), (false, 1), (true, 1)] {
+            let query = ChangesQuery {
+                breaking,
+                limit,
+                ..all()
+            };
+            let narrowed = super::report(&vault.config, &query).unwrap();
+            assert_eq!(narrowed.changes.len(), 1);
+            assert_eq!(
+                narrowed.summary,
+                Summary {
+                    likely_breaking: 1,
+                    routine: 1,
+                    incomplete: 2,
+                    omitted: usize::from(!breaking),
+                }
+            );
+        }
         let states: Vec<_> = report.changes.iter().map(|c| c.diff).collect();
         assert_eq!(states, [DiffState::Unmatched, DiffState::Omitted]);
         // An incomplete diff is ranked by what it does show.
@@ -573,6 +600,22 @@ mod tests {
             assert_eq!(uris(&report), ["z.md"], "{routine}");
             assert_eq!(report.summary.omitted, routine);
         }
+    }
+
+    #[tokio::test]
+    async fn no_more_than_the_limit_and_one_batch_is_held() {
+        let vault = Vault::new();
+        let names: Vec<String> = (0..2 * BATCH + 1).map(|i| format!("p{i:03}.md")).collect();
+        let pages: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), PLAIN.0, PLAIN.1))
+            .collect();
+        vault.source("docs", &pages).await;
+        LARGEST_HELD.set(0);
+
+        report(&vault.config, &ChangesQuery { limit: 3, ..all() }).unwrap();
+
+        assert_eq!(LARGEST_HELD.get(), 3 + BATCH);
     }
 
     #[tokio::test]
