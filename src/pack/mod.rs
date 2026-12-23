@@ -11,11 +11,11 @@ mod tests;
 
 use std::collections::BTreeSet;
 use std::io::{Read as _, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::cli::escape::format_terminal_escaped;
+use crate::cli::escape::{escape_json, format_terminal_escaped};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::fsutil::write_file_atomic;
@@ -96,15 +96,15 @@ pub fn build<W: Write>(
         out.write_all(built.text.as_bytes())?;
         return Ok(());
     };
-    refuse_target(config, path)?;
-    if !force && path.exists() {
+    let target = writable_target(config, path)?;
+    if !force && target.symlink_metadata().is_ok() {
         return Err(VaultError::Validation(format!(
             "{} exists; pass --force to replace it",
             shown(path)
         )));
     }
     let built = assemble(config, terms, sources, max_words)?;
-    write_pack(path, &built.text)?;
+    write_pack(&target, path, &built.text)?;
     writeln!(out, "Wrote {}: {}.", shown(path), built.summary())?;
     Ok(())
 }
@@ -136,7 +136,7 @@ struct Summary {
 /// `citadel pack check`: report how `file` compares with the vault. Returns whether the
 /// pack is unedited and every Section is current.
 pub fn check<W: Write>(config: &VaultConfig, file: &Path, json: bool, out: &mut W) -> Result<bool> {
-    let (_, pack) = read_pack(file)?;
+    let (_, pack) = read_pack(file, file)?;
     let verdicts = check::verdicts(config, &pack.manifest.sections)?;
     let mut summary = Summary::default();
     let sections: Vec<SectionReport> = pack
@@ -167,9 +167,9 @@ pub fn check<W: Write>(config: &VaultConfig, file: &Path, json: bool, out: &mut 
         summary,
     };
     if json {
-        serde_json::to_writer_pretty(&mut *out, &report)
+        let json = serde_json::to_string_pretty(&report)
             .map_err(|e| VaultError::Other(format!("cannot write the report: {e}")))?;
-        writeln!(out)?;
+        writeln!(out, "{}", escape_json(&json))?;
     } else {
         write_report(out, file, &report)?;
     }
@@ -215,8 +215,8 @@ pub fn refresh<W: Write>(
     force: bool,
     out: &mut W,
 ) -> Result<()> {
-    refuse_target(config, file)?;
-    let (old, pack) = read_pack(file)?;
+    let target = writable_target(config, file)?;
+    let (old, pack) = read_pack(&target, file)?;
     if pack.edited && !force {
         return Err(VaultError::Validation(format!(
             "{} was edited by hand; pass --force to discard the edits",
@@ -234,7 +234,7 @@ pub fn refresh<W: Write>(
         writeln!(out, "{} is already up to date.", shown(file))?;
         return Ok(());
     }
-    write_pack(file, &built.text)?;
+    write_pack(&target, file, &built.text)?;
     writeln!(out, "Refreshed {}: {}.", shown(file), built.summary())?;
     Ok(())
 }
@@ -243,45 +243,79 @@ fn shown(path: &Path) -> String {
     format_terminal_escaped(&path.to_string_lossy())
 }
 
-/// Refuse a path no pack may be written to: a write through a symlink would replace a
-/// file the path does not name, and the data directory holds the vault.
-fn refuse_target(config: &VaultConfig, path: &Path) -> Result<()> {
-    let refuse = |why: &str| Err(VaultError::Validation(format!("{} {why}", shown(path))));
-    match std::fs::symlink_metadata(path) {
+/// The file a pack at `path` is written to, refused when it may not be. `path` is resolved
+/// once, so every check and the write name the same file.
+fn writable_target(config: &VaultConfig, path: &Path) -> Result<PathBuf> {
+    let refuse = |why: &str| VaultError::Validation(format!("{} {why}", shown(path)));
+    // `file_name` overlooks a trailing `/` or `/.`, which the system reads as a folder.
+    let name = path
+        .file_name()
+        .filter(|name| {
+            let typed = path.as_os_str().as_encoded_bytes();
+            typed.ends_with(name.as_encoded_bytes())
+        })
+        .ok_or_else(|| refuse("does not name a file"))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent = std::fs::canonicalize(parent).map_err(|e| cannot_write(path, &e))?;
+    let target = parent.join(name);
+    match std::fs::symlink_metadata(&target) {
+        // A write through a symlink would replace a file the path does not name.
         Ok(meta) if meta.file_type().is_symlink() => {
-            return refuse("is a symlink; name the file itself")
+            return Err(refuse("is a symlink; name the file itself"))
         }
-        Ok(meta) if !meta.is_file() => return refuse("is not a regular file"),
-        _ => {}
+        Ok(meta) if !meta.is_file() => return Err(refuse("is not a regular file")),
+        Ok(_) => {}
+        // Only this means nothing is there; any other error leaves that unknown.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(cannot_write(path, &e)),
     }
-    if lands_inside(path, &config.data_dir) {
-        return refuse("is inside the Citadel data directory; write the pack elsewhere");
+    if lies_inside(&parent, &config.data_dir) {
+        return Err(refuse(
+            "is inside the Citadel data directory; write the pack elsewhere",
+        ));
     }
-    Ok(())
+    if is_database_file(&target, &config.db_path()) {
+        return Err(refuse("is the vault database; write the pack elsewhere"));
+    }
+    Ok(target)
 }
 
-/// Whether a write to `path` would land under `dir`. Folders are compared as files on
-/// disk, so a symlinked parent, `..` and another letter case are all seen. A folder that
-/// does not resolve holds nothing, and nothing can be written through it.
-fn lands_inside(path: &Path, dir: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    let (Ok(parent), Ok(dir)) = (std::fs::canonicalize(parent), std::fs::canonicalize(dir)) else {
-        return false;
-    };
-    parent
-        .ancestors()
-        .any(|ancestor| same_folder(ancestor, &dir))
+fn cannot_write(path: &Path, error: &dyn std::fmt::Display) -> VaultError {
+    VaultError::Validation(format!(
+        "cannot write {}: {}",
+        shown(path),
+        format_terminal_escaped(&error.to_string())
+    ))
+}
+
+/// Whether the resolved folder `parent` is `dir` or lies under it. Folders are compared
+/// as files on disk, so another letter case is seen too. A `dir` that does not resolve
+/// holds nothing.
+fn lies_inside(parent: &Path, dir: &Path) -> bool {
+    std::fs::canonicalize(dir)
+        .is_ok_and(|dir| parent.ancestors().any(|ancestor| same_file(ancestor, &dir)))
+}
+
+/// Whether `target` is the database or its `-wal` or `-shm`, beside the path Citadel
+/// opens or, when that is a symlink, beside the file it leads to (where SQLite puts them).
+fn is_database_file(target: &Path, db: &Path) -> bool {
+    let resolved = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+    ["", "-wal", "-shm"].iter().any(|suffix| {
+        [db, resolved.as_path()].iter().any(|base| {
+            let mut file = base.as_os_str().to_owned();
+            file.push(suffix);
+            let file = PathBuf::from(file);
+            // By name for a file not there yet, by identity for links to one that is.
+            target == file || same_file(target, &file)
+        })
+    })
 }
 
 #[cfg(unix)]
-fn same_folder(a: &Path, b: &Path) -> bool {
+fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
@@ -290,23 +324,22 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn same_folder(a: &Path, b: &Path) -> bool {
-    a == b
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
-fn write_pack(path: &Path, text: &str) -> Result<()> {
-    write_file_atomic(path, text).map_err(|e| {
-        VaultError::Validation(format!(
-            "cannot write {}: {}",
-            shown(path),
-            format_terminal_escaped(&e.to_string())
-        ))
-    })
+/// Write `text` to `target`, naming it `path` in errors, as the caller typed it.
+fn write_pack(target: &Path, path: &Path, text: &str) -> Result<()> {
+    write_file_atomic(target, text).map_err(|e| cannot_write(path, &e))
 }
 
 /// The text of a pack file and what it parses to.
-fn read_pack(path: &Path) -> Result<(String, ParsedPack)> {
-    let fail = |why: &str| VaultError::Validation(format!("cannot read {}: {why}", shown(path)));
+/// Errors name it `named`, as the caller typed it.
+fn read_pack(path: &Path, named: &Path) -> Result<(String, ParsedPack)> {
+    let fail = |why: &str| VaultError::Validation(format!("cannot read {}: {why}", shown(named)));
     // Checked before opening: opening a FIFO would block.
     let meta = std::fs::metadata(path).map_err(|e| fail(&e.to_string()))?;
     if !meta.is_file() {

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use rusqlite::{params, Connection};
 
 use super::counted;
-use super::format::PackSection;
+use super::format::{PackSection, HEADER_PREFIX, NOTICE};
 use crate::cli::escape::format_terminal_escaped;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
@@ -13,6 +13,10 @@ use crate::ingest::{fts_phrases, read_vault, sha256_hex};
 
 /// Most ranked matches looked at for one pack.
 const MAX_CANDIDATES: u32 = 200;
+
+/// Most words of search terms. FTS5 works through them inside one step, where the read
+/// deadline cannot stop it, and a manifest may hold millions.
+const MAX_TERM_WORDS: usize = 256;
 
 /// Sections with text, of active Pages, matching every term, best first, while they fit
 /// `max_words`.
@@ -29,6 +33,11 @@ pub fn select_sections(
         return Err(VaultError::Validation(
             "the search terms are empty".to_string(),
         ));
+    }
+    if terms.split_whitespace().nth(MAX_TERM_WORDS).is_some() {
+        return Err(VaultError::Validation(format!(
+            "the search terms are too long: at most {MAX_TERM_WORDS} words"
+        )));
     }
     if max_words == 0 {
         return Err(VaultError::Validation(
@@ -69,6 +78,9 @@ fn ranked_candidates(
     } else {
         Some(serde_json::Value::from(sources.to_vec()).to_string())
     };
+    // A Page that is itself a pack would feed every refresh its own earlier text. Its
+    // manifest is an HTML comment, which most safety levels strip, so the notice under it
+    // counts too.
     // MATERIALIZED runs the MATCH once, as in the Page search of `ingest::read`.
     let mut stmt = conn.prepare(
         "WITH m AS MATERIALIZED (
@@ -82,22 +94,33 @@ fn ranked_candidates(
          JOIN pages p ON p.id = sec.page_id
          JOIN sources s ON s.id = p.source_id
          WHERE p.status = 'active' AND sec.word_count > 0
+           AND instr(ltrim(p.content_md, char(9, 10, 13, 32)), ?4) != 1
+           AND instr(ltrim(p.content_md, char(9, 10, 13, 32)), ?5) != 1
            AND (?2 IS NULL OR s.name IN (SELECT value FROM json_each(?2)))
          ORDER BY m.rank, s.name, p.uri, sec.ordinal
          LIMIT ?3",
     )?;
     let rows = stmt
-        .query_map(params![fts_phrases(terms), filter, MAX_CANDIDATES], |row| {
-            Ok(PackSection {
-                source: row.get(0)?,
-                uri: row.get(1)?,
-                heading_path: row.get(2)?,
-                ordinal: row.get::<_, i64>(3)?.max(0).unsigned_abs(),
-                last_changed_at: row.get(4)?,
-                content_md: row.get(5)?,
-                word_count: row.get::<_, i64>(6)?.max(0).unsigned_abs(),
-            })
-        })?
+        .query_map(
+            params![
+                fts_phrases(terms),
+                filter,
+                MAX_CANDIDATES,
+                HEADER_PREFIX,
+                NOTICE
+            ],
+            |row| {
+                Ok(PackSection {
+                    source: row.get(0)?,
+                    uri: row.get(1)?,
+                    heading_path: row.get(2)?,
+                    ordinal: row.get::<_, i64>(3)?.max(0).unsigned_abs(),
+                    last_changed_at: row.get(4)?,
+                    content_md: row.get(5)?,
+                    word_count: row.get::<_, i64>(6)?.max(0).unsigned_abs(),
+                })
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -174,6 +197,19 @@ mod tests {
         );
     }
 
+    /// Files are synced one at a time, so the order rows were stored in is not the tie order.
+    #[test]
+    fn ties_do_not_follow_the_order_of_storage() {
+        let vault = Vault::new();
+        vault.source("docs", &[("b.md", "# B\n\nalpha one\n")]);
+        vault.write("docs", "a.md", "# A\n\nalpha two\n\n# A\n\nalpha six\n");
+        vault.run(&["sync", "docs"]).1.expect("sync");
+        vault.sql("UPDATE sections SET ordinal = 1 - ordinal WHERE heading = 'A'");
+        let found = select_sections(&vault.config(), "alpha", &[], 100).expect("select");
+        let order: Vec<(&str, u64)> = found.iter().map(|s| (s.uri.as_str(), s.ordinal)).collect();
+        assert_eq!(order, [("a.md", 0), ("a.md", 1), ("b.md", 0)]);
+    }
+
     #[test]
     fn terms_are_literal_and_a_trailing_star_is_a_prefix() {
         let vault = Vault::new();
@@ -192,6 +228,18 @@ mod tests {
                 .to_string();
             assert!(err.contains("empty"), "{err}");
         }
+    }
+
+    #[test]
+    fn terms_are_at_most_256_words() {
+        let vault = Vault::new();
+        vault.source("docs", &[("a.md", "# A\n\nword\n")]);
+        let most = "word ".repeat(256);
+        assert_eq!(pick(&vault, &most, &[], 100).expect("256").len(), 1);
+        let err = pick(&vault, &format!("{most}word"), &[], 100)
+            .expect_err("257")
+            .to_string();
+        assert!(err.contains("at most 256 words"), "{err}");
     }
 
     #[test]

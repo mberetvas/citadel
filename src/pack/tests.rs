@@ -441,3 +441,216 @@ fn a_pack_is_never_written_inside_the_data_directory() {
     assert!(err.contains("inside the Citadel data directory"), "{err}");
     assert_eq!(db_hash(&vault), before);
 }
+
+/// Each path names, or looks like it names, a file that must survive. None passes --force.
+#[cfg(unix)]
+#[test]
+fn an_odd_output_path_never_reaches_the_file_behind_it() {
+    use std::os::unix::fs::symlink;
+
+    let vault = two_sources();
+    let pack = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "merge", "--output", &pack]);
+    let hand = path(&vault, "hand.md");
+    std::fs::write(&hand, "written by hand\n").expect("seed");
+    let db = vault.config().db_path();
+    symlink(&hand, path(&vault, "link.md")).expect("symlink");
+    symlink(&db, path(&vault, "db.md")).expect("symlink");
+    symlink(path(&vault, "gone"), path(&vault, "dangling.md")).expect("symlink");
+    let before = db_hash(&vault);
+    let built = std::fs::read(&pack).expect("pack");
+
+    for name in [
+        "hand.md",
+        "link.md",
+        "db.md",
+        "dangling.md",
+        "pack.md",
+        "new.md",
+    ] {
+        for tail in ["/", "/.", "//"] {
+            let target = path(&vault, name) + tail;
+            let err = fails(&vault, &["pack", "build", "merge", "--output", &target]);
+            assert!(err.contains("does not name a file"), "{target}: {err}");
+            let err = fails(&vault, &["pack", "refresh", &target]);
+            assert!(err.contains("does not name a file"), "{target}: {err}");
+        }
+    }
+    for target in [path(&vault, "docs/.."), String::from(".")] {
+        let err = fails(&vault, &["pack", "build", "merge", "--output", &target]);
+        assert!(err.contains("does not name a file"), "{target}: {err}");
+    }
+    for name in ["link.md", "db.md", "dangling.md"] {
+        let target = path(&vault, name);
+        let err = fails(&vault, &["pack", "build", "merge", "--output", &target]);
+        assert!(err.contains("symlink"), "{err}");
+    }
+    // Anything but "nothing there" refuses: a file cannot be a folder.
+    let under_file = hand.clone() + "/x.md";
+    // Refused before the search, which would otherwise report that nothing matches.
+    let err = fails(
+        &vault,
+        &["pack", "build", "absent", "--output", &under_file],
+    );
+    assert!(err.contains("cannot write"), "{err}");
+
+    assert_eq!(
+        std::fs::read_to_string(&hand).expect("hand"),
+        "written by hand\n"
+    );
+    assert_eq!(std::fs::read(&pack).expect("pack"), built);
+    assert_eq!(db_hash(&vault), before);
+    assert!(!vault.dir.path().join("gone").exists());
+    assert!(!vault.dir.path().join("new.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_database_is_never_overwritten_wherever_it_lives() {
+    let vault = two_sources();
+    let db = vault.config().db_path();
+    let elsewhere = vault.dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("mkdir");
+    let real = elsewhere.join("vault.db");
+    std::fs::rename(&db, &real).expect("move");
+    std::os::unix::fs::symlink(&real, &db).expect("symlink");
+    let linked = vault.dir.path().join("hard.db");
+    std::fs::hard_link(&real, &linked).expect("link");
+    let before = db_hash(&vault);
+
+    let beside = |suffix: &str| elsewhere.join(format!("vault.db{suffix}"));
+    for target in [real.clone(), linked, beside("-wal"), beside("-shm")] {
+        let target = target.to_string_lossy().into_owned();
+        let err = fails(
+            &vault,
+            &["pack", "build", "merge", "--output", &target, "--force"],
+        );
+        assert!(err.contains("is the vault database"), "{target}: {err}");
+    }
+    assert_eq!(db_hash(&vault), before);
+    // Another file beside it is an ordinary file.
+    let beside = beside(".md").to_string_lossy().into_owned();
+    ok(&vault, &["pack", "build", "merge", "--output", &beside]);
+}
+
+#[test]
+fn a_pack_kept_in_a_source_folder_never_packs_itself() {
+    for level in ["none", "low", "high"] {
+        let vault = Vault::new();
+        vault.write("docs", "a.md", "# Models\n\nincremental rows\n");
+        let folder = path(&vault, "docs");
+        ok(
+            &vault,
+            &["add", &folder, "--name", "docs", "--safety-level", level],
+        );
+        let file = path(&vault, "docs/pack.md");
+        ok(&vault, &["pack", "build", "incremental", "--output", &file]);
+        let built = std::fs::read_to_string(&file).expect("pack");
+        for round in 0..2 {
+            ok(&vault, &["sync", "docs"]);
+            let out = ok(&vault, &["pack", "refresh", &file]);
+            assert_eq!(
+                out,
+                format!("{file} is already up to date.\n"),
+                "{level} round {round}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&file).expect("pack"), built);
+        ok(&vault, &["pack", "check", &file]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_and_a_read_only_folder_are_errors() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let vault = two_sources();
+    let fifo = path(&vault, "fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+    for args in [
+        &["pack", "check", fifo.as_str()][..],
+        &["pack", "refresh", &fifo],
+        &["pack", "build", "merge", "--output", &fifo, "--force"],
+    ] {
+        let err = fails(&vault, args);
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    let locked = vault.dir.path().join("locked");
+    std::fs::create_dir(&locked).expect("mkdir");
+    let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m));
+    mode(0o500).expect("chmod");
+    let file = path(&vault, "locked/pack.md");
+    let err = fails(&vault, &["pack", "build", "merge", "--output", &file]);
+    mode(0o700).expect("chmod");
+    assert!(err.contains(&format!("cannot write {file}")), "{err}");
+}
+
+#[test]
+fn json_report_holds_no_raw_control_or_covert_characters() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    let manifest = concat!(
+        "<!-- citadel-pack v1\n",
+        r#"{"terms":"a","sources":[],"max_words":5,"pack_sha256":"","sections":["#,
+        r#"{"source":"s\u001b","uri":"u\u202e\u009b\u007f","heading_path":"h\nx\udb40\udc41","#,
+        r#""ordinal":0,"last_changed_at":"","sha256":""}]}"#,
+        "\n-->\n"
+    );
+    std::fs::write(&file, manifest).expect("write");
+    let (json, _) = vault.run(&["pack", "check", &file, "--json"]);
+    for raw in ['\u{1b}', '\u{202e}', '\u{9b}', '\u{7f}', '\u{e0041}'] {
+        assert!(!json.contains(raw), "{raw:?} in {json}");
+    }
+    let json: serde_json::Value = serde_json::from_str(&json).expect("json");
+    assert_eq!(json["sections"][0]["uri"], "u\u{202e}\u{9b}\u{7f}");
+    assert_eq!(json["sections"][0]["heading_path"], "h\nx\u{e0041}");
+}
+
+#[cfg(unix)]
+#[test]
+fn paths_and_source_names_are_escaped_in_messages() {
+    let vault = two_sources();
+    vault.sql("UPDATE sources SET name = 'do' || char(27) || 'cs' WHERE name = 'docs'");
+    let file = path(&vault, "p\u{1b}.md");
+    let summary = ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    assert!(
+        summary.contains("p\\x1b.md") && summary.contains("do\\x1bcs"),
+        "{summary}"
+    );
+    for args in [
+        &["pack", "check", file.as_str()][..],
+        &["pack", "refresh", &file],
+    ] {
+        let out = ok(&vault, args);
+        assert!(
+            out.contains("p\\x1b.md") && !out.contains('\u{1b}'),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn a_pack_too_large_to_check_is_not_built() {
+    let vault = Vault::new();
+    vault.source("docs", &[("a.md", "# Heading\n\nsmall\n")]);
+    vault.sql("UPDATE sections SET content_md = printf('%.*c', 17000000, 'a')");
+    let err = fails(&vault, &["pack", "build", "heading"]);
+    assert!(err.contains("exceed 16 MiB"), "{err}");
+}
+
+#[test]
+fn manifest_records_when_the_page_last_changed() {
+    let vault = two_sources();
+    vault.sql("UPDATE pages SET last_changed_at = '2001-02-03T04:05:06Z'");
+    let printed = ok(&vault, &["pack", "build", "merge"]);
+    assert!(
+        printed.contains(r#""last_changed_at":"2001\u002d02\u002d03T04:05:06Z""#),
+        "{printed}"
+    );
+}
