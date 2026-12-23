@@ -336,7 +336,7 @@ docs: 2 pages stored (max_pages 2)
   - it was read from a relative link and does not exist (below), or no Sync has run since the link or your settings changed.
 
   A URL whose fetch failed or returned an error status is not `missed`: it is stored as an error page.
-- Links are stored percent-decoded, so a missing URL is shown decoded and may differ from the address on the site.
+- Links converted from HTML are stored percent-decoded, so a missing URL can differ from the address on the site.
 - For the same reason a real gap can be hidden: `/docs/h` counts as stored when only `/docs/h%23z` is.
 - A link whose URL or text has unusual characters can be changed or lost when a page is converted to Markdown; its page may then be reported although stored, or a gap not reported (for example an unbalanced parenthesis in the URL, an unbalanced `]` in the link text, or `%2F` in a page-relative link).
 - The commands a hint prints carry no `--data-dir`: add yours if you gave one.
