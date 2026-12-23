@@ -47,6 +47,7 @@ pub fn select_sections(
     terms: &str,
     sources: &[String],
     max_words: u64,
+    budget: &str,
 ) -> Result<Vec<PackSection>> {
     // FTS5 reads a NUL as the end of its query, which would leave a phrase unterminated.
     let terms = terms.replace('\0', " ");
@@ -81,7 +82,7 @@ pub fn select_sections(
         },
         |conn| ranked_candidates(conn, &terms, sources),
     )?;
-    fit_to_budget(candidates, max_words)
+    fit_to_budget(candidates, max_words, budget)
 }
 
 fn ranked_candidates(
@@ -138,6 +139,8 @@ fn ranked_candidates(
     let mut rows = ranked.query(params![fts_phrases(terms), filter])?;
     while candidates.len() < MAX_CANDIDATES {
         let Some(row) = rows.next()? else { break };
+        #[cfg(test)]
+        super::testing::reached("candidate");
         let (section_id, page_id): (i64, i64) = (row.get(0)?, row.get(1)?);
         let changed = match pages.entry(page_id) {
             Entry::Occupied(found) => found.into_mut(),
@@ -177,7 +180,11 @@ fn ranked_candidates(
 
 /// Take the candidates in rank order: one whose text was already taken, or that does not
 /// fit what is left of the budget, is passed over for the next.
-fn fit_to_budget(candidates: Vec<PackSection>, max_words: u64) -> Result<Vec<PackSection>> {
+fn fit_to_budget(
+    candidates: Vec<PackSection>,
+    max_words: u64,
+    budget: &str,
+) -> Result<Vec<PackSection>> {
     if candidates.is_empty() {
         return Err(VaultError::NotFound(
             "no Section with text, on an active Page, matches every term".to_string(),
@@ -197,7 +204,7 @@ fn fit_to_budget(candidates: Vec<PackSection>, max_words: u64) -> Result<Vec<Pac
     }
     if taken.is_empty() {
         return Err(VaultError::NotFound(format!(
-            "no matching Section fits in {}; raise --max-words",
+            "no matching Section fits in {}; raise {budget}",
             counted(max_words, "word")
         )));
     }
@@ -218,7 +225,8 @@ mod tests {
 
     fn pick(vault: &Vault, terms: &str, sources: &[&str], max_words: u64) -> Result<Vec<String>> {
         let sources: Vec<String> = sources.iter().map(|s| (*s).to_string()).collect();
-        select_sections(&vault.config(), terms, &sources, max_words).map(|s| places(&s))
+        select_sections(&vault.config(), terms, &sources, max_words, "--max-words")
+            .map(|s| places(&s))
     }
 
     #[test]
@@ -255,7 +263,8 @@ mod tests {
         vault.write("docs", "a.md", "# A\n\nalpha two\n\n# A\n\nalpha six\n");
         vault.run(&["sync", "docs"]).1.expect("sync");
         vault.sql("UPDATE sections SET ordinal = 1 - ordinal WHERE heading = 'A'");
-        let found = select_sections(&vault.config(), "alpha", &[], 100).expect("select");
+        let found =
+            select_sections(&vault.config(), "alpha", &[], 100, "--max-words").expect("select");
         let order: Vec<(&str, u64)> = found.iter().map(|s| (s.uri.as_str(), s.ordinal)).collect();
         assert_eq!(order, [("a.md", 0), ("a.md", 1), ("b.md", 0)]);
     }

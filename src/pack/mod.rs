@@ -18,12 +18,21 @@ use serde::Serialize;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::escape::{escape_json, format_terminal_escaped};
-use crate::fsutil::write_file_atomic;
+#[cfg(not(unix))]
+use crate::fsutil::resolves_to_same_path as same_file;
+use crate::fsutil::StagedFile;
 use check::Verdict;
 use format::ParsedPack;
 
 /// The word budget when `--max-words` is not given.
 pub const DEFAULT_MAX_WORDS: u64 = 3000;
+
+/// What `build` tells its user to change when the word budget is the problem.
+const BUILD_BUDGET: &str = "--max-words";
+
+/// The same for `refresh`, which takes the budget from the manifest and has no option.
+const REFRESH_BUDGET: &str =
+    "the budget with `citadel pack build ... --max-words N --output <file> --force`";
 
 /// Largest pack file read or written.
 const MAX_PACK_BYTES: u64 = 16 * 1024 * 1024;
@@ -59,6 +68,7 @@ fn assemble(
     terms: &str,
     sources: &[String],
     max_words: u64,
+    budget: &str,
 ) -> Result<Built> {
     let sources: Vec<String> = sources
         .iter()
@@ -66,12 +76,12 @@ fn assemble(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let sections = select::select_sections(config, terms, &sources, max_words)?;
+    let sections = select::select_sections(config, terms, &sources, max_words, budget)?;
     let text = format::render(terms, &sources, max_words, &sections)?;
     if text.len() as u64 > MAX_PACK_BYTES {
-        return Err(VaultError::Validation(
-            "the pack would exceed 16 MiB; lower --max-words".to_string(),
-        ));
+        return Err(VaultError::Validation(format!(
+            "the pack would exceed 16 MiB; lower {budget}"
+        )));
     }
     Ok(Built {
         sections: sections.len(),
@@ -92,7 +102,7 @@ pub fn build<W: Write>(
     out: &mut W,
 ) -> Result<()> {
     let Some(path) = output else {
-        let built = assemble(config, terms, sources, max_words)?;
+        let built = assemble(config, terms, sources, max_words, BUILD_BUDGET)?;
         out.write_all(built.text.as_bytes())?;
         return Ok(());
     };
@@ -103,8 +113,13 @@ pub fn build<W: Write>(
             shown(path)
         )));
     }
-    let built = assemble(config, terms, sources, max_words)?;
-    write_pack(&target, path, &built.text)?;
+    let built = assemble(config, terms, sources, max_words, BUILD_BUDGET)?;
+    let expected = if force {
+        Expected::Anything
+    } else {
+        Expected::Nothing
+    };
+    write_pack(config, path, &target, expected, &built.text)?;
     writeln!(out, "Wrote {}: {}.", shown(path), built.summary())?;
     Ok(())
 }
@@ -230,13 +245,14 @@ pub fn refresh<W: Write>(
         &manifest.terms,
         &manifest.sources,
         manifest.max_words,
+        REFRESH_BUDGET,
     )
     .map_err(|e| cannot("refresh", file, &e))?;
     if built.text == old {
         writeln!(out, "{} is already up to date.", shown(file))?;
         return Ok(());
     }
-    write_pack(&target, file, &built.text)?;
+    write_pack(config, file, &target, Expected::Text(old), &built.text)?;
     writeln!(out, "Refreshed {}: {}.", shown(file), built.summary())?;
     Ok(())
 }
@@ -335,17 +351,50 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-#[cfg(not(unix))]
-fn same_file(a: &Path, b: &Path) -> bool {
-    matches!(
-        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-        (Ok(a), Ok(b)) if a == b
-    )
+/// What the target must still hold when the pack is put there.
+enum Expected {
+    /// Nothing: a build without `--force`.
+    Nothing,
+    /// The text the refresh started from.
+    Text(String),
+    /// Whatever a build with `--force` finds.
+    Anything,
 }
 
-/// Write `text` to `target`, naming it `path` in errors, as the caller typed it.
-fn write_pack(target: &Path, path: &Path, text: &str) -> Result<()> {
-    write_file_atomic(target, text).map_err(|e| cannot("write", path, &e))
+/// The one place a pack is written. The pack is staged first; then every check of
+/// `writable_target` is made again, `target` being what they gave before the search.
+fn write_pack(
+    config: &VaultConfig,
+    path: &Path,
+    target: &Path,
+    expected: Expected,
+    text: &str,
+) -> Result<()> {
+    let changed = || {
+        VaultError::Validation(format!(
+            "{} changed while the pack was being built; run it again",
+            shown(path)
+        ))
+    };
+    #[cfg(test)]
+    testing::reached("write");
+    let staged = StagedFile::new(target, text).map_err(|e| cannot("write", path, &e))?;
+    if writable_target(config, path)? != target {
+        return Err(changed());
+    }
+    match expected {
+        Expected::Nothing => staged.create().map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => changed(),
+            _ => cannot("write", path, &e.into()),
+        }),
+        Expected::Text(old) => {
+            if std::fs::read(target).map_or(true, |now| now != old.as_bytes()) {
+                return Err(changed());
+            }
+            staged.replace().map_err(|e| cannot("write", path, &e))
+        }
+        Expected::Anything => staged.replace().map_err(|e| cannot("write", path, &e)),
+    }
 }
 
 /// The text of a pack file and what it parses to.

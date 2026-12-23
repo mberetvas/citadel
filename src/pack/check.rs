@@ -48,6 +48,8 @@ pub fn verdicts(config: &VaultConfig, entries: &[ManifestSection]) -> Result<Vec
         config,
         || Ok(vec![Verdict::Missing; entries.len()]),
         |conn| {
+            // One snapshot for the whole run, whatever a Sync commits meanwhile.
+            let _snapshot = conn.unchecked_transaction()?;
             let mut pages: HashMap<(&str, &str), PageState> = HashMap::new();
             let mut verdicts = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -87,6 +89,8 @@ fn page_state(conn: &Connection, (source, uri): (&str, &str)) -> Result<PageStat
     if status != "active" {
         return Ok(PageState::Inactive);
     }
+    #[cfg(test)]
+    super::testing::reached("sections");
     let mut stmt = conn.prepare_cached("SELECT content_md FROM sections WHERE page_id = ?1")?;
     let hashes = stmt
         .query_map([id], |row| row.get::<_, String>(0))?

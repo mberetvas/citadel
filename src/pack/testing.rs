@@ -8,6 +8,33 @@ use tempfile::TempDir;
 use crate::cli::{run_cli_with_writer, Cli};
 use crate::config::VaultConfig;
 
+type Hook = (&'static str, Box<dyn FnOnce()>);
+
+thread_local! {
+    static HOOK: std::cell::Cell<Option<Hook>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `hook` once, when this thread next reaches `point` in the code under test.
+pub(super) fn at(point: &'static str, hook: impl FnOnce() + 'static) {
+    HOOK.set(Some((point, Box::new(hook))));
+}
+
+/// Called by the code under test where a test may change the world under it.
+pub(super) fn reached(point: &str) {
+    match HOOK.take() {
+        Some((at, hook)) if at == point => hook(),
+        other => HOOK.set(other),
+    }
+}
+
+/// Whether the last hook set has run.
+pub(super) fn ran() -> bool {
+    let left = HOOK.take();
+    let ran = left.is_none();
+    HOOK.set(left);
+    ran
+}
+
 pub(super) struct Vault {
     pub dir: TempDir,
 }

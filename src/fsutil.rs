@@ -15,29 +15,43 @@ const MAX_SYMLINK_HOPS: usize = 40;
 /// mode (e.g. `0600` on `~/.claude.json`); a new file gets the default mode, as with
 /// `std::fs::write`.
 pub(crate) fn write_file_atomic(path: &Path, contents: &str) -> Result<()> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    StagedFile::new(&resolve_write_target(path)?, contents)?.replace()
+}
 
-    let target = resolve_write_target(path)?;
-    let parent = target.parent().ok_or_else(|| {
-        VaultError::Config(format!(
-            "cannot determine parent directory of {}",
-            target.display()
-        ))
-    })?;
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.citadel.{}.{}.tmp",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+/// A file written in full beside `target` and not yet put there, so that a caller can
+/// look at the target once more in between. Dropping it removes it.
+pub(crate) struct StagedFile {
+    temp: PathBuf,
+    target: PathBuf,
+}
 
-    let result = (|| -> Result<()> {
-        let existing_permissions = std::fs::metadata(&target)
+impl StagedFile {
+    /// Write `contents` to a temp file with the mode `target` has, if it exists.
+    pub(crate) fn new(target: &Path, contents: &str) -> Result<Self> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let parent = target.parent().ok_or_else(|| {
+            VaultError::Config(format!(
+                "cannot determine parent directory of {}",
+                target.display()
+            ))
+        })?;
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config");
+        let staged = Self {
+            temp: parent.join(format!(
+                ".{file_name}.citadel.{}.{}.tmp",
+                std::process::id(),
+                TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            )),
+            target: target.to_path_buf(),
+        };
+
+        let existing_permissions = std::fs::metadata(target)
             .ok()
             .map(|meta| meta.permissions());
         let mut options = std::fs::OpenOptions::new();
@@ -48,19 +62,53 @@ pub(crate) fn write_file_atomic(path: &Path, contents: &str) -> Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&tmp_path)?;
+        let mut file = options.open(&staged.temp)?;
         if let Some(permissions) = existing_permissions {
             file.set_permissions(permissions)?;
         }
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
-        std::fs::rename(&tmp_path, &target)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+        Ok(staged)
     }
-    result
+
+    /// Put the file in place of whatever is at the target. A symlink there is replaced,
+    /// not followed.
+    pub(crate) fn replace(self) -> Result<()> {
+        std::fs::rename(&self.temp, &self.target)?;
+        Ok(())
+    }
+
+    /// Put the file in place only if nothing has the target's name, a symlink included:
+    /// `AlreadyExists` otherwise.
+    pub(crate) fn create(self) -> std::io::Result<()> {
+        self.create_by(|from, to| std::fs::hard_link(from, to))
+    }
+
+    fn create_by(
+        self,
+        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        match link(&self.temp, &self.target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(e),
+            // No hard links on this file system: look directly before the rename.
+            Err(_) => match std::fs::symlink_metadata(&self.target) {
+                Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    std::fs::rename(&self.temp, &self.target)
+                }
+                Err(e) => Err(e),
+            },
+        }
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        // Gone already when it was renamed into place.
+        let _ = std::fs::remove_file(&self.temp);
+    }
 }
 
 /// Where a write to `path` must land: its canonical path when it exists, otherwise the
@@ -100,10 +148,10 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     a == b
 }
 
-/// Whether `link` already resolves to the directory `target`, e.g. because a parent of
+/// Whether `link` already resolves to `target`, e.g. because a parent of
 /// `link` is itself a symlink into `target`'s tree. Replacing such a path would delete
 /// `target` through the parent link and leave a link pointing at itself.
-pub(crate) fn resolves_to_same_dir(link: &Path, target: &Path) -> bool {
+pub(crate) fn resolves_to_same_path(link: &Path, target: &Path) -> bool {
     match (std::fs::canonicalize(link), std::fs::canonicalize(target)) {
         (Ok(link), Ok(target)) => link == target,
         _ => false,
@@ -149,6 +197,37 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    /// Whether the file system links or not, a taken name is never replaced.
+    #[test]
+    fn a_staged_file_is_created_only_where_nothing_is() {
+        use std::io::{Error, ErrorKind};
+
+        type Link = fn(&Path, &Path) -> std::io::Result<()>;
+        let links: Link = |from, to| std::fs::hard_link(from, to);
+        let cannot: Link = |_, _| Err(Error::from(ErrorKind::Unsupported));
+        for link in [links, cannot] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let left = || std::fs::read_dir(dir.path()).expect("dir").count();
+            let target = dir.path().join("pack.md");
+
+            let staged = StagedFile::new(&target, "one").expect("stage");
+            staged.create_by(link).expect("create");
+            assert_eq!(std::fs::read_to_string(&target).expect("read"), "one");
+            assert_eq!(left(), 1, "no temp file");
+
+            let dangling = dir.path().join("link.md");
+            symlink("gone", &dangling).expect("symlink");
+            for taken in [&target, &dangling] {
+                let staged = StagedFile::new(taken, "two").expect("stage");
+                let err = staged.create_by(link).expect_err("taken");
+                assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+            }
+            assert_eq!(std::fs::read_to_string(&target).expect("read"), "one");
+            assert!(!dir.path().join("gone").exists());
+            assert_eq!(left(), 2, "no temp file");
+        }
     }
 
     #[test]

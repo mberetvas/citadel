@@ -1,6 +1,6 @@
 //! `citadel pack` through the CLI.
 
-use super::testing::Vault;
+use super::testing::{self, Vault};
 use crate::ingest::sha256_hex;
 
 fn two_sources() -> Vault {
@@ -826,4 +826,211 @@ fn a_pack_that_is_not_utf_8_is_refused() {
         let err = fails(&vault, &["pack", command, &file]);
         assert!(err.contains("not UTF-8"), "{err}");
     }
+}
+
+/// Run `args`, changing the files with `change` once the pack is assembled.
+fn meanwhile(vault: &Vault, args: &[&str], change: impl FnOnce() + 'static) -> anyhow::Result<()> {
+    testing::at("write", change);
+    let (_, result) = vault.run(args);
+    assert!(testing::ran(), "{args:?} never came to write");
+    result
+}
+
+fn changed(result: anyhow::Result<()>) {
+    let err = result.expect_err("refused").to_string();
+    assert!(
+        err.contains("changed while the pack was being built; run it again"),
+        "{err}"
+    );
+}
+
+fn read(file: &str) -> String {
+    std::fs::read_to_string(file).expect("read")
+}
+
+/// No temp file is left beside a pack, written or refused.
+fn no_temp_files(vault: &Vault) {
+    let left: Vec<_> = std::fs::read_dir(vault.dir.path())
+        .expect("dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_file_created_during_a_build_is_not_overwritten() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    let theirs = file.clone();
+    changed(meanwhile(
+        &vault,
+        &["pack", "build", "merge", "--output", &file],
+        move || std::fs::write(theirs, "theirs").expect("write"),
+    ));
+    assert_eq!(read(&file), "theirs");
+    no_temp_files(&vault);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_created_during_a_build_is_never_written_through() {
+    let vault = two_sources();
+    let other = path(&vault, "other.md");
+    std::fs::write(&other, "other").expect("seed");
+    let db = vault.config().db_path().to_string_lossy().into_owned();
+    let before = db_hash(&vault);
+    let file = path(&vault, "pack.md");
+    for victim in [other.clone(), db] {
+        for force in [&["--force"][..], &[]] {
+            let _ = std::fs::remove_file(&file);
+            let (link, to) = (file.clone(), victim.clone());
+            let mut args = vec!["pack", "build", "merge", "--output", file.as_str()];
+            args.extend_from_slice(force);
+            let result = meanwhile(&vault, &args, move || {
+                std::os::unix::fs::symlink(to, link).expect("symlink")
+            });
+            let err = result.expect_err("refused").to_string();
+            assert!(err.contains("is a symlink"), "{err}");
+        }
+    }
+    assert_eq!(read(&other), "other");
+    assert_eq!(db_hash(&vault), before);
+    no_temp_files(&vault);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_swapped_during_a_build_is_refused() {
+    let vault = two_sources();
+    let out = vault.dir.path().join("out");
+    let elsewhere = vault.dir.path().join("elsewhere");
+    std::fs::create_dir(&out).expect("mkdir");
+    std::fs::create_dir(&elsewhere).expect("mkdir");
+    let file = path(&vault, "out/pack.md");
+    let (from, to, moved) = (out.clone(), elsewhere.clone(), path(&vault, "moved"));
+    changed(meanwhile(
+        &vault,
+        &["pack", "build", "merge", "--output", &file],
+        move || {
+            std::fs::rename(&from, moved).expect("move");
+            std::os::unix::fs::symlink(to, from).expect("symlink");
+        },
+    ));
+    assert_eq!(std::fs::read_dir(&elsewhere).expect("dir").count(), 0);
+}
+
+/// `--force` asks for whatever file is there to be replaced, so build does not mind that
+/// it changed or went away.
+#[test]
+fn a_forced_build_replaces_the_file_as_it_is_by_then() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    for delete in [false, true] {
+        std::fs::write(&file, "mine").expect("seed");
+        let theirs = file.clone();
+        meanwhile(
+            &vault,
+            &["pack", "build", "merge", "--output", &file, "--force"],
+            move || {
+                if delete {
+                    std::fs::remove_file(theirs).expect("remove");
+                } else {
+                    std::fs::write(theirs, "theirs").expect("write");
+                }
+            },
+        )
+        .expect("written");
+        assert!(read(&file).starts_with("<!-- citadel-pack"));
+    }
+}
+
+#[test]
+fn an_edit_or_removal_during_a_refresh_is_kept() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    vault.write("notes", "n.md", "# Note\n\nmerge rewritten\n");
+    ok(&vault, &["sync", "notes"]);
+    let stale = read(&file);
+    for force in [&["--force"][..], &[]] {
+        let mut args = vec!["pack", "refresh", file.as_str()];
+        args.extend_from_slice(force);
+        std::fs::write(&file, &stale).expect("reset");
+        let theirs = file.clone();
+        changed(meanwhile(&vault, &args, move || {
+            std::fs::write(theirs, "edited meanwhile").expect("write")
+        }));
+        assert_eq!(read(&file), "edited meanwhile");
+
+        std::fs::write(&file, &stale).expect("reset");
+        let gone = file.clone();
+        changed(meanwhile(&vault, &args, move || {
+            std::fs::remove_file(gone).expect("remove")
+        }));
+        assert!(!std::path::Path::new(&file).exists(), "not created again");
+    }
+    no_temp_files(&vault);
+}
+
+/// The advice names an option the command that failed has.
+#[test]
+fn refresh_advises_the_build_that_sets_a_budget() {
+    let vault = Vault::new();
+    vault.source("docs", &[("a.md", "# Heading\n\ntwo words\n")]);
+    let file = path(&vault, "pack.md");
+    ok(
+        &vault,
+        &[
+            "pack",
+            "build",
+            "heading",
+            "--max-words",
+            "2",
+            "--output",
+            &file,
+        ],
+    );
+    let advice = "with `citadel pack build ... --max-words N --output <file> --force`";
+
+    vault.sql("UPDATE sections SET word_count = 3");
+    let err = fails(&vault, &["pack", "refresh", &file]);
+    assert!(err.contains(&format!("raise the budget {advice}")), "{err}");
+    let err = fails(&vault, &["pack", "build", "heading", "--max-words", "2"]);
+    assert!(err.ends_with("raise --max-words"), "{err}");
+
+    vault.sql("UPDATE sections SET word_count = 1, content_md = printf('%.*c', 17000000, 'a')");
+    let err = fails(&vault, &["pack", "refresh", &file]);
+    assert!(err.contains(&format!("lower the budget {advice}")), "{err}");
+    let err = fails(&vault, &["pack", "build", "heading"]);
+    assert!(err.ends_with("lower --max-words"), "{err}");
+}
+
+/// A Sync that ends between two reads of one run is not seen by the second.
+#[test]
+fn check_reads_the_vault_as_it_was_when_it_began() {
+    let vault = two_sources();
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "merge", "--output", &file]);
+    let db = vault.config().db_path();
+    testing::at("sections", move || {
+        let conn = crate::db::open_rw_db(&db).expect("db");
+        conn.execute_batch("DELETE FROM pages").expect("delete");
+    });
+    let report = ok(&vault, &["pack", "check", &file]);
+    assert!(testing::ran());
+    assert!(report.contains("3 current"), "{report}");
+}
+
+#[test]
+fn build_reads_the_vault_as_it_was_when_it_began() {
+    let vault = two_sources();
+    let whole = ok(&vault, &["pack", "build", "merge"]);
+    let db = vault.config().db_path();
+    testing::at("candidate", move || {
+        let conn = crate::db::open_rw_db(&db).expect("db");
+        conn.execute_batch("DELETE FROM pages").expect("delete");
+    });
+    assert_eq!(ok(&vault, &["pack", "build", "merge"]), whole);
+    assert!(testing::ran());
 }
