@@ -15,25 +15,25 @@ use crate::error::{Result, VaultError};
 
 pub use local::canonicalize_local_dir;
 pub use normalize::{
-    count_words, normalize_and_sanitize, normalize_markdown, normalize_whitespace, sha256_hex,
-    strip_volatile_frontmatter, unified_diff, NormalizedDocument, MAX_DIFF_BYTES,
+    MAX_DIFF_BYTES, NormalizedDocument, count_words, normalize_and_sanitize, normalize_markdown,
+    normalize_whitespace, sha256_hex, strip_volatile_frontmatter, unified_diff,
 };
 pub use persist::SyncSummary;
 pub use read::{
-    all_sources, due_web_sources, find_source, find_source_by_name, list_pages, list_sources,
-    list_sources_with_totals, show_source, vault_totals, PageListItem, PageOrder, PageQuery,
-    PageStatuses, SourceListing,
+    PageListItem, PageOrder, PageQuery, PageStatuses, SourceListing, all_sources, due_web_sources,
+    find_source, find_source_by_name, list_pages, list_sources, list_sources_with_totals,
+    show_source, vault_totals,
 };
 pub(crate) use read::{
     fts_phrases, load_all_sources, load_source_by_id, load_source_by_name, read_vault, stored_count,
 };
 pub use safety::{
-    diff_contains_disallowed_content, sanitize_document, SafetyError, SafetyLevel, SafetyPolicy,
-    SafetyPosture, SafetyReport, SANITIZER_VERSION,
+    SANITIZER_VERSION, SafetyError, SafetyLevel, SafetyPolicy, SafetyPosture, SafetyReport,
+    diff_contains_disallowed_content, sanitize_document,
 };
-pub use sections::{split_sections, SectionChunk};
+pub use sections::{SectionChunk, split_sections};
 pub(crate) use size::source_sizes;
-pub use size::{format_bytes, SourceSize, VaultTotals};
+pub use size::{SourceSize, VaultTotals, format_bytes};
 
 pub(crate) const DEFAULT_MAX_PAGES: u32 = 500;
 pub(crate) const DEFAULT_MAX_DEPTH: u32 = 5;

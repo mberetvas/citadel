@@ -3,7 +3,7 @@
 use std::process::{Command, Output};
 
 use citadel::config::VaultConfig;
-use tempfile::{tempdir, TempDir};
+use tempfile::{TempDir, tempdir};
 
 struct Env {
     tmp: TempDir,

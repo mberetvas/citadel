@@ -7,14 +7,14 @@ use std::ops::Range;
 
 use pulldown_cmark::{Event, Parser, Tag as MdTag, TagEnd};
 use serde::Serialize;
-use similar::{capture_diff_slices, Algorithm, ChangeTag};
+use similar::{Algorithm, ChangeTag, capture_diff_slices};
 
 use crate::ingest::normalize::{
-    append_heading_text, split_yaml_frontmatter, DIFF_TRUNCATION_SUFFIX,
+    DIFF_TRUNCATION_SUFFIX, append_heading_text, split_yaml_frontmatter,
 };
 use crate::ingest::persist::DIFF_OMITTED;
-use crate::ingest::safety::covert::is_covert_candidate;
 use crate::ingest::safety::PARSER_OPTIONS;
+use crate::ingest::safety::covert::is_covert_candidate;
 
 const DEPRECATION_PHRASES: [&str; 14] = [
     "deprecated",
@@ -476,11 +476,12 @@ impl Document {
             if dropped[at] {
                 continue;
             }
-            if ch == '\\' && !literal[at] {
-                if let Some((_, next)) = chars.next_if(|(_, c)| c.is_ascii_punctuation()) {
-                    out.push(next);
-                    continue;
-                }
+            if ch == '\\'
+                && !literal[at]
+                && let Some((_, next)) = chars.next_if(|(_, c)| c.is_ascii_punctuation())
+            {
+                out.push(next);
+                continue;
             }
             out.push(ch);
         }
@@ -976,7 +977,7 @@ fn window(text: &str, range: Range<usize>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::normalize::{unified_diff, MAX_DIFF_BYTES};
+    use crate::ingest::normalize::{MAX_DIFF_BYTES, unified_diff};
 
     fn analyze(old: &str, new: &str) -> Analysis {
         super::analyze(&unified_diff(old, new), new)
@@ -1928,8 +1929,7 @@ mod tests {
 
     #[test]
     fn a_fallback_takes_no_name_from_a_code_block() {
-        let diff =
-            "@@ -1,4 +1,1 @@\n--     old_name\n->     quoted_name\n-1.     listed_name\n-`span_name`\n+x\n";
+        let diff = "@@ -1,4 +1,1 @@\n--     old_name\n->     quoted_name\n-1.     listed_name\n-`span_name`\n+x\n";
         let out = read(diff, "zzz");
         assert_eq!(out.diff, DiffState::Unmatched);
         assert_eq!(evidence(&out, SignalKind::RemovedCode), ["span_name"]);

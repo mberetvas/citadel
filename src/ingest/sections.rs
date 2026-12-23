@@ -205,12 +205,16 @@ Enterprise data warehouse approach.
             sections[3].heading_path,
             "Data Modeling > Kimball > SCD Types"
         );
-        assert!(sections[3]
-            .content_md
-            .contains("Slowly changing dimensions track history."));
-        assert!(sections[3]
-            .content_md
-            .contains("#### Type 2 Implementation"));
+        assert!(
+            sections[3]
+                .content_md
+                .contains("Slowly changing dimensions track history.")
+        );
+        assert!(
+            sections[3]
+                .content_md
+                .contains("#### Type 2 Implementation")
+        );
 
         assert_eq!(sections[4].ordinal, 4);
         assert_eq!(sections[4].level, 2);
@@ -251,9 +255,11 @@ Done with setup.
         assert_eq!(sections[0].level, 1);
         assert_eq!(sections[0].heading, "Setup");
         assert_eq!(sections[0].heading_path, "Setup");
-        assert!(sections[0]
-            .content_md
-            .contains("# This is a Python comment"));
+        assert!(
+            sections[0]
+                .content_md
+                .contains("# This is a Python comment")
+        );
         assert!(sections[0].content_md.contains("# Bash comment"));
         assert!(sections[0].content_md.contains("Done with setup."));
     }

@@ -1,10 +1,10 @@
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::config::VaultConfig;
 use crate::mcp::{handle_jsonrpc_payload, jsonrpc_error};
@@ -59,9 +59,9 @@ async fn get_mcp(State(config): State<VaultConfig>, headers: HeaderMap) -> Respo
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
-    use axum::http::{header, Method, Request, StatusCode};
+    use axum::http::{Method, Request, StatusCode, header};
     use http_body_util::BodyExt;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tempfile::tempdir;
     use tower::ServiceExt;
 

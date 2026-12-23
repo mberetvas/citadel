@@ -90,7 +90,7 @@ fn stdio_binary_emits_only_valid_jsonrpc_frames_with_debug_logs() {
 use std::path::Path;
 
 use citadel::config::VaultConfig;
-use citadel::db::{open_rw_db, DEFAULT_MAX_PAYLOAD_BYTES};
+use citadel::db::{DEFAULT_MAX_PAYLOAD_BYTES, open_rw_db};
 use citadel::sources::{AddSourceParams, MutationPolicy, SourceLifecycle};
 use serde_json::json;
 

@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use super::report::{Check, Section};
-use crate::daemon::supervision::{ServiceState, RESTART_HINT};
 use crate::daemon::DaemonStatus;
+use crate::daemon::supervision::{RESTART_HINT, ServiceState};
 
 /// Map the daemon pid-file status to a check row.
 pub fn daemon_running_check(status: DaemonStatus, pid_path: &Path) -> Check {
@@ -49,12 +49,14 @@ pub fn service_checks(
                     .with_hint("citadel daemon install"),
             ]
         }
-        ServiceState::Unknown { reason } => vec![Check::warn(
-            Section::Running,
-            NAME,
-            format!("cannot locate the service file: {reason}"),
-        )
-        .with_hint("set HOME, then re-run citadel doctor")],
+        ServiceState::Unknown { reason } => vec![
+            Check::warn(
+                Section::Running,
+                NAME,
+                format!("cannot locate the service file: {reason}"),
+            )
+            .with_hint("set HOME, then re-run citadel doctor"),
+        ],
         ServiceState::Installed { file, loaded } => {
             let mut checks = Vec::new();
             if *loaded {
@@ -105,37 +107,37 @@ pub fn service_checks(
                     .with_hint("fix the file permissions or run citadel daemon install"),
                 );
             }
-            if let Some(dir) = &file.data_dir {
-                if !crate::fsutil::same_path(dir, cli_data_dir) {
-                    checks.push(
-                        Check::warn(
-                            Section::Running,
-                            "service data dir",
-                            format!(
-                                "service uses data dir {}; this CLI uses {}",
-                                dir.display(),
-                                cli_data_dir.display()
-                            ),
-                        )
-                        .with_hint("citadel daemon install"),
-                    );
-                }
+            if let Some(dir) = &file.data_dir
+                && !crate::fsutil::same_path(dir, cli_data_dir)
+            {
+                checks.push(
+                    Check::warn(
+                        Section::Running,
+                        "service data dir",
+                        format!(
+                            "service uses data dir {}; this CLI uses {}",
+                            dir.display(),
+                            cli_data_dir.display()
+                        ),
+                    )
+                    .with_hint("citadel daemon install"),
+                );
             }
-            if let Some(bin) = &file.binary {
-                if !crate::fsutil::same_path(bin, cli_exe) {
-                    checks.push(
-                        Check::warn(
-                            Section::Running,
-                            "service binary",
-                            format!(
-                                "service runs {}; this CLI is {}",
-                                bin.display(),
-                                cli_exe.display()
-                            ),
-                        )
-                        .with_hint("citadel daemon install"),
-                    );
-                }
+            if let Some(bin) = &file.binary
+                && !crate::fsutil::same_path(bin, cli_exe)
+            {
+                checks.push(
+                    Check::warn(
+                        Section::Running,
+                        "service binary",
+                        format!(
+                            "service runs {}; this CLI is {}",
+                            bin.display(),
+                            cli_exe.display()
+                        ),
+                    )
+                    .with_hint("citadel daemon install"),
+                );
             }
             checks
         }
@@ -408,9 +410,10 @@ mod tests {
             .iter()
             .find(|c| c.status == CheckStatus::Warn)
             .expect("a warn row");
-        assert!(warn
-            .detail
-            .contains("service uses data dir /other; this CLI uses /data"));
+        assert!(
+            warn.detail
+                .contains("service uses data dir /other; this CLI uses /data")
+        );
         assert!(warn.hint.is_some());
     }
 
@@ -514,9 +517,10 @@ mod tests {
     fn daemon_and_serve_warn_both_sync() {
         let c = process_check(&procs(1, 1));
         assert_eq!(c.status, CheckStatus::Warn);
-        assert!(c
-            .detail
-            .contains("if they share a vault, both run scheduled Syncs"));
+        assert!(
+            c.detail
+                .contains("if they share a vault, both run scheduled Syncs")
+        );
         assert_eq!(
             c.hint.as_deref(),
             Some("stop one of them (citadel daemon stop, or stop the serve process)")
@@ -579,7 +583,9 @@ mod tests {
         assert_eq!(loud.status, CheckStatus::Warn);
         assert_eq!(
             loud.hint.as_deref(),
-            Some("start it with make run or citadel serve, or re-run citadel setup --transport stdio")
+            Some(
+                "start it with make run or citadel serve, or re-run citadel setup --transport stdio"
+            )
         );
         let up = serve_check(url, &ServeProbe::Answering { version: None }, true);
         assert_eq!(up.status, CheckStatus::Ok);

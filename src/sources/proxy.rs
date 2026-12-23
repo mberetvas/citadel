@@ -153,7 +153,7 @@ impl NoProxyEntry {
                         .strip_suffix(name.as_str())
                         .is_some_and(|rest| rest.is_empty() || rest.ends_with('.')),
                     Self::Network { .. } => false,
-                }
+                };
             }
             Host::Ipv4(ip) => IpAddr::V4(ip),
             Host::Ipv6(ip) => IpAddr::V6(ip),

@@ -1,5 +1,5 @@
-use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::Arc;
@@ -13,8 +13,8 @@ use spider::website::Website;
 use url::Url;
 
 use crate::error::{Result, VaultError};
-use crate::ingest::persist::{OnWritten, SyncPages};
 use crate::ingest::SourceRecord;
+use crate::ingest::persist::{OnWritten, SyncPages};
 use crate::sources::origin::{HostLookup, OriginRoute};
 
 mod collected;
@@ -23,8 +23,8 @@ pub(crate) mod gaps;
 
 pub(crate) use collected::extract_html_markdown_and_title;
 use collected::{
-    fetched_ok, markdown_twin_urls, Collected, CollectedPages, LaterCrawl, PageCounts,
-    NAVIGATED_AWAY,
+    Collected, CollectedPages, LaterCrawl, NAVIGATED_AWAY, PageCounts, fetched_ok,
+    markdown_twin_urls,
 };
 
 const DEFAULT_CONCURRENCY: usize = 4;
@@ -1004,7 +1004,7 @@ async fn execute_web_crawl(
             return Err(VaultError::Other(format!(
                 "crawl stalled: no page finished for {stall_limit_minutes} minutes, so the Sync \
                  was stopped before it saved any page; the previously stored pages were kept"
-            )))
+            )));
         }
         (Err(err), false) => return Err(err),
     };
@@ -1599,14 +1599,14 @@ fn build_root_candidates(origin: &Url, filename: &str) -> Vec<Url> {
     }
 
     let prefix = normalize_prefix(origin.path());
-    if prefix != "/" {
-        if let Ok(mut sub) = Url::parse(origin.as_str()) {
-            sub.set_query(None);
-            sub.set_fragment(None);
-            sub.set_path(&format!("{prefix}/{filename}"));
-            if !out.contains(&sub) {
-                out.push(sub);
-            }
+    if prefix != "/"
+        && let Ok(mut sub) = Url::parse(origin.as_str())
+    {
+        sub.set_query(None);
+        sub.set_fragment(None);
+        sub.set_path(&format!("{prefix}/{filename}"));
+        if !out.contains(&sub) {
+            out.push(sub);
         }
     }
 
@@ -1626,10 +1626,10 @@ pub(crate) fn parse_llms_txt(body: &str, base_url: &Url) -> Vec<Url> {
         };
         let inside = after_open[..close_idx].trim();
         let target = extract_markdown_link_target(inside);
-        if let Some(resolved) = resolve_seed_url(base_url, target) {
-            if seen.insert(resolved.to_string()) {
-                urls.push(resolved);
-            }
+        if let Some(resolved) = resolve_seed_url(base_url, target)
+            && seen.insert(resolved.to_string())
+        {
+            urls.push(resolved);
         }
         rest = &after_open[close_idx + 1..];
     }
@@ -1641,14 +1641,14 @@ pub(crate) fn parse_llms_txt(body: &str, base_url: &Url) -> Vec<Url> {
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
             .map(str::trim);
-        if let Some(item) = list_item {
-            if item.starts_with('/') {
-                let path_token = item.split_whitespace().next().unwrap_or("");
-                if let Some(resolved) = resolve_seed_url(base_url, path_token) {
-                    if seen.insert(resolved.to_string()) {
-                        urls.push(resolved);
-                    }
-                }
+        if let Some(item) = list_item
+            && item.starts_with('/')
+        {
+            let path_token = item.split_whitespace().next().unwrap_or("");
+            if let Some(resolved) = resolve_seed_url(base_url, path_token)
+                && seen.insert(resolved.to_string())
+            {
+                urls.push(resolved);
             }
         }
 
@@ -1656,12 +1656,11 @@ pub(crate) fn parse_llms_txt(body: &str, base_url: &Url) -> Vec<Url> {
             let cleaned = token
                 .trim_matches(['<', '>', '(', ')', '[', ']', '"', '\''])
                 .trim_end_matches(['.', ',', ';', ':']);
-            if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
-                if let Some(resolved) = resolve_seed_url(base_url, cleaned) {
-                    if seen.insert(resolved.to_string()) {
-                        urls.push(resolved);
-                    }
-                }
+            if (cleaned.starts_with("http://") || cleaned.starts_with("https://"))
+                && let Some(resolved) = resolve_seed_url(base_url, cleaned)
+                && seen.insert(resolved.to_string())
+            {
+                urls.push(resolved);
             }
         }
     }
@@ -1671,10 +1670,10 @@ pub(crate) fn parse_llms_txt(body: &str, base_url: &Url) -> Vec<Url> {
 
 fn extract_markdown_link_target(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('<') {
-        if let Some(end) = inner.find('>') {
-            return inner[..end].trim();
-        }
+    if let Some(inner) = trimmed.strip_prefix('<')
+        && let Some(end) = inner.find('>')
+    {
+        return inner[..end].trim();
     }
     trimmed.split_whitespace().next().unwrap_or("")
 }
@@ -1793,10 +1792,10 @@ fn normalize_prefix(path: &str) -> String {
 
 #[cfg(test)]
 mod scope_tests {
-    use spider::website::ProcessLinkStatus;
     use spider::CaseInsensitiveString;
+    use spider::website::ProcessLinkStatus;
 
-    use super::{configure_website, Url, WebAccess, WebScope};
+    use super::{Url, WebAccess, WebScope, configure_website};
 
     /// One scope row: which patterns, which URL, and whether the URL is stored and crawled.
     struct Row {
@@ -2107,22 +2106,22 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::{Arc, RwLock};
 
+    use axum::Router;
     use axum::extract::State;
-    use axum::http::{header, StatusCode};
+    use axum::http::{StatusCode, header};
     use axum::response::{Html, IntoResponse, Response};
     use axum::routing::get;
-    use axum::Router;
     use std::time::Duration;
     use tempfile::tempdir;
 
     use tokio::net::TcpListener;
 
-    use super::{connect, WebAccess};
+    use super::{WebAccess, connect};
     use crate::config::VaultConfig;
     use crate::db::open_rw_db;
+    use crate::ingest::SourceKind;
     use crate::ingest::persist::{PageIngestOutcome, SyncPages};
     use crate::ingest::safety::SafetyLevel;
-    use crate::ingest::SourceKind;
     use crate::sources::origin::{MapLookup, OriginRoute};
     use crate::sources::{AddSourceParams, Added, SourceLifecycle};
 
@@ -3117,8 +3116,10 @@ setTimeout(function () {
 
     #[test]
     fn no_chrome_warning_names_what_a_static_crawl_cannot_detect() {
-        assert!(super::NO_CHROME_WARNING
-            .contains("stylesheet-hidden content cannot be detected without Chrome"));
+        assert!(
+            super::NO_CHROME_WARNING
+                .contains("stylesheet-hidden content cannot be detected without Chrome")
+        );
     }
 
     /// The rendered visibility walk marks content that stylesheets hide (in the light DOM and
@@ -4196,7 +4197,7 @@ new MutationObserver(function () {{
     async fn render_js_without_reachable_browser_is_an_actionable_error() {
         // No Chrome slot: this test launches no browser, it only waits out spider's retries
         // against a closed port (about 35 s), which may overlap the browser tests.
-        use super::{configure_website, ensure_render_browser, WebScope};
+        use super::{WebScope, configure_website, ensure_render_browser};
         use url::Url;
 
         let origin = Url::parse("https://example.com/docs/").expect("url");
@@ -4799,7 +4800,7 @@ new MutationObserver(function () {{
         use axum::http::StatusCode;
 
         use super::{
-            active_uris, add_unsynced_docs_source, pages, sync, FixtureState, UnsyncedSite,
+            FixtureState, UnsyncedSite, active_uris, add_unsynced_docs_source, pages, sync,
         };
         use crate::db::open_rw_db;
         use crate::sources::AddSourceParams;
@@ -5197,7 +5198,7 @@ new MutationObserver(function () {{
         use axum::http::StatusCode;
 
         use super::{
-            active_uris, add_unsynced_docs_source, pages, sync, FixtureState, UnsyncedSite,
+            FixtureState, UnsyncedSite, active_uris, add_unsynced_docs_source, pages, sync,
         };
         use crate::db::open_rw_db;
         use crate::sources::AddSourceParams;

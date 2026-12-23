@@ -16,9 +16,9 @@ use std::time::Duration;
 use url::{Host, Url};
 
 use super::proxy::ProxySettings;
-use crate::config::{VaultConfig, ALLOW_PRIVATE_ORIGINS_ENV};
+use crate::config::{ALLOW_PRIVATE_ORIGINS_ENV, VaultConfig};
 use crate::error::{Result, VaultError};
-use crate::ingest::{canonicalize_local_dir, SourceKind};
+use crate::ingest::{SourceKind, canonicalize_local_dir};
 
 /// How long the gate waits for a host name to resolve.
 pub(crate) const ORIGIN_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -109,19 +109,19 @@ impl OriginGate {
             Some(Host::Ipv4(ip)) => {
                 return Ok(OriginRoute::Direct {
                     addresses: vec![ip.into()],
-                })
+                });
             }
             Some(Host::Ipv6(ip)) => {
                 return Ok(OriginRoute::Direct {
                     addresses: vec![ip.into()],
-                })
+                });
             }
             Some(Host::Domain(host)) => host,
             // `parse_web_origin` already refused this; fail closed.
             None => {
                 return Err(VaultError::Validation(format!(
                     "origin URL '{url}' must include a valid host"
-                )))
+                )));
             }
         };
 
@@ -131,7 +131,7 @@ impl OriginGate {
             Err(cause) => {
                 return Err(VaultError::Other(format!(
                     "could not resolve origin host '{host}': {cause}"
-                )))
+                )));
             }
         };
         match addresses.iter().find(|ip| is_private_ip(**ip)) {
@@ -238,7 +238,7 @@ fn parse_web_origin(raw: &str) -> Result<Url> {
         _ => {
             return Err(VaultError::Validation(format!(
                 "origin URL '{trimmed}' must include a valid host"
-            )))
+            )));
         }
     };
     // `#fragment` never reaches a server, and `example.com.` names the same host as
@@ -550,10 +550,11 @@ mod tests {
             MapLookup::new(&[("docs.test", &["93.184.216.34", "10.0.0.5"])]),
             ProxySettings::default(),
         );
-        assert!(g
-            .check("https://docs.test/", GateMoment::Add)
-            .await
-            .is_err());
+        assert!(
+            g.check("https://docs.test/", GateMoment::Add)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -609,14 +610,16 @@ mod tests {
         );
         assert!(lookup.calls().is_empty(), "the proxy resolves the name");
         // A private literal is still refused, and a NO_PROXY name is direct, so checked.
-        assert!(g
-            .check("http://127.0.0.1/", GateMoment::Sync)
-            .await
-            .is_err());
-        assert!(g
-            .check("http://intra.test/", GateMoment::Sync)
-            .await
-            .is_err());
+        assert!(
+            g.check("http://127.0.0.1/", GateMoment::Sync)
+                .await
+                .is_err()
+        );
+        assert!(
+            g.check("http://intra.test/", GateMoment::Sync)
+                .await
+                .is_err()
+        );
         assert_eq!(lookup.calls(), ["intra.test"]);
     }
 
@@ -818,9 +821,11 @@ mod tests {
     fn coverage_key_keeps_path_boundaries_and_flags_residual_escapes() {
         assert_eq!(key("https://e.com/doc").2, "/doc/");
         assert_eq!(key("https://e.com/docs").2, "/docs/");
-        assert!(!key("https://e.com/docs")
-            .2
-            .starts_with(&key("https://e.com/doc").2));
+        assert!(
+            !key("https://e.com/docs")
+                .2
+                .starts_with(&key("https://e.com/doc").2)
+        );
         assert_eq!(key("https://e.com").2, "/");
         assert_eq!(key("https://e.com/a%7Eb/").2, "/a~b/");
         let escaped = key("https://e.com/a%2Fb/");

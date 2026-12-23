@@ -9,8 +9,8 @@ use crate::fsutil::{
     create_dir_symlink, remove_existing_path, resolves_to_same_path, write_file_atomic,
 };
 use crate::setup::agents::{
-    build_plan, ActionKind, AgentKind, McpTransport, PlannedAction, SetupComponents, SetupPlan,
-    SetupScope,
+    ActionKind, AgentKind, McpTransport, PlannedAction, SetupComponents, SetupPlan, SetupScope,
+    build_plan,
 };
 use crate::setup::merge::{agy_plugin_manifest_json, merge_json_mcp_config, merge_toml_mcp_config};
 use crate::skill::ROUTER_SKILL_MD;
@@ -347,7 +347,7 @@ fn read_optional_file(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::agents::{build_plan, AgentKind, McpTransport, SetupComponents, SetupScope};
+    use crate::setup::agents::{AgentKind, McpTransport, SetupComponents, SetupScope, build_plan};
     use crate::skill::ROUTER_SKILL_MD;
     use tempfile::tempdir;
 
@@ -460,10 +460,12 @@ mod tests {
         .expect("plan");
         apply_plan(&plan, false).expect("apply");
 
-        assert!(std::fs::symlink_metadata(&link)
-            .expect("link meta")
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link meta")
+                .file_type()
+                .is_symlink()
+        );
         let meta = std::fs::metadata(&real_config).expect("meta after");
         assert_ne!(
             meta.ino(),

@@ -1,9 +1,9 @@
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 
+use axum::Router;
 use axum::response::Html;
 use axum::routing::get;
-use axum::Router;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 

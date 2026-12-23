@@ -10,20 +10,20 @@ use std::collections::{HashMap, HashSet};
 
 use spider::page::Page;
 use spider_transformations::transformation::content::{
-    transform_content, ReturnFormat, TransformConfig,
+    ReturnFormat, TransformConfig, transform_content,
 };
 use url::Url;
 
 use super::{
-    canonical_dedup_key, canonicalize_page_url, document_key, document_path, effective_url,
-    resolve_seed_url, WebScope,
+    WebScope, canonical_dedup_key, canonicalize_page_url, document_key, document_path,
+    effective_url, resolve_seed_url,
 };
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::count_words;
 use crate::ingest::persist::{MissingPagePolicy, PageIngestOutcome};
 use crate::ingest::safety::html::StageA;
 use crate::ingest::safety::{
-    sanitize_document, DocInput, DocKind, SafetyError, SafetyLevel, SafetyPolicy, SafetyReport,
+    DocInput, DocKind, SafetyError, SafetyLevel, SafetyPolicy, SafetyReport, sanitize_document,
 };
 use crate::ingest::sections::split_sections;
 
@@ -1272,16 +1272,14 @@ fn should_prefer_fallback(
 }
 
 fn is_markdown_response(page: &Page, url: &Url) -> bool {
-    if let Some(headers) = page.headers.as_ref() {
-        if let Some(ct) = headers
+    if let Some(headers) = page.headers.as_ref()
+        && let Some(ct) = headers
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .map(str::to_ascii_lowercase)
-        {
-            if ct.contains("text/markdown") || ct.contains("text/x-markdown") {
-                return true;
-            }
-        }
+        && (ct.contains("text/markdown") || ct.contains("text/x-markdown"))
+    {
+        return true;
     }
     let path_lower = url.path().to_ascii_lowercase();
     path_lower.ends_with(".md") || path_lower.ends_with(".markdown")
@@ -1482,7 +1480,7 @@ mod tests {
     /// A crawl that stopped early never retires a page, even with `--prune`.
     #[test]
     fn missing_page_policy_for_every_crawl_end() {
-        use super::{missing_page_policy, CrawlEnd};
+        use super::{CrawlEnd, missing_page_policy};
         use MissingPagePolicy::{MarkStale, Preserve, Prune};
 
         for (end, prune, want) in [
@@ -2157,7 +2155,7 @@ mod tests {
     mod url_aliases {
         use reqwest::StatusCode;
 
-        use super::super::{build_page_outcomes, document_key, PageCounts};
+        use super::super::{PageCounts, build_page_outcomes, document_key};
         use super::{scope, typed_page};
         use crate::ingest::persist::PageIngestOutcome;
         use crate::ingest::web::{Page, Url};
@@ -2488,8 +2486,8 @@ mod tests {
         use super::{crawl_at, results, typed_page, url};
         use crate::ingest::persist::PageIngestOutcome;
         use crate::ingest::safety::{
-            sanitize_document, DocInput, DocKind, RuleId, SafetyLevel, SafetyReport,
-            MAX_RAW_HTML_BYTES,
+            DocInput, DocKind, MAX_RAW_HTML_BYTES, RuleId, SafetyLevel, SafetyReport,
+            sanitize_document,
         };
 
         fn extract(
@@ -2638,8 +2636,10 @@ mod tests {
                 let (title, md) = ready_doc(&collected, "https://docs.example/docs/guide");
                 assert_eq!(title, "Guide Title");
                 assert_eq!(md, "Md text.");
-                assert!(results(&collected)
-                    .contains(&("retired", "https://docs.example/docs/guide.md")));
+                assert!(
+                    results(&collected)
+                        .contains(&("retired", "https://docs.example/docs/guide.md"))
+                );
                 assert_eq!(counts.markdown_twin, 1, "{counts:?}");
                 assert_eq!(counts.results_stored, 1, "{counts:?}");
             }

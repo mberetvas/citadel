@@ -4,9 +4,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::config::VaultConfig;
-use crate::daemon::info::{file_mtime_secs, read_daemon_info, DaemonInfo};
+use crate::daemon::info::{DaemonInfo, file_mtime_secs, read_daemon_info};
 use crate::daemon::supervision::RESTART_HINT;
-use crate::daemon::{daemon_status, DaemonStatus};
+use crate::daemon::{DaemonStatus, daemon_status};
 use crate::doctor::report::{Check, Section};
 use crate::doctor::running::ServeProbe;
 use crate::error::Result;
@@ -159,8 +159,8 @@ pub fn serve_version_check(current: &str, probe: &ServeProbe) -> Option<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::info::DaemonInfoGuard;
     use crate::daemon::PidLock;
+    use crate::daemon::info::DaemonInfoGuard;
     use crate::doctor::report::CheckStatus;
     use std::path::PathBuf;
 
@@ -264,9 +264,11 @@ mod tests {
             daemon_version_check("0.3.0", &facts(Some(info("0.3.0", Some(100))), Some(200)))
                 .expect("a version row");
         assert_eq!(check.status, CheckStatus::Warn);
-        assert!(check
-            .detail
-            .contains("binary replaced since the daemon started"));
+        assert!(
+            check
+                .detail
+                .contains("binary replaced since the daemon started")
+        );
     }
 
     #[test]

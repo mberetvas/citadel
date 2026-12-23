@@ -8,7 +8,7 @@ use glob::Pattern;
 use crate::error::{Result, VaultError};
 use crate::ingest::persist::{MissingPagePolicy, PageIngestOutcome, SyncPages};
 use crate::ingest::safety::{
-    sanitize_document, DocInput, DocKind, SafetyError, SafetyLevel, SafetyPolicy, SafetyReport,
+    DocInput, DocKind, SafetyError, SafetyLevel, SafetyPolicy, SafetyReport, sanitize_document,
 };
 use crate::ingest::sections::split_sections;
 
@@ -506,8 +506,8 @@ mod tests {
     use super::*;
     use crate::config::VaultConfig;
     use crate::db::open_rw_db;
-    use crate::ingest::safety::RuleId;
     use crate::ingest::SyncSummary;
+    use crate::ingest::safety::RuleId;
     use crate::sources::{AddSourceParams, SourceLifecycle};
     use rusqlite::Connection;
     use tempfile::tempdir;

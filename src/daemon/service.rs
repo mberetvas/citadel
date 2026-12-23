@@ -568,10 +568,10 @@ pub fn parse_systemd_unit(text: &str) -> (Option<PathBuf>, Option<PathBuf>) {
             if !token.is_empty() {
                 binary = Some(PathBuf::from(token));
             }
-        } else if let Some(value) = line.strip_prefix("Environment=\"CITADEL_HOME=") {
-            if let Some(value) = value.strip_suffix('"') {
-                data_dir = Some(PathBuf::from(systemd_unescape(value)));
-            }
+        } else if let Some(value) = line.strip_prefix("Environment=\"CITADEL_HOME=")
+            && let Some(value) = value.strip_suffix('"')
+        {
+            data_dir = Some(PathBuf::from(systemd_unescape(value)));
         }
     }
     (binary, data_dir)

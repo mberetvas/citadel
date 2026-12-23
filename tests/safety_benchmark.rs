@@ -14,18 +14,18 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
+use axum::Router;
 use axum::extract::State;
-use axum::http::{header, StatusCode, Uri};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
 use citadel::config::VaultConfig;
 use citadel::db::open_rw_db;
-use citadel::ingest::safety::{
-    sanitize_document, DocInput, DocKind, RuleId, SafetyError, SafetyLevel, SafetyReport,
-    MAX_RAW_HTML_BYTES,
-};
 use citadel::ingest::NormalizedDocument;
+use citadel::ingest::safety::{
+    DocInput, DocKind, MAX_RAW_HTML_BYTES, RuleId, SafetyError, SafetyLevel, SafetyReport,
+    sanitize_document,
+};
 use citadel::sources::{AddSourceParams, MutationPolicy, SourceLifecycle};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -466,8 +466,7 @@ fn hidden_html_blocks_spanning_blank_lines_and_nested_tags_never_survive_medium_
 
 #[test]
 fn details_hidden_is_rejected_at_medium() {
-    let md =
-        "# Doc\n\n<details hidden>\n<summary>Spoof</summary>\n\nDETAILSHIDDENTOKEN\n</details>\n\n\
+    let md = "# Doc\n\n<details hidden>\n<summary>Spoof</summary>\n\nDETAILSHIDDENTOKEN\n</details>\n\n\
               <details>\n<summary>Open me</summary>\n\nfaqanswertoken\n</details>\n";
     let (doc, _) = markdown_at(md, Medium);
     assert_absent(&doc, "DETAILSHIDDENTOKEN", "details hidden at medium");

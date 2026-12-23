@@ -10,7 +10,7 @@ use std::slice::from_ref;
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 
-use self::text::{collapsed, extract_quotes, normalize, plain_text, Quote};
+use self::text::{Quote, collapsed, extract_quotes, normalize, plain_text};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
@@ -706,7 +706,7 @@ mod tests {
     use crate::db::open_rw_db;
     use crate::error::VaultError;
     use crate::sources::{AddSourceParams, MutationPolicy, SourceLifecycle};
-    use tempfile::{tempdir, TempDir};
+    use tempfile::{TempDir, tempdir};
 
     fn vault(pages: &[(&str, &str, &str, &str)]) -> (TempDir, VaultConfig) {
         let dir = tempdir().expect("tempdir");
@@ -1413,16 +1413,31 @@ mod tests {
     fn brackets_tags_dashes_and_case_do_not_hide_a_quote() {
         for (page, quote) in [
             ("It takes (.5 seconds) to start up.", ".5 seconds) to start"),
-            ("It falls to &minus;9 degrees at night.", "falls to -9 degrees"),
-            ("<Note>The port is 4317 today.</Note>", "The port is 4317 today."),
-            ("Intro <Tip>the port is fixed</Tip>, always.", "the port is fixed"),
+            (
+                "It falls to &minus;9 degrees at night.",
+                "falls to -9 degrees",
+            ),
+            (
+                "<Note>The port is 4317 today.</Note>",
+                "The port is 4317 today.",
+            ),
+            (
+                "Intro <Tip>the port is fixed</Tip>, always.",
+                "the port is fixed",
+            ),
             (
                 "They said: \u{ab}[{(the port is fixed)}]\u{bb}!?;",
                 "the port is fixed",
             ),
-            ("\u{300c}the port is fixed\u{300d}\u{3002}", "the port is fixed"),
+            (
+                "\u{300c}the port is fixed\u{300d}\u{3002}",
+                "the port is fixed",
+            ),
             ("The vault\u{2014}then the rest.", "vault \u{2013} then the"),
-            ("\u{39f}\u{394}\u{39f}\u{3a3} \u{39a}\u{391}\u{399} \u{3a4}\u{395}\u{39b}\u{39f}\u{3a3}", "\u{3bf}\u{3b4}\u{3bf}\u{3c3} \u{3ba}\u{3b1}\u{3b9} \u{3c4}\u{3b5}\u{3bb}\u{3bf}\u{3c2}"),
+            (
+                "\u{39f}\u{394}\u{39f}\u{3a3} \u{39a}\u{391}\u{399} \u{3a4}\u{395}\u{39b}\u{39f}\u{3a3}",
+                "\u{3bf}\u{3b4}\u{3bf}\u{3c3} \u{3ba}\u{3b1}\u{3b9} \u{3c4}\u{3b5}\u{3bb}\u{3bf}\u{3c2}",
+            ),
         ] {
             let (_dir, config) = vault(&[("alpha", "u", "active", page)]);
             let report = verify(&config, &format!("> {quote}"), &[], 3).expect("verify");
@@ -2022,9 +2037,21 @@ mod tests {
     fn an_html_block_keeps_its_block_structure_and_hides_its_comments() {
         let wrong = misjudged(&[
             // Lists, fences and headings, however far they are indented.
-            ("<Note>\n      - The **port** is fixed\n      - Never change it\n</Note>", "The port is fixed Never change it", true),
-            ("<Tab>\n    ```sh\n    rm <path> now please\n    ```\n    The **port** is fixed\n</Tab>", "rm now please The port", false),
-            ("<Tab>\n    ```sh\n    rm <path> now please\n    ```\n    The **port** is fixed\n</Tab>", "`rm <path> now please` The port is fixed", true),
+            (
+                "<Note>\n      - The **port** is fixed\n      - Never change it\n</Note>",
+                "The port is fixed Never change it",
+                true,
+            ),
+            (
+                "<Tab>\n    ```sh\n    rm <path> now please\n    ```\n    The **port** is fixed\n</Tab>",
+                "rm now please The port",
+                false,
+            ),
+            (
+                "<Tab>\n    ```sh\n    rm <path> now please\n    ```\n    The **port** is fixed\n</Tab>",
+                "`rm <path> now please` The port is fixed",
+                true,
+            ),
             (
                 "<Tab>\n  ```sh\n  a\n  ```\n        <b>The **port**</b> is fixed\n  now\n</Tab>",
                 "The port is fixed",
@@ -2055,11 +2082,7 @@ mod tests {
                 "`a ~~~ <!-- b --> c`",
                 true,
             ),
-            (
-                "<p>~~a <code>**b**</code> d~~</p>",
-                "a `**b**` d",
-                true,
-            ),
+            ("<p>~~a <code>**b**</code> d~~</p>", "a `**b**` d", true),
             (
                 "<Note>\n-\t```sh\n\trm <path> now ok\n\t```\n</Note>",
                 "rm now ok",
@@ -2071,10 +2094,26 @@ mod tests {
                 true,
             ),
             // A blank line in a fence does not end the block, nor swap code and prose.
-            ("<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is fixed.", "rm now please", false),
-            ("<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is always fixed.", "The port is always fixed.", true),
-            ("<Tab>\n~~~~\nmake\n\n~~~\n\nrm <path> now please\n~~~~\n</Tab>\n\nThe **port** is fixed.", "`rm <path> now please`", true),
-            ("<Tab>\n~~~~\nmake\n\n~~~\n\nrm <path> now please\n~~~~\n</Tab>\n\nThe **port** is fixed.", "The port is fixed", true),
+            (
+                "<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is fixed.",
+                "rm now please",
+                false,
+            ),
+            (
+                "<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is always fixed.",
+                "The port is always fixed.",
+                true,
+            ),
+            (
+                "<Tab>\n~~~~\nmake\n\n~~~\n\nrm <path> now please\n~~~~\n</Tab>\n\nThe **port** is fixed.",
+                "`rm <path> now please`",
+                true,
+            ),
+            (
+                "<Tab>\n~~~~\nmake\n\n~~~\n\nrm <path> now please\n~~~~\n</Tab>\n\nThe **port** is fixed.",
+                "The port is fixed",
+                true,
+            ),
             (
                 "<Tab>\nFirst:\n~~~\nmake\n\nrm <path> now please\n~~~\n</Tab>",
                 "rm now please",
@@ -2097,7 +2136,11 @@ mod tests {
                 true,
             ),
             // A tag over several lines is one tag, whatever its lines start with.
-            ("<div>\n<Card\n  title=\"x\"\n>The **port** is fixed</Card>\n</div>", "The port is fixed", true),
+            (
+                "<div>\n<Card\n  title=\"x\"\n>The **port** is fixed</Card>\n</div>",
+                "The port is fixed",
+                true,
+            ),
             (
                 "<div>\nThe port <Tip\n  title=\"x\"\n>is **fixed**</Tip> today\n</div>",
                 "The port is fixed today",
@@ -2110,8 +2153,16 @@ mod tests {
                 true,
             ),
             // A comment is hidden whole, lists and blank lines in it included.
-            ("<div>\n<!-- to do:\n- say the port is fixed\n-->\n</div>", "say the port is fixed", false),
-            ("<!-- to do:\n\n- say the port is fixed\n\n# for now\n-->", "say the port is fixed", false),
+            (
+                "<div>\n<!-- to do:\n- say the port is fixed\n-->\n</div>",
+                "say the port is fixed",
+                false,
+            ),
+            (
+                "<!-- to do:\n\n- say the port is fixed\n\n# for now\n-->",
+                "say the port is fixed",
+                false,
+            ),
             (
                 "```\nwrite it <!-- x --> now please\n```",
                 "write it now please",
@@ -2123,9 +2174,17 @@ mod tests {
                 true,
             ),
             // Emphasis does not reach from one cell into the next.
-            ("<table><tr><td>the area a*b in feet</td><td>c*d</td></tr></table>", "the area ab in feet", false),
+            (
+                "<table><tr><td>the area a*b in feet</td><td>c*d</td></tr></table>",
+                "the area ab in feet",
+                false,
+            ),
             // A link whose definition stands elsewhere on the Page.
-            ("<Note>\nRead [the **full** guide][g] before you go\n</Note>\n\n[g]: https://e.example/g", "Read the full guide before you go", true),
+            (
+                "<Note>\nRead [the **full** guide][g] before you go\n</Note>\n\n[g]: https://e.example/g",
+                "Read the full guide before you go",
+                true,
+            ),
             // A tag beside Markdown, where only the reading that keeps tags has both.
             (
                 "Then **rm** <source> now please.",
@@ -2143,7 +2202,11 @@ mod tests {
                 true,
             ),
             // A tag after a list marker starts no block that is left unread.
-            ("<ul>\n- <p>The **port** is always fixed</p>\n</ul>", "The port is always fixed", true),
+            (
+                "<ul>\n- <p>The **port** is always fixed</p>\n</ul>",
+                "The port is always fixed",
+                true,
+            ),
         ]);
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

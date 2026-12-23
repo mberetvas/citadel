@@ -10,7 +10,7 @@ use pulldown_cmark::{
 };
 
 use crate::ingest::normalize::{split_yaml_frontmatter, strip_bom};
-use crate::ingest::safety::{sanitize_covert_chars, SafetyLevel, SafetyReport};
+use crate::ingest::safety::{SafetyLevel, SafetyReport, sanitize_covert_chars};
 
 /// One quote of an answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -643,10 +643,10 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
                     answer.line_break();
                     if tag.opens() {
                         html_quotes.push(answer.text.len());
-                    } else if tag.closes() {
-                        if let Some(start) = html_quotes.pop() {
-                            answer.add_quote(start..answer.text.len(), None);
-                        }
+                    } else if tag.closes()
+                        && let Some(start) = html_quotes.pop()
+                    {
+                        answer.add_quote(start..answer.text.len(), None);
                     }
                 } else if tag.name == "br" {
                     answer.text.push('\n');

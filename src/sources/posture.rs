@@ -24,8 +24,8 @@ use rusqlite::Connection;
 use url::Url;
 
 use super::origin::origin_coverage_key;
-use crate::error::{policy_reason, Result, VaultError};
-use crate::ingest::{load_all_sources, SafetyLevel, SafetyPosture, SourceKind, SourceRecord};
+use crate::error::{Result, VaultError, policy_reason};
+use crate::ingest::{SafetyLevel, SafetyPosture, SourceKind, SourceRecord, load_all_sources};
 
 fn describe(posture: SafetyPosture) -> String {
     format!(

@@ -18,8 +18,8 @@ use thiserror::Error;
 
 use url::Url;
 
-use super::normalize::{normalize_and_sanitize, NormalizedDocument};
 use super::SourceKind;
+use super::normalize::{NormalizedDocument, normalize_and_sanitize};
 
 pub use covert::sanitize_covert_chars;
 pub(crate) use markdown::PARSER_OPTIONS;
@@ -486,12 +486,14 @@ mod tests {
         )
         .expect("under 5 MiB");
         assert_eq!(doc.word_count, 1);
-        assert!(sanitize_document(
-            input,
-            &SafetyLevel::None.policy(),
-            &mut SafetyReport::default()
-        )
-        .is_ok());
+        assert!(
+            sanitize_document(
+                input,
+                &SafetyLevel::None.policy(),
+                &mut SafetyReport::default()
+            )
+            .is_ok()
+        );
     }
 
     #[test]

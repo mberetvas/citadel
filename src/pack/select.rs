@@ -3,10 +3,10 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::counted;
-use super::format::{PackSection, HEADER_PREFIX, NOTICE};
+use super::format::{HEADER_PREFIX, NOTICE, PackSection};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::escape::format_terminal_escaped;
@@ -403,9 +403,11 @@ mod tests {
             .collect();
         vault.source("big", &[("big.md", body.as_str())]);
         vault.source("small", &[("a.md", "# A\n\nthe small one\n")]);
-        assert!(!pick(&vault, "the", &[], 3000)
-            .expect("all sources")
-            .is_empty());
+        assert!(
+            !pick(&vault, "the", &[], 3000)
+                .expect("all sources")
+                .is_empty()
+        );
         assert_eq!(
             pick(&vault, "the", &["small"], 3000).expect("one source"),
             ["small/a.md#A"]
