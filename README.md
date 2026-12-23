@@ -139,9 +139,80 @@ This release hardens the defaults, so some setups need a change:
 - Refresh installed agent skills, otherwise agents keep the old skill text: `citadel skill install --global --force` for a global install, `citadel skill install --force` inside each project with its own copy. `citadel doctor` lists outdated copies and the command that fixes each.
 - Rolling back to 0.8.x still works, but pages it Syncs are stored unsanitized and new web Sources it adds start at `low`, not `medium`. 0.9.0 re-sanitizes them when it runs again.
 
-### Windows
+### How to install on Windows
 
-Windows is **not yet tested** and has no prebuilt binary. Install with the `cargo install --git` command above, or build from a checkout (see below). `citadel update` and `citadel daemon install` are not supported on Windows.
+Windows is **not yet tested** and has no prebuilt binary, so you build Citadel from source with Rust's MSVC toolchain. Run the commands in PowerShell.
+
+#### If you already have `rustup` and `cargo`
+
+Check your setup first:
+
+```powershell
+rustup show active-toolchain   # should contain x86_64-pc-windows-msvc
+nasm -v
+```
+
+If `nasm` is missing, do step 2 below. If the toolchain is not an MSVC one, do steps 1, 2 and 4. Then install Citadel:
+
+```powershell
+cargo install --git https://github.com/mberetvas/citadel --locked
+citadel --version
+```
+
+To connect your coding agents, run `citadel setup`.
+
+#### From scratch
+
+Run these steps in order:
+
+1. **Install the Visual Studio Build Tools** (C++ compiler, linker and Windows SDK). This is a multi-GB download and asks for admin rights. Reboot if the installer asks you to.
+
+   ```powershell
+   winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+   ```
+
+2. **Install NASM**, the assembler used by the `aws-lc-sys` dependency.
+
+   ```powershell
+   winget install --id NASM.NASM -e
+   ```
+
+3. **Install Rust** through `rustup`.
+
+   ```powershell
+   winget install --id Rustlang.Rustup -e
+   ```
+
+4. **Open a new terminal** so it picks up the new `PATH`, then select the MSVC toolchain and check the tools. If `nasm` is not found, add its install folder (usually `C:\Program Files\NASM`) to your user `PATH` and open another terminal.
+
+   ```powershell
+   rustup default stable-x86_64-pc-windows-msvc
+   cargo --version
+   nasm -v
+   ```
+
+5. **Install Citadel** and verify it.
+
+   ```powershell
+   cargo install --git https://github.com/mberetvas/citadel --locked
+   citadel --version
+   ```
+
+6. **Connect your coding agents** (optional).
+
+   ```powershell
+   citadel setup
+   citadel doctor
+   ```
+
+#### Windows limitations
+
+Sources added with `--render-js` also need Google Chrome or Chromium.
+
+Not supported on Windows:
+
+- `citadel daemon install`: run `citadel daemon start --foreground` in a terminal instead.
+- `citadel update`: to upgrade, repeat the `cargo install` command above with `--force`.
 
 ## Alternative: Container (Docker)
 
