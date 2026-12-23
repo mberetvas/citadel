@@ -150,6 +150,45 @@ mod tests {
     }
 
     #[test]
+    fn prints_json_under_these_names() {
+        let report = Report {
+            pages: vec![AffectedPage {
+                changed_at: Some("t".into()),
+                lines_added: Some(2),
+                lines_removed: Some(1),
+                diff_truncated: true,
+                ..page(Verdict::Changed, "c")
+            }],
+            summary: Summary {
+                files_scanned: 1,
+                urls: 2,
+                gone: 3,
+                failing: 4,
+                changed: 5,
+                current: 6,
+                not_in_vault: 7,
+            },
+            warnings: vec!["w\u{1b}".into()],
+        };
+        let json: serde_json::Value = serde_json::from_str(&written(&report, true)).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "pages": [{
+                    "source": "docs", "uri": "https://ex.com/c", "verdict": "changed",
+                    "changed_at": "t", "lines_added": 2, "lines_removed": 1,
+                    "diff_truncated": true, "cited_at": [{"file": "a.md", "line": 3}]
+                }],
+                "summary": {
+                    "files_scanned": 1, "urls": 2, "gone": 3, "failing": 4, "changed": 5,
+                    "current": 6, "not_in_vault": 7
+                },
+                "warnings": ["w\u{1b}"]
+            })
+        );
+    }
+
+    #[test]
     fn prints_only_the_counts_when_nothing_is_affected() {
         let report = Report {
             pages: Vec::new(),

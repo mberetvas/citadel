@@ -2441,6 +2441,12 @@ mod safety_cli_tests {
             panic!("impact");
         };
         assert_eq!((since.as_str(), path.as_os_str()), ("30d", ".".as_ref()));
+        let two = Cli::try_parse_from(["citadel", "impact", "--exclude", "a", "--exclude", "b"])
+            .expect("parse");
+        let Commands::Impact { exclude, .. } = two.command else {
+            panic!("impact");
+        };
+        assert_eq!(exclude, ["a", "b"]);
     }
 
     #[test]

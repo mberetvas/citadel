@@ -218,25 +218,35 @@ fn extract_urls(line: &str) -> Vec<&str> {
         }) else {
             continue;
         };
-        let end = authority + url_length(&line[authority..]);
+        // `<…>` delimits a URL exactly (RFC 3986, appendix C): no rule below applies.
+        let delimited = line[..start]
+            .ends_with('<')
+            .then(|| delimited_length(&line[authority..]))
+            .flatten();
+        let end = authority + delimited.unwrap_or_else(|| url_length(&line[authority..]));
         // The punctuation trimmed here cannot start another URL, so the search goes on
         // after it: each byte of the line is looked at a bounded number of times.
         from = end;
-        // Cut at a `{`, it is a template such as `/{version}/guide`: what is left of it
-        // cites nothing.
-        if line[end..].starts_with('{') {
+        let url = &line[start..end];
+        // With a `{` in it or cut at one, it is a template such as `/{version}/guide`:
+        // it cites nothing.
+        if url.contains('{') || line[end..].starts_with('{') {
             continue;
         }
-        let (before, url) = (&line[..start], &line[start..end]);
-        // `<…>` delimits a URL exactly (RFC 3986, appendix C).
-        let delimited = before.ends_with('<') && line[end..].starts_with('>');
-        urls.push(if delimited {
-            url
-        } else {
-            trim_punctuation(url, before)
+        urls.push(match delimited {
+            Some(_) => url,
+            None => trim_punctuation(url, &line[..start]),
         });
     }
     urls
+}
+
+/// The length of the URL in `rest` (what follows `<…://`) up to its closing `>`, if one
+/// follows before white space, a control character, a quote or another `<`.
+fn delimited_length(rest: &str) -> Option<usize> {
+    let end =
+        rest.find(|ch: char| ch.is_whitespace() || ch.is_control() || "<>\"'`“”‘’«»".contains(ch))?;
+    rest[end..].starts_with('>').then_some(end)
 }
 
 /// `url` without the punctuation of the sentence or the emphasis around it. A URL is not
@@ -364,18 +374,38 @@ mod tests {
 
     #[test]
     fn angle_brackets_delimit_a_url_exactly() {
-        for tail in [".", ",", ";", ":", "!", "?", "*", "_"] {
+        // What is trimmed from a URL, or cuts it, elsewhere is part of one here.
+        for tail in [
+            ".", ",", ";", ":", "!", "?", "*", "_", ")", "]", ")a", "]a", "\\", "}", "|", "^", "…",
+        ] {
             let url = format!("https://ex.com/a{tail}");
             assert_eq!(extract_urls(&format!("<{url}>")), [url.as_str()]);
         }
         assert_eq!(extract_urls("_<https://ex.com/a_>_"), ["https://ex.com/a_"]);
+        // With one of these before the `>`, the brackets do not delimit it.
+        for end in [
+            " ", "\t", "\u{a0}", "\u{1b}", "\"", "'", "`", "“", "”", "‘", "’", "«", "»", "<",
+        ] {
+            let line = format!("<https://ex.com/a){end}>");
+            assert_eq!(extract_urls(&line), ["https://ex.com/a"], "{end:?}");
+        }
         // Both brackets have to be there.
         for line in [
-            "<https://ex.com/a. x>",
             "<p>https://ex.com/a.</p>",
             "https://ex.com/a.>",
+            "<https://ex.com/a.",
+            "< https://ex.com/a.>",
         ] {
             assert_eq!(extract_urls(line), ["https://ex.com/a"], "{line}");
+        }
+        // A `{` makes a template here too, and the line goes on after it.
+        for template in [
+            "<https://ex.com/{v}>",
+            "<https://ex.com/a){v}>",
+            "<https://ex.com/a}{>",
+        ] {
+            let line = format!("{template} https://ex.com/b");
+            assert_eq!(extract_urls(&line), ["https://ex.com/b"], "{template}");
         }
     }
 
@@ -690,6 +720,16 @@ mod tests {
         let file = dir.path().join("a.md");
         let excludes = ["*".to_string(), "a.md".to_string(), "**/*.md".to_string()];
         assert_eq!(scan(&file, &excludes).expect("scan").urls.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_in_the_tree_is_passed_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("s")).expect("socket");
+        let scan = scan(dir.path(), &[]).expect("scan");
+        assert_eq!(scan.files_scanned, 0);
+        assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
     }
 
     #[test]

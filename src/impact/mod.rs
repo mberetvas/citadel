@@ -374,8 +374,10 @@ fn index_pages(
 
 /// Which of one Source's Pages of a document to report: the lowest, then the first. A Sync
 /// marks a copy it merged Stale, so any live Page speaks before a Stale one; then one with
-/// the cited query (`group` 0), the cited spelling, the page before a Markdown address, and
-/// a changed Page before an unchanged one and an Error page.
+/// the cited query (`group` 0); then one at the cited path, compared with trailing `/` and
+/// index names left out (so `/p` and `/p/` count as the same, `/p.md` as another); then a
+/// Page before a `.md` address; then a changed Page before an unchanged one and an Error
+/// page.
 fn rank(page: &StoredPage, group: usize, cited: &[u8]) -> (bool, usize, u8, u8) {
     let spelling = if page.spelling == cited {
         0
@@ -788,6 +790,56 @@ mod tests {
     }
 
     #[test]
+    fn trailing_slashes_and_index_names_do_not_make_another_spelling() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/p", "error");
+        f.page(1, "https://ex.com/p/", "active");
+        f.cite("a.md", "https://ex.com/p");
+        let s = f.run().summary;
+        assert_eq!((s.current, s.failing), (1, 0));
+    }
+
+    #[test]
+    fn the_page_speaks_before_a_markdown_address_of_a_better_state() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/p", "error");
+        f.page(1, "https://ex.com/p.md", "active");
+        f.cite("a.md", "https://ex.com/p/index.md");
+        assert_eq!(
+            found(&f.run()),
+            [(Verdict::Failing, "https://ex.com/p", "alpha")]
+        );
+    }
+
+    #[test]
+    fn each_spelling_reports_its_own_page_and_counts_as_a_url() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/p", "error");
+        f.page(1, "https://ex.com/p.md", "error");
+        f.cite(
+            "a.md",
+            "https://ex.com/p https://ex.com/p/ https://ex.com/p.md",
+        );
+        let report = f.run();
+        assert_eq!(report.summary.urls, 2);
+        assert_eq!(
+            found(&report),
+            [
+                (Verdict::Failing, "https://ex.com/p", "alpha"),
+                (Verdict::Failing, "https://ex.com/p.md", "alpha"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_url_that_does_not_parse_is_counted_nowhere() {
+        let f = Fixture::new();
+        f.cite("a.md", "https:// http://[bad https://ex.com:x/");
+        let s = f.run().summary;
+        assert_eq!((s.urls, s.not_in_vault), (0, 0));
+    }
+
+    #[test]
     fn verdicts_follow_status_then_the_window() {
         let f = Fixture::new();
         let gone = f.page(1, "https://ex.com/gone", "stale");
@@ -1036,7 +1088,12 @@ mod tests {
         let page = f.page(1, "https://ex.com/a", "error");
         f.change(page, "p", "", RECENT);
         f.cite("a.md", "https://ex.com/a");
-        assert_eq!(f.run().summary.failing, 1);
+        let report = f.run();
+        assert_eq!(report.summary.failing, 1);
+        // Change time and line counts belong to `changed` alone.
+        let page = &report.pages[0];
+        assert!(page.changed_at.is_none());
+        assert_eq!((page.lines_added, page.lines_removed), (None, None));
     }
 
     #[test]
