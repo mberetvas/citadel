@@ -639,20 +639,20 @@ fn web_sources(config: &VaultConfig, name: Option<&str>) -> Result<Vec<SourceRec
     Ok(vec![source])
 }
 
-/// Hand `visit` every batch `read` returns, each read starting after the last id of the
-/// one before, until a batch is empty.
-fn for_each_batch<T>(
-    mut read: impl FnMut(i64) -> Result<Vec<T>>,
-    id: impl Fn(&T) -> i64,
+/// Hand `visit` every batch `read` returns, each read starting at the cursor of the last
+/// row of the one before, until a batch is empty. The first cursor is `K::default()`.
+fn for_each_batch<T, K: Default>(
+    mut read: impl FnMut(&K) -> Result<Vec<T>>,
+    cursor: impl Fn(&T) -> K,
     mut visit: impl FnMut(Vec<T>),
 ) -> Result<()> {
-    let mut after = 0;
+    let mut after = K::default();
     loop {
-        let batch = read(after)?;
+        let batch = read(&after)?;
         let Some(last) = batch.last() else {
             return Ok(());
         };
-        after = id(last);
+        after = cursor(last);
         visit(batch);
     }
 }
@@ -664,27 +664,60 @@ thread_local! {
     static LARGEST_TEXT_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The ids and URIs of the next Pages after Page id `after`, of one Source or of all, at
-/// most `limit` of them.
+// Each query seeks its rows through an index that also gives their order: a read is under
+// the timeout, so it must not walk the Pages of other Sources.
+const ALL_URIS: &str = "SELECT id, uri FROM pages WHERE id > ?1 ORDER BY id LIMIT ?2";
+const SOURCE_URIS: &str = "SELECT id, uri FROM pages
+     WHERE source_id = ?1 AND uri > ?2
+     ORDER BY uri LIMIT ?3";
+const ACTIVE_PAGES: &str = "SELECT id, uri, content_md FROM pages
+     WHERE id > ?1 AND source_id = ?2 AND status = 'active'
+     ORDER BY id LIMIT ?3";
+const PAGE_COUNT: &str = "SELECT COUNT(*) AS pages FROM pages WHERE source_id = ?1";
+
+/// The ids and URIs of the next Pages after `after`, at most `limit` of them: of one Source
+/// in URI order, or of all in id order.
 fn uris_after(
     conn: &Connection,
     source_id: Option<i64>,
-    after: i64,
+    after: &(i64, String),
     limit: u32,
 ) -> Result<Vec<(i64, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, uri FROM pages
-         WHERE id > ?1 AND (?2 IS NULL OR source_id = ?2)
-         ORDER BY id LIMIT ?3",
-    )?;
-    let rows = stmt
-        .query_map((after, source_id, limit), |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let row = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?));
+    let rows = match source_id {
+        Some(source_id) => conn
+            .prepare(SOURCE_URIS)?
+            .query_map((source_id, &after.1, limit), row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        None => conn
+            .prepare(ALL_URIS)?
+            .query_map((after.0, limit), row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    };
     #[cfg(test)]
     LARGEST_URI_READ.set(LARGEST_URI_READ.get().max(rows.len()));
     Ok(rows)
+}
+
+/// Hand `visit` the URI of every Page of one Source or of the whole vault, whatever its
+/// status.
+fn for_each_uri(
+    config: &VaultConfig,
+    source_id: Option<i64>,
+    batch_size: u32,
+    mut visit: impl FnMut(&str),
+) -> Result<()> {
+    for_each_batch(
+        |after| {
+            read_vault(
+                config,
+                || Ok(Vec::new()),
+                |conn| uris_after(conn, source_id, after, batch_size),
+            )
+        },
+        |(id, uri)| (*id, uri.clone()),
+        |batch| batch.iter().for_each(|(_, uri)| visit(uri)),
+    )
 }
 
 /// The coverage key of every Page of one Source or of the whole vault, whatever its status.
@@ -694,19 +727,9 @@ fn stored_keys(
     batch_size: u32,
 ) -> Result<HashSet<String>> {
     let mut keys = HashSet::new();
-    for_each_batch(
-        |after| {
-            read_vault(
-                config,
-                || Ok(Vec::new()),
-                |conn| uris_after(conn, source_id, after, batch_size),
-            )
-        },
-        |(id, _)| *id,
-        |batch| {
-            keys.extend(batch.iter().flat_map(|(_, uri)| page_keys(uri)));
-        },
-    )?;
+    for_each_uri(config, source_id, batch_size, |uri| {
+        keys.extend(page_keys(uri));
+    })?;
     Ok(keys)
 }
 
@@ -723,11 +746,7 @@ fn active_pages_after(
     after: i64,
     limit: u32,
 ) -> Result<Vec<PageText>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, uri, content_md FROM pages
-         WHERE id > ?1 AND source_id = ?2 AND status = 'active'
-         ORDER BY id LIMIT ?3",
-    )?;
+    let mut stmt = conn.prepare(ACTIVE_PAGES)?;
     let rows = stmt
         .query_map((after, source_id, limit), |row| {
             Ok(PageText {
@@ -746,13 +765,7 @@ fn page_count(config: &VaultConfig, source_id: i64) -> Result<u64> {
     read_vault(
         config,
         || Ok(0),
-        |conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) AS pages FROM pages WHERE source_id = ?1",
-                [source_id],
-                |row| stored_count(row, "pages"),
-            )?)
-        },
+        |conn| Ok(conn.query_row(PAGE_COUNT, [source_id], |row| stored_count(row, "pages"))?),
     )
 }
 
@@ -778,7 +791,7 @@ fn check_source(
             read_vault(
                 config,
                 || Ok(Vec::new()),
-                |conn| active_pages_after(conn, source.id, after, CONTENT_BATCH),
+                |conn| active_pages_after(conn, source.id, *after, CONTENT_BATCH),
             )
         },
         |page| page.id,
@@ -1472,9 +1485,14 @@ mod tests {
              VALUES (1, 'https://ex.com/docs/b', '', 'h');",
         )
         .expect("seed");
-        let uris = uris_after(&conn, None, 1, 2).expect("uris");
+        let uris = uris_after(&conn, None, &(1, String::new()), 2).expect("uris");
         let ids: Vec<i64> = uris.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, [2, 3]);
+        let uris =
+            uris_after(&conn, Some(1), &(0, "https://ex.com/docs/a".to_string()), 2).expect("uris");
+        let ids: Vec<i64> = uris.iter().map(|(id, _)| *id).collect();
+        // `b` then `broken`, by URI.
+        assert_eq!(ids, [6, 3]);
         let pages = active_pages_after(&conn, 1, 0, 2).expect("pages");
         let ids: Vec<i64> = pages.iter().map(|page| page.id).collect();
         assert_eq!(ids, [1, 6]);
@@ -1485,9 +1503,9 @@ mod tests {
     fn each_batch_starts_after_the_last_id_of_the_one_before() {
         let (mut cursors, mut seen) = (Vec::new(), Vec::new());
         for_each_batch(
-            |after| {
-                cursors.push(after);
-                Ok((1..=5).filter(|id| *id > after).take(2).collect())
+            |after: &i32| {
+                cursors.push(*after);
+                Ok((1..=5).filter(|id| id > after).take(2).collect())
             },
             |id| *id,
             |batch| seen.extend(batch),
@@ -2013,5 +2031,63 @@ mod tests {
             .hint
             .expect("hint");
         assert!(hint.contains("(1 page stored, max_pages 1)"), "{hint}");
+    }
+
+    /// A read is under the timeout, so none may walk rows of other Sources or sort.
+    #[test]
+    fn every_query_seeks_its_rows_through_an_index_without_sorting() {
+        let (_dir, _config, conn) = seeded_vault();
+        for (query, sought) in [
+            (ALL_URIS, "rowid>?"),
+            (SOURCE_URIS, "source_id=? AND uri>?"),
+            (ACTIVE_PAGES, "source_id=? AND status=? AND rowid>?"),
+            (PAGE_COUNT, "source_id=?"),
+        ] {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                .expect("plan");
+            let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(nulls), |row| row.get("detail"))
+                .expect("explain")
+                .collect::<rusqlite::Result<_>>()
+                .expect("rows");
+            let plan = plan.join("; ");
+            assert!(
+                plan.starts_with("SEARCH pages USING") && plan.contains(sought),
+                "{query}: {plan}"
+            );
+            assert!(!plan.contains("TEMP B-TREE"), "{query}: {plan}");
+        }
+    }
+
+    #[test]
+    fn paging_over_a_sources_uris_reads_every_page_once() {
+        let (_dir, config, conn) = seeded_vault();
+        // Stored out of URI order, and `other` holds a Page between them.
+        for (source, uri) in [
+            (1, "https://ex.com/docs/z"),
+            (2, "https://ex.com/docs/m"),
+            (1, "https://ex.com/docs/0"),
+        ] {
+            conn.execute(
+                "INSERT INTO pages (source_id, uri, content_md, content_hash)
+                 VALUES (?1, ?2, '', 'h')",
+                rusqlite::params![source, uri],
+            )
+            .expect("page");
+        }
+        for batch_size in [1, 2] {
+            let mut read = Vec::new();
+            for_each_uri(&config, Some(1), batch_size, |uri| {
+                read.push(uri.to_string())
+            })
+            .expect("uris");
+            assert_eq!(
+                read,
+                ["0", "a", "broken", "old", "z"].map(|page| format!("https://ex.com/docs/{page}")),
+                "batch size {batch_size}"
+            );
+        }
     }
 }
