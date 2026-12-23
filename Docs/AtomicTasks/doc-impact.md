@@ -28,7 +28,7 @@ Code comments, READMEs and ADRs link to the docs they were written from. When su
 4. **Verdict per matched Page:**
    - `gone`: the Page is Stale.
    - `failing`: the Page is an Error page.
-   - `changed`: an active Page with a recorded change (`page_revisions.changed_at`) inside the window. `--since` takes the durations `--interval` takes (default `30d`) and must be above 0; if the shared parser has no `d` unit, use `720h` as the default and document hours.
+   - `changed`: an active Page with a recorded change (`page_revisions.changed_at`) inside the window. `--since` takes the durations `--interval` takes (default `30d`) and must be above 0.
    - otherwise `current`.
    `gone` and `failing` do not depend on the window. The first ingest of a Page is not a change.
 5. **Output.** Text: affected Pages (`gone`, `failing`, `changed`) sorted by verdict in that order, then URI, then Source name; each with Source, URI, change time, the number of lines added and removed for `changed`, and the `file:line` places that cite it (sorted, duplicates removed). Then a summary: files scanned, distinct URLs, and Pages per verdict, plus URLs with no stored Page. Paths are printed relative to `PATH`'s argument form so a terminal can open them. Remote text and file names go through `format_terminal_escaped`. `--json` prints `{"pages":[{source, uri, verdict, changed_at, lines_added, lines_removed, cited_at:[{file, line}]}], "summary":{files_scanned, urls, gone, failing, changed, current, not_in_vault}, "warnings":[…]}`; `pages` holds the affected ones only. `changed_at`, `lines_added` and `lines_removed` are `null` unless the verdict is `changed`.
