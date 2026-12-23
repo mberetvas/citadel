@@ -30,7 +30,7 @@ An agent answers "the docs say '…'". Nothing checks that the docs say it. The 
    - A quote matches when its words equal consecutive words of one Page exactly.
    - Only the outer ends of a quote, and of each fragment, are looser, on both the quote's and the Page's word, on the outer side of the first and last word: sentence punctuation (`. , ; : ! ?` `…`), quote marks, brackets and their CJK forms are ignored, except a `.` that starts a word before a digit. Free-standing `-` words and punctuation-only words at the ends of a quote are dropped. Every other sign (`-`, `%`, `$`, `+`, `/`, `*`, `<`) is part of its word: `A-` is not `A`, `50%` is not `50`, `input/output` does not contain `output`.
    - At those ends a word also matches without the complete non-HTML tags it starts with (`<Note>The`) or the closing ones it ends with (`today.</Note>`). `Vec<String>` stays one word.
-   - `...`, `…`, `[...]` and `[…]` inside a quote split it into fragments that must appear in that order in one Page. There is no fuzzy score: a changed word is not verified.
+   - `...`, `…`, `[...]` and `[…]` inside a quote split it into fragments that must appear in that order in one Page; a Page that has the quote with its dots as written (`wait...then`) matches too. There is no fuzzy score: a changed word is not verified.
    - A quote is also compared as written, by the same word rule: its Markdown source (block-quote markers removed) against the Page's raw Markdown, so that a footnote mark or a table row copied from a Page is found. Either comparison may match; `removed` uses both too. A quote inside HTML has no Markdown source.
 4. **Verdict per quote**, best first:
    - `verified`: found in an active Page.
