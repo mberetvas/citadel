@@ -1933,6 +1933,7 @@ mod tests {
             "a%5C%29",
             "a%26amp%3Bb",
             "a%28b",
+            "a%20%29b",
         ] {
             for href in [target.to_string(), format!("/docs/{target}")] {
                 let uri = page.join(&href).expect("target").to_string();
@@ -1946,5 +1947,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_link_of_a_markdown_page_keeps_its_escapes() {
+        // No converter decoded it, so it is covered by the Page's URI as stored.
+        let stored = stored_keys_of("https://ex.com/docs/a%2Fb");
+        assert!(
+            stored.contains(&key("https://ex.com/docs/a%2Fb")),
+            "{stored:?}"
+        );
+    }
+
+    #[test]
+    fn a_uri_is_decoded_once_as_the_converter_decodes_an_href() {
+        assert_eq!(
+            decode_once("a%zz%4%%41%C3%A9%FF%2541%"),
+            "a%zz%4%Aé\u{FFFD}%41%"
+        );
     }
 }
