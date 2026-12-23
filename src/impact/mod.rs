@@ -802,6 +802,7 @@ mod tests {
             ("p?%71=%2f%26%3d%2b", "p?q=%2F%26%3D%2B"),
             ("%69ndex.html", ""),
             ("a%zz%4", "%61%zz%4"),
+            ("a//", "a"),
         ] {
             assert_eq!(key(a), key(b), "{a} {b}");
         }
@@ -810,6 +811,12 @@ mod tests {
             ("a%3Fb", "a?b"),
             ("a%23b", "a"),
             ("a%2541", "a%41"),
+            // A decoded `%` would spell the escape that follows it.
+            ("a%252F", "a%2F"),
+            ("p?q=%252F", "p?q=%2F"),
+            ("a%25%00", "a%"),
+            ("p?q=%2F", "p?q=/"),
+            ("p?q=a?b", "p?q=a%3Fb"),
             ("p?q=a%26b", "p?q=a&b"),
             ("p?q=a%3Db", "p?q=a=b"),
             ("p?q=a%2Bb", "p?q=a+b"),
