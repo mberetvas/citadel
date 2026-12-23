@@ -3,11 +3,13 @@
 
 mod signals;
 
+use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
+use crate::cli::escape::format_terminal_escaped;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::{find_source_by_name, read_vault};
@@ -66,6 +68,66 @@ pub struct Summary {
 pub struct Report {
     pub changes: Vec<Change>,
     pub summary: Summary,
+}
+
+impl Report {
+    /// The report as text; every remote string is escaped for the terminal.
+    pub fn render_text<W: Write>(&self, out: &mut W) -> std::io::Result<()> {
+        let esc = format_terminal_escaped;
+        for change in &self.changes {
+            writeln!(
+                out,
+                "{}  {}  {}",
+                change.rank.label(),
+                esc(&change.source),
+                esc(&change.uri)
+            )?;
+            writeln!(
+                out,
+                "  {} (changed {}, +{}/-{})",
+                esc(&change.title),
+                esc(&change.changed_at),
+                change.lines_added,
+                change.lines_removed
+            )?;
+            for signal in &change.signals {
+                let items: Vec<String> = signal.evidence.iter().map(|e| esc(e)).collect();
+                let (label, join) = match signal.kind {
+                    SignalKind::RemovedCode => ("removed code", ", "),
+                    SignalKind::RemovedHeading => ("removed heading", " | "),
+                    SignalKind::Deprecation => ("deprecation", " | "),
+                };
+                write!(out, "  {label}: {}", items.join(join))?;
+                let more = signal.total - signal.evidence.len();
+                if more > 0 {
+                    write!(out, " (+{more} more)")?;
+                }
+                writeln!(out)?;
+            }
+            if change.diff_truncated {
+                writeln!(out, "  diff cut at 64 KB, may miss signals")?;
+            }
+        }
+        let Summary {
+            likely_breaking,
+            routine,
+            omitted,
+        } = self.summary;
+        writeln!(out, "{likely_breaking} likely breaking, {routine} routine")?;
+        if omitted > 0 {
+            writeln!(out, "{omitted} left out by --limit")?;
+        }
+        Ok(())
+    }
+}
+
+impl Rank {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LikelyBreaking => "likely breaking",
+            Self::Routine => "routine",
+        }
+    }
 }
 
 /// The ranked changes of the vault. Reads only; a missing vault has none.
@@ -389,6 +451,11 @@ mod tests {
             ..all()
         });
         assert_eq!(uris(&breaking), ["a.md"]);
+        let mut out = Vec::new();
+        breaking.render_text(&mut out).unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .ends_with("1 left out by --limit\n"));
         assert_eq!(
             breaking.summary,
             Summary {
@@ -460,6 +527,24 @@ mod tests {
         assert_eq!(first.len(), 2);
         let rest = load_batch(&conn, first[1].page_id, None, None, 2).unwrap();
         assert_eq!(rest.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cut_diff_is_marked_in_the_report_and_its_text() {
+        let vault = Vault::new();
+        let old = "one line of text\n".repeat(5000);
+        vault.source("docs", &[("big.md", &old, "short\n")]).await;
+
+        let report = report(&vault.config, &all()).unwrap();
+
+        assert!(report.changes[0].diff_truncated);
+        let mut out = Vec::new();
+        report.render_text(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("  diff cut at 64 KB, may miss signals\n"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
