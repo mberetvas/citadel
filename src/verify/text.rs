@@ -189,7 +189,7 @@ fn is_inline(end: &TagEnd) -> bool {
 /// HTML block starts, so that all of it is read. The Markdown parser finds the tags. Comments
 /// go, and the text of a literal element is escaped.
 fn without_html_blocks(block: &str) -> String {
-    let block = &block.replace('\t', "    ").replace('\r', " ");
+    let block = &block.replace('\r', " ");
     // On one line, a list or quote marker inside a tag or a comment does not end it. The
     // backticks and backslashes go because a literal element is found before those in it.
     let line = format!("{NOT_INDENTED}{}", block.replace(['\n', '`', '\\'], " "));
@@ -219,8 +219,7 @@ fn without_html_blocks(block: &str) -> String {
             continue;
         }
         let text = &block[from..at.start];
-        let in_literal = literal.open.is_some();
-        if in_literal {
+        if literal.open.is_some() {
             push_escaped(&mut out, text);
         } else {
             out.push_str(text);
@@ -231,10 +230,10 @@ fn without_html_blocks(block: &str) -> String {
             continue;
         };
         literal.pass(&tag, at.start);
-        if !in_literal && tag.is_block() && tag.name != "br" {
+        if tag.is_block() && tag.name != "br" {
             out.push_str("\n\n");
         }
-        let line_so_far = out.trim_end_matches(' ');
+        let line_so_far = out.trim_end_matches([' ', '\t']);
         if line_so_far.is_empty() || line_so_far.ends_with('\n') {
             out.push_str(NOT_INDENTED);
         }
@@ -244,25 +243,21 @@ fn without_html_blocks(block: &str) -> String {
     without_shared_indentation(&out)
 }
 
-/// `text` with each run of lines that starts at a tag moved to the left margin as a whole: a
-/// list or a fence in it keeps its shape. No `<` is left where it could start an HTML block.
+/// `text` with each run of lines from one tag to the next moved to the left margin as a
+/// whole, so that a list or a fence in it keeps its shape. No `<` is left where it could
+/// start an HTML block.
 fn without_shared_indentation(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let depth = |line: &str| line.len() - line.trim_start_matches(' ').len();
-    let starts_at_tag = |line: &str| line[depth(line)..].starts_with(NOT_INDENTED);
+    let depth = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
     let lines: Vec<&str> = text.lines().collect();
-    for run in lines.chunk_by(|_, line| !starts_at_tag(line)) {
-        let own = usize::from(starts_at_tag(run[0]));
-        let blank = |line: &&&str| line.trim().is_empty();
-        let shared = run[own..]
-            .iter()
-            .filter(|line| !blank(line))
-            .map(|line| depth(line));
-        let shared = shared.min().unwrap_or(0);
+    for run in lines.chunk_by(|_, line| !line[depth(line)..].starts_with(NOT_INDENTED)) {
+        let filled = run[1..].iter().filter(|line| !line.trim().is_empty());
+        let shared = filled.map(|line| depth(line)).min().unwrap_or(0);
         for (at, line) in run.iter().enumerate() {
-            let cut = if at < own { usize::MAX } else { shared };
+            let cut = if at == 0 { usize::MAX } else { shared };
             let line = format!(" {}\n", &line[depth(line).min(cut)..]);
-            out.push_str(&line.replace(" <", &format!(" {NOT_INDENTED}<")));
+            let line = line.replace(" <", &format!(" {NOT_INDENTED}<"));
+            out.push_str(&line.replace("\t<", &format!("\t{NOT_INDENTED}<")));
         }
     }
     out
@@ -345,11 +340,17 @@ fn with_whole_fences(body: &str) -> String {
             }
             Event::End(TagEnd::CodeBlock) => {
                 let whole = if fenced.take() == Some(false) {
+                    let mut read = at.start;
                     code_spans(&copy[at.clone()])
                         .into_iter()
                         .map(|span| at.start + span.start..at.start + span.end)
+                        .filter(|span| {
+                            let apart = span.start >= read;
+                            read = if apart { span.end } else { read };
+                            apart
+                        })
                         .collect()
-                } else if copy[text_end.min(at.end)..at.end].contains(['`', '~']) {
+                } else if copy[text_end..at.end].contains(['`', '~']) {
                     vec![at]
                 } else {
                     Vec::new()
@@ -589,14 +590,13 @@ fn end_of_quote(answer: &Answer, range: Range<usize>) -> usize {
     let trimmed = |end: usize| range.start + answer.text[range.start..end].trim_end().len();
     let closes = |tag: &Range<usize>| answer.text[tag.clone()].starts_with("</");
     let whole = trimmed(range.end);
-    let tags_before = |at: usize| {
-        let count = answer.tags.partition_point(|tag| tag.end <= at);
-        answer.tags[..count].iter().rev()
-    };
+    let first = answer.tags.partition_point(|tag| tag.start < range.start);
+    let count = answer.tags.partition_point(|tag| tag.end <= whole);
+    let tags = &answer.tags[first..count.max(first)];
 
     let mut last = whole;
-    for tag in tags_before(whole).take_while(|tag| closes(tag)) {
-        if tag.end != last || tag.start < range.start {
+    for tag in tags.iter().rev().take_while(|tag| closes(tag)) {
+        if tag.end != last {
             break;
         }
         last = trimmed(tag.start);
@@ -605,8 +605,8 @@ fn end_of_quote(answer: &Answer, range: Range<usize>) -> usize {
     let line = newline.map_or(range.start, |at| range.start + at);
     let next_text = |at: usize| whole - answer.text[at..whole].trim_start().len();
     let mut dash = next_text(line);
-    let first = answer.tags.partition_point(|tag| tag.start < line);
-    for tag in &answer.tags[first..] {
+    let (before, after) = tags.split_at(tags.partition_point(|tag| tag.start < line));
+    for tag in after {
         if tag.start != dash {
             break;
         }
@@ -622,12 +622,9 @@ fn end_of_quote(answer: &Answer, range: Range<usize>) -> usize {
 
     // An element that opens right before the line and closes after it goes with it.
     let name = |tag: &Range<usize>| HtmlTag::of(&answer.text[tag.clone()]).map(|tag| tag.name);
-    let inside = answer.tags[first..]
-        .iter()
-        .take_while(|tag| tag.end <= whole);
-    let closed: HashSet<_> = inside.filter(|tag| closes(tag)).map(name).collect();
+    let closed: HashSet<_> = after.iter().filter(|tag| closes(tag)).map(name).collect();
     let mut end = trimmed(line);
-    for tag in tags_before(line) {
+    for tag in before.iter().rev() {
         if tag.end != end || closes(tag) || !closed.contains(&name(tag)) {
             break;
         }
@@ -1049,6 +1046,14 @@ mod tests {
         ] {
             assert_eq!(quotes(answer), ["the words <b>said</b>"], "{answer}");
         }
+        assert_eq!(
+            quotes("> the words <b>said</b>\n> — <b>Jane</b>"),
+            ["the words <b>said</b>"]
+        );
+        assert_eq!(
+            quotes("> the <i>words said\n> — Jane</i>"),
+            ["the <i>words said"]
+        );
         // Only what the attribution closes goes with it, and it needs text before it.
         assert_eq!(
             quotes("> pass the\n> <name>\n> — Jane"),

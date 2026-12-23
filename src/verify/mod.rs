@@ -1856,6 +1856,51 @@ mod tests {
             ("<Note>\n      - The **port** is fixed\n      - Never change it\n</Note>", "The port is fixed Never change it", true),
             ("<Tab>\n    ```sh\n    rm <path> now please\n    ```\n    The **port** is fixed\n</Tab>", "rm now please The port", false),
             ("<Tab>\n    ```sh\n    rm <path> now please\n    ```\n    The **port** is fixed\n</Tab>", "`rm <path> now please` The port is fixed", true),
+            (
+                "<Tab>\n  ```sh\n  a\n  ```\n        <b>The **port**</b> is fixed\n  now\n</Tab>",
+                "The port is fixed",
+                true,
+            ),
+            (
+                "<Tab>\n    ```sh\n    a\n\n    b\n    ```\n    The **port** is fixed\n</Tab>",
+                "The port is fixed",
+                true,
+            ),
+            (
+                "<Tab>\n    ```\n    a\n    ```\n\n    cp <x> to there now\n\n    ```\n    b\n    ```\n</Tab>",
+                "cp to there now",
+                false,
+            ),
+            (
+                "<Tab>\n```sh\na\n\nb\n`````\n</Tab>\n\nThe **port** is fixed",
+                "The port is fixed",
+                true,
+            ),
+            (
+                "<Tab>\n```sh\na\n\nThe **port** is fixed",
+                "The port is fixed",
+                true,
+            ),
+            (
+                "<Tab>\n```sh\na ~~~ <!-- b --> c\n```\n</Tab>",
+                "`a ~~~ <!-- b --> c`",
+                true,
+            ),
+            (
+                "<p>~~a <code>**b**</code> d~~</p>",
+                "a `**b**` d",
+                true,
+            ),
+            (
+                "<Note>\n-\t```sh\n\trm <path> now ok\n\t```\n</Note>",
+                "rm now ok",
+                false,
+            ),
+            (
+                "<Note>\n\t- ```sh\n\t  rm <path> now ok\n\t  ```\n</Note>",
+                "`rm <path> now ok`",
+                true,
+            ),
             // A blank line in a fence does not end the block, nor swap code and prose.
             ("<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is fixed.", "rm now please", false),
             ("<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is always fixed.", "The port is always fixed.", true),
