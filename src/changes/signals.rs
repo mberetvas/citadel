@@ -1055,7 +1055,10 @@ mod tests {
             ["$HOME", "a/b", "k:v", "load", "maxPages", "utf8", "x-y"]
         );
         // Capitals after the first letter are inner ones.
-        assert_eq!(code("```sql\nSelect a FROM b\n```\n", "x\n"), ["FROM"]);
+        assert_eq!(
+            code("```sql\nSelect eTag FROM b\n```\n", "x\n"),
+            ["FROM", "eTag"]
+        );
         // A whole code span counts even when it looks like a plain word.
         assert_eq!(code("Use `verbose`.\n", "Use it.\n"), ["verbose"]);
         assert_eq!(
@@ -1817,6 +1820,10 @@ mod tests {
             (signal.total, &signal.evidence[..]),
             (1, &["Foo bar".to_string()][..])
         );
+        let many: String = (10..22).map(|i| format!("# Part {i}\n\n")).collect();
+        let signal = &analyze(&many, "x\n").signals[0];
+        assert_eq!((signal.total, signal.evidence.len()), (12, 10));
+        assert_eq!(signal.evidence[0], "Part 10");
     }
 
     #[test]
