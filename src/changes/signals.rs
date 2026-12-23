@@ -206,10 +206,7 @@ fn head(item: &str) -> String {
 /// would look like a removed one.
 fn complete_lines(diff: &str) -> (&str, bool) {
     match diff.strip_suffix(DIFF_TRUNCATION_SUFFIX) {
-        Some(cut) => {
-            let end = cut.rfind('\n').map_or(0, |newline| newline + 1);
-            (&cut[..end], true)
-        }
+        Some(cut) => (cut.rsplit_once('\n').map_or("", |(whole, _)| whole), true),
         None => (diff, false),
     }
 }
@@ -237,27 +234,19 @@ fn hunks(diff: &str) -> Vec<Hunk<'_>> {
                 new_start: new_start(header),
                 lines: Vec::new(),
             });
-            continue;
+        } else if let Some(hunk) = hunks.last_mut() {
+            match line.split_at_checked(1) {
+                Some(("+", text)) => hunk.lines.push((Tag::Added, text)),
+                Some(("-", text)) => hunk.lines.push((Tag::Removed, text)),
+                Some((" ", text)) => hunk.lines.push((Tag::Context, text)),
+                _ => {}
+            }
         }
-        let Some(hunk) = hunks.last_mut() else {
-            continue;
-        };
-        let tag = match line.chars().next() {
-            Some('+') => Tag::Added,
-            Some('-') => Tag::Removed,
-            Some(' ') => Tag::Context,
-            _ => continue,
-        };
-        hunk.lines.push((tag, &line[1..]));
     }
     for hunk in &mut hunks {
         // Context precedes every change but one on the first line, and there the header
         // cannot be taken at its word: `similar` can put a leading removal one line down.
-        if hunk
-            .lines
-            .first()
-            .is_some_and(|(tag, _)| *tag != Tag::Context)
-        {
+        if !matches!(hunk.lines.first(), Some((Tag::Context, _))) {
             hunk.new_start = 0;
         }
         hunk.lines = settle(&hunk.lines);
@@ -298,7 +287,8 @@ fn new_start(header: &str) -> usize {
         .split(' ')
         .find_map(|part| part.strip_prefix('+'))
         .and_then(|range| range.split(',').next()?.parse::<usize>().ok())
-        .map_or(0, |start| start.saturating_sub(1))
+        .unwrap_or_default()
+        .saturating_sub(1)
 }
 
 /// The previous version of a Page and which lines the change touched.
@@ -370,7 +360,7 @@ impl Document {
         let body = &content[body_start..];
         let newlines: Vec<usize> = content.match_indices('\n').map(|(at, _)| at).collect();
         let mut doc = Self {
-            plain: vec![String::new(); newlines.len() + 1],
+            plain: vec![String::new(); content.split('\n').count()],
             ..Self::default()
         };
         // Frontmatter is not Markdown: its plain text is its lines.
@@ -388,8 +378,10 @@ impl Document {
             match &event {
                 Event::Start(MdTag::Heading { .. }) => heading = Some(String::new()),
                 Event::End(TagEnd::Heading(_)) => {
-                    if let Some(text) = heading.take().filter(|t| !t.trim().is_empty()) {
-                        doc.headings.push(text.trim().to_string());
+                    let text = heading.take().unwrap_or_default();
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        doc.headings.push(text.to_string());
                     }
                 }
                 Event::Start(MdTag::CodeBlock(_)) => {
@@ -585,7 +577,7 @@ fn tag_len(html: &str) -> std::result::Result<usize, usize> {
             (None, '"' | '\'') if after_equals => quote = Some(ch),
             _ => {}
         }
-        if !ch.is_whitespace() {
+        if !ch.is_ascii_whitespace() {
             after_equals = ch == '=';
         }
     }
@@ -594,9 +586,8 @@ fn tag_len(html: &str) -> std::result::Result<usize, usize> {
 
 /// The element a tag is for, lower case.
 fn tag_name(tag: &str) -> String {
-    tag.trim_start_matches(['<', '/'])
-        .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
-        .next()
+    tag.split(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '/' | '>'))
+        .find(|part| !part.is_empty())
         .unwrap_or_default()
         .to_ascii_lowercase()
 }
@@ -612,21 +603,20 @@ const LEADING: [char; 3] = ['.', ':', '/'];
 /// Sentence punctuation that ends a name.
 const TRAILING: [char; 4] = ['.', ':', '-', '/'];
 
-/// Each name in `text` with the text after it, punctuation trimmed off both ends.
+/// Each run of name characters in `text`, punctuation trimmed off both ends, with the text
+/// after it. Nothing is left of a run that is all punctuation.
 fn names(text: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut rest = text;
-    std::iter::from_fn(move || loop {
+    std::iter::from_fn(move || {
         let start = rest.find(is_name_char)?;
         let from = &rest[start..];
         let end = from.find(|c| !is_name_char(c)).unwrap_or(from.len());
         let run = &from[..end];
         rest = &from[end..];
         let name = bare(run);
-        if !name.is_empty() {
-            // What follows the name itself, the punctuation trimmed off included.
-            let lead = run.len() - run.trim_start_matches(LEADING).len();
-            return Some((name, &from[lead + name.len()..]));
-        }
+        // What follows the name itself, the punctuation trimmed off included.
+        let lead = run.len() - run.trim_start_matches(LEADING).len();
+        Some((name, &from[lead + name.len()..]))
     })
 }
 
@@ -708,14 +698,11 @@ fn automaton(candidates: &[String]) -> Vec<State> {
         at += 1;
     }
 
-    // In level order, so a state's `fail` target is complete before the state is.
-    for at in 0..states.len() {
+    // In level order, so a state's `fail` target is complete before the state is. The root
+    // is left out: its children fall back to it alone, which is how they were made.
+    for at in 1..states.len() {
         for next in children(&states[at]) {
-            let fail = if at == 0 {
-                0
-            } else {
-                step(&states, states[at].fail as usize, states[next].byte)
-            };
+            let fail = step(&states, states[at].fail as usize, states[next].byte);
             states[next].fail = fail as u32;
             // A shorter candidate that starts inside a word of this state's text does so
             // wherever this state is reached: leave it out.
@@ -1059,6 +1046,8 @@ mod tests {
             code("```sql\nSelect eTag FROM b\n```\n", "x\n"),
             ["FROM", "eTag"]
         );
+        // A digit of any script.
+        assert_eq!(code("```\nold ab٣\n```\n", "x\n"), ["ab٣"]);
         // A whole code span counts even when it looks like a plain word.
         assert_eq!(code("Use `verbose`.\n", "Use it.\n"), ["verbose"]);
         assert_eq!(
@@ -1501,6 +1490,7 @@ mod tests {
     fn evidence_lines_and_headings_are_trimmed() {
         assert_eq!(deprecations("x\n", "  - deprecated  \n"), ["- deprecated"]);
         assert_eq!(headings("## Gone <i></i>\n\nx\n", "x\n"), ["Gone"]);
+        assert_eq!(headings("## <i></i> Gone\n\nx\n", "x\n"), ["Gone"]);
         assert_eq!(headings("##\n\nx\n", "x\n"), NONE);
         assert_eq!(headings("# &nbsp;\n\nx\n", "x\n"), NONE);
     }
@@ -1628,6 +1618,10 @@ mod tests {
             ("a<b>c</b>d", "acd"),
             ("a<b\nx=1>\n<!--\n-->b", "a\n\n\nb"),
             ("a < b > c", "a < b > c"),
+            ("a<<b>c", "a<c"),
+            // Only ASCII white space separates the parts of a tag.
+            ("<i x=\u{a0}\"a>b\">c", "b\">c"),
+            ("a<b\u{a0}x>c", "a c"),
             ("a<=b> c", "a<=b> c"),
             ("<i x=\"a'>b\">c", "c"),
             ("<i x='a\">b'>c", "c"),
@@ -1682,7 +1676,7 @@ mod tests {
 
     #[test]
     fn a_cut_diff_reads_only_atx_headings_of_little_indent() {
-        let diff = "@@ -1,4 +1 @@\n-   # Three\n-\t# Tab\n-- # Item\n-> # Quote\n+x\n";
+        let diff = "@@ -1,5 +1 @@\n-   # Three   \n-\t# Tab\n-- # Item\n-> # Quote\n+x\n";
         let out = read(diff, "y");
         assert_eq!(evidence(&out, SignalKind::RemovedHeading), ["Three"]);
     }
@@ -1803,6 +1797,12 @@ mod tests {
             let new = format!("{ch}max_pages{ch}\n");
             assert_eq!(code("`max_pages`\n", &new), NONE, "{ch:?}");
         }
+        // The size of the whole table, so that no range loses or gains a character unseen.
+        let size: u32 = UNSPACED
+            .iter()
+            .map(|&(first, last)| u32::from(last) - u32::from(first) + 1)
+            .sum();
+        assert_eq!(size, 115522);
         // Katakana's prolonged sound mark, the iteration mark and ideographic zero.
         for ch in ['\u{30FC}', '\u{FF70}', '\u{3005}', '\u{3007}'] {
             assert_eq!(
@@ -1842,6 +1842,7 @@ mod tests {
             "<div>was&nbsp;removed</div>\n",
             "<script>\nx\n</script> deprecated\n",
             "<styles>deprecated</styles>\n",
+            "<div><style>x</style> deprecated <style>y</style></div>\n",
         ] {
             assert_eq!(deprecations("x\n", new).len(), 1, "{new:?}");
         }
@@ -1957,6 +1958,28 @@ mod tests {
         assert_eq!(middle.chars().count(), 120);
         assert!(middle.starts_with('…') && middle.ends_with('…'), "{middle}");
         assert!(middle.contains("é Was Removed ü"), "{middle}");
+        // Each side is cut only where it has to be, and both alike.
+        for (before, after, kept) in [
+            (11, 200, (11, 95)),
+            (107, 200, (107, 0)),
+            (108, 200, (52, 53)),
+            (200, 108, (52, 53)),
+            (200, 107, (0, 107)),
+        ] {
+            let line = |b, a| format!("{} was removed {}", "é".repeat(b), "ü".repeat(a));
+            let cut = one(line(before, after));
+            let whole = line(kept.0, kept.1);
+            let whole = whole.trim();
+            let expected = match (kept.0 < before, kept.1 < after) {
+                (true, true) => format!("…{whole}…"),
+                (true, false) => format!("…{whole}"),
+                _ => format!("{whole}…"),
+            };
+            assert_eq!(cut, expected, "{before} {after}");
+        }
+        // The marks of a code span are not its text.
+        let code = one(format!("`was removed` {a}"));
+        assert_eq!(code, format!("was removed {}…", "é".repeat(107)));
         // Markup or a long run of spaces inside the phrase: the plain text is cut.
         for inside in [
             " <b>removed</b>".to_string(),
@@ -2072,6 +2095,29 @@ mod tests {
             ["a", "q/-a-a"].map(String::from).into()
         );
         assert_eq!(unnamed(nested.clone(), "xq-a-a\n"), nested);
+    }
+
+    #[test]
+    fn a_found_name_is_passed_over_once() {
+        let names: Vec<String> = (0..9).map(|n| format!("a{}", "/a".repeat(n))).collect();
+        let mut states = automaton(&names);
+        let end_of = |states: &[State], name: u32| {
+            let at = states.iter().position(|state| state.ends == name);
+            at.expect("a state for each name")
+        };
+        let mut named = vec![true; names.len()];
+        named[2] = false;
+        let (longest, open) = (end_of(&states, 8), end_of(&states, 2));
+
+        assert_eq!(unsettled(&mut states, &named, longest), open);
+
+        // Each one on the way now leads straight to the name still looked for.
+        for name in 3..9 {
+            let at = end_of(&states, name);
+            assert_eq!(states[at].shorter as usize, open, "{name}");
+        }
+        named[2] = true;
+        assert_eq!(unsettled(&mut states, &named, longest), 0);
     }
 
     #[test]
@@ -2203,7 +2249,7 @@ mod tests {
 
     #[test]
     fn white_space_written_as_an_entity_separates_words_on_its_line() {
-        for entity in ["&#10;", "&#13;", "&#x0A;", "&NewLine;", "&Tab;"] {
+        for entity in ["&#10;", "&#13;", "&#x0A;", "&NewLine;", "&Tab;", "&nbsp;"] {
             for (before, after) in [("", ""), ("plain\n", "\nplain"), ("- [", "](/x)")] {
                 let line = |word: &str| format!("{before}{word}{after}\n");
                 let apart = line(&format!("Run it. sun{entity}set"));
