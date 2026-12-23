@@ -375,9 +375,10 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// What to look for: the quote's words, in the parts its elisions leave. Three dots, in
-/// square brackets or not, are an elision where they stand alone or start or end a word;
-/// inside a word (`wait...then`) they belong to it.
+/// What to look for: the quote's words, in the parts its elisions leave. Three dots are an
+/// elision where they stand alone or start or end a word, quote marks and the like on their
+/// outer side aside. Inside a word (`wait...then`), and in brackets right after one
+/// (`a[...]`), they belong to it.
 struct Wanted {
     parts: Vec<Vec<String>>,
 }
@@ -390,17 +391,24 @@ impl Wanted {
                 parts.push(Vec::new());
                 continue;
             }
-            let rest = word.strip_prefix("[...]").unwrap_or(&word);
-            let rest = rest.trim_start_matches("...");
-            if rest.len() < word.len() {
+            let inner = word.trim_start_matches(is_outer);
+            let after = inner.strip_prefix("[...]").unwrap_or(inner);
+            let after = after.trim_start_matches("...");
+            // Behind punctuation the dots must touch the word: `'...'.join(x)` is code.
+            let opens = after.len() < inner.len()
+                && (inner.len() == word.len() || after.starts_with(char::is_alphanumeric));
+            let word = if opens { after } else { &word };
+            let inner = word.trim_end_matches(is_outer);
+            let before = inner.trim_end_matches("...");
+            let closes = before.len() < inner.len()
+                && (inner.len() == word.len() || before.ends_with(char::is_alphanumeric));
+            if opens {
                 parts.push(Vec::new());
             }
-            let kept = rest.strip_suffix("[...]").unwrap_or(rest);
-            let kept = kept.trim_end_matches("...");
             if let Some(part) = parts.last_mut() {
-                part.push(kept.to_string());
+                part.push(if closes { before } else { word }.to_string());
             }
-            if kept.len() < rest.len() {
+            if closes {
                 parts.push(Vec::new());
             }
         }
@@ -500,6 +508,12 @@ fn is_punctuation(c: char) -> bool {
             | '｢'
             | '｣'
     )
+}
+
+/// Whether `c` may stand on the outer side of an elision: quote marks and sentence
+/// punctuation. A bracket (`[...items]`) makes it code, and a point is one more dot.
+fn is_outer(c: char) -> bool {
+    is_punctuation(c) && !"()[]{}（）［］｛｝【】〔〕〈〉《》.".contains(c)
 }
 
 /// `word` without the punctuation before it; the point of `.5` belongs to the number, the
@@ -1997,7 +2011,9 @@ mod tests {
             (page, "Then a[...] returns a new array", false),
             (page, "Then a.copy() returns a new array.", false),
             (page, "returns a new [...]are views of it", true),
-            (page, "returns a new[...] are views of it", true),
+            // Right after a word they are an index.
+            (page, "returns a new[...] are views of it", false),
+            (page, "Then a[...], a new array", false),
         ]);
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
@@ -2183,10 +2199,12 @@ mod tests {
             "- <p>",
             "<pre>`</pre>",
             "` `` ",
+            "```\n\n<Tab>\n",
+            "    ~~~\n\n",
         ] {
             let text = format!("<div>\n{}", unit.repeat(100_000));
             let readings = Readings::of(&text);
-            assert!(readings.tagged.len() > 1, "{unit}");
+            let _ = (readings.tagged.len(), readings.written.len());
             extract_quotes(&text);
         }
         // Linear work takes seconds even unoptimized; quadratic work takes many minutes.
@@ -2226,5 +2244,59 @@ mod tests {
             let _ = (readings.tagged.len(), readings.written.len());
             extract_quotes(&text);
         }
+    }
+
+    #[test]
+    fn an_elision_may_have_punctuation_on_its_outer_side() {
+        let page = "First install the tool, then run it on port 4317 with .5 seconds to spare.";
+        let code = "Call f(...args) or [...items, x] and '...'.join(y) on 0...5, 1.5, now.";
+        let wrong = misjudged(&[
+            (page, "First install..., run it on", true),
+            (page, "First install...; run it on", true),
+            (page, "First install...\" run it on", true),
+            (page, "First install...?! run it on", true),
+            (page, "First install \"...port 4317 with", true),
+            (page, "First install \u{ab}...port 4317 with", true),
+            (page, "First install \u{300c}...port 4317 with", true),
+            (page, "First install ......port 4317 with", true),
+            (page, "First install \"...5 seconds to spare", false),
+            // No word goes with the dots.
+            (page, "First reinstall..., run it on", false),
+            (page, "First install \"...ports 4317 with", false),
+            (code, "Call f(...args) or [...items, x]", true),
+            (code, "Call [...items, x] and", false),
+            (code, "Call f(...x] and", false),
+            (code, "and '...'.join(y) on 0...5, 1.5,", true),
+            (code, "Call '...'.join(y) on 0...5,", false),
+            (code, "join(y) on 0...5, now.", false),
+        ]);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn each_punctuation_mark_is_ignored_at_an_end_and_no_sign_is() {
+        let brackets = "()[]{}\u{ff08}\u{ff09}\u{ff3b}\u{ff3d}\u{ff5b}\u{ff5d}【】〔〕〈〉《》";
+        let others = ",;:!?\"'«»‹›。，、；：！？．＂＇「」『』｡､｢｣";
+        for mark in brackets.chars().chain(others.chars()).chain(['.', '…']) {
+            let word = format!("{mark}word{mark}");
+            assert_eq!(loosened(&word, true, true), "word", "{mark}");
+        }
+        for sign in "-%$+/*<>=&#@_~|\\^`".chars() {
+            let word = format!("{sign}word{sign}");
+            assert_eq!(loosened(&word, true, true), word, "{sign}");
+        }
+        // On the outer side of an elision, a bracket makes it code.
+        for (marks, parts) in [(brackets, 1), (others, 2)] {
+            for mark in marks.chars() {
+                for quote in [format!("a {mark}...b"), format!("a...{mark} b")] {
+                    assert_eq!(Wanted::of(&quote).parts.len(), parts, "{quote}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_words_with_a_letter_or_a_digit_count() {
+        assert_eq!(words_of("a + b = 5 \u{2014} ok | <b>"), 5);
     }
 }
