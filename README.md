@@ -320,7 +320,7 @@ missing   "the daemon refreshes every Source once an hour"
 2 checked: 1 verified, 0 outdated, 0 removed, 1 missing; 0 skipped
 ```
 
-A quote is a block quote (also `<blockquote>`), or a `"…"` or `“…”` span in prose or HTML text (other quote marks are not checked), of at least 4 words with a letter or a digit (`--min-words`). Matching is by whole words. Markdown syntax, the page's HTML tags, spacing, case, and the style of quote marks and dashes make no difference. Punctuation is ignored only at the ends of a quote, and `...` skips text where it stands alone or starts or ends a word (not in code such as `a[...]`). So `50%` is not `50`, and a true paraphrase in quote marks is `missing`. `removed` sees only each page's last recorded change (at most 64 KB of it). The answer is at most 1 MiB. Nothing is written or fetched.
+A quote is a block quote (also `<blockquote>`), or a `"…"` or `“…”` span in prose or HTML text (other quote marks are not checked), of at least 4 words with a letter or a digit (`--min-words`). Matching is by whole words. Markdown syntax, the page's HTML tags, spacing, case, the style of quote marks, and whether a dash is en or em make no difference; a hyphen is not a dash. Punctuation is ignored only at the ends of a quote, and `...` skips text where it stands alone or starts or ends a word (not in code such as `a[...]`). So `50%` is not `50`, and a true paraphrase in quote marks is `missing`. `removed` sees only each page's last recorded change (at most 64 KB of it). The answer is at most 1 MiB. Nothing is written or fetched.
 
 ### Update checks
 
