@@ -5,9 +5,10 @@ pub mod text;
 use std::cell::LazyCell;
 use std::io::Read;
 
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 
-use self::text::{extract_quotes, is_html_element, normalize, plain_text, Quote};
+use self::text::{extract_quotes, normalize, plain_text, Quote};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
@@ -84,13 +85,18 @@ pub fn verify(
     let scope = source_scope(config, sources)?;
     let mut report = Report::default();
     let mut quotes = Vec::new();
-    for Quote { text, source } in extract_quotes(markdown) {
-        let words = words_of(&text);
+    for Quote {
+        text,
+        words: tagged,
+        source,
+    } in extract_quotes(markdown)
+    {
+        let words = words_of(&tagged);
         if words < min_words.max(1) {
             report.summary.skipped += 1;
         } else {
             quotes.push(Search {
-                words: Wanted::of(&text),
+                words: Wanted::of(&tagged),
                 // A source that lost words would match too easily.
                 source_words: source
                     .filter(|source| words_of(source) >= words)
@@ -150,7 +156,7 @@ fn source_scope(config: &VaultConfig, names: &[String]) -> Result<Vec<i64>> {
     if names.is_empty() {
         return Ok(known.iter().map(|source| source.id).collect());
     }
-    names
+    let mut ids = names
         .iter()
         .map(|name| {
             known
@@ -159,28 +165,29 @@ fn source_scope(config: &VaultConfig, names: &[String]) -> Result<Vec<i64>> {
                 .map(|source| source.id)
                 .ok_or_else(|| VaultError::NotFound(format!("source '{name}' not found")))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
-// Both read one Source at a time, paging by (status, row id): the order of
-// `idx_pages_source_status`, so a batch is an index search that stops at its last row.
-// `CROSS JOIN` keeps `pages` outermost.
+// The ids of the Pages in scope are listed first and then read by id, so that a Page that
+// changes while the vault is being read is neither lost nor read twice.
+const IDS_SQL: &str = "SELECT id FROM pages WHERE source_id = ?1";
+
 const PAGES_SQL: &str = "SELECT p.id, s.name, p.uri, p.status, p.last_changed_at, p.content_md, ''
      FROM pages p CROSS JOIN sources s ON s.id = p.source_id
-     WHERE p.source_id = ?1 AND (p.status, p.id) > (?2, ?3)
-     ORDER BY p.status, p.id";
+     WHERE p.id = ?1";
 
 const REVISIONS_SQL: &str =
     "SELECT p.id, s.name, p.uri, p.status, r.changed_at, r.unified_diff, p.content_md
      FROM pages p
      CROSS JOIN page_revisions r ON r.page_id = p.id
      CROSS JOIN sources s ON s.id = p.source_id
-     WHERE p.source_id = ?1 AND (p.status, p.id) > (?2, ?3)
-     ORDER BY p.status, p.id";
+     WHERE p.id = ?1";
 
 /// One Page, or its last change, as read from the vault.
 struct Stored {
-    id: i64,
     source: String,
     uri: String,
     status: String,
@@ -199,52 +206,57 @@ fn for_each_stored(
     scope: &[i64],
     mut on: impl FnMut(&Stored),
 ) -> Result<()> {
-    for &source in scope {
-        let mut after = (String::new(), 0);
-        loop {
-            let batch = read_batch(config, sql, source, &after)?;
-            let Some(last) = batch.last() else {
-                break;
-            };
-            after = (last.status.clone(), last.id);
-            batch.iter().for_each(&mut on);
-        }
+    let mut ids: Vec<i64> = Vec::new();
+    for source in scope {
+        ids.extend(read_vault(
+            config,
+            || Ok(Vec::new()),
+            |conn| {
+                let mut stmt = conn.prepare(IDS_SQL)?;
+                let rows = stmt.query_map([source], |row| row.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
+            },
+        )?);
+    }
+    ids.sort_unstable();
+    let mut rest = ids.as_slice();
+    while !rest.is_empty() {
+        let (batch, read) = read_batch(config, sql, rest)?;
+        batch.iter().for_each(&mut on);
+        rest = &rest[read..];
     }
     Ok(())
 }
 
-/// The rows of `sql` for one Source after `(status, id)`, up to the batch limits.
-fn read_batch(
-    config: &VaultConfig,
-    sql: &str,
-    source: i64,
-    after: &(String, i64),
-) -> Result<Vec<Stored>> {
+/// The rows of `sql` for the first of `ids`, up to the batch limits, and how many ids that
+/// took. An id can have no row: the Page was removed, or has no recorded change.
+fn read_batch(config: &VaultConfig, sql: &str, ids: &[i64]) -> Result<(Vec<Stored>, usize)> {
     read_vault(
         config,
-        || Ok(Vec::new()),
+        || Ok((Vec::new(), ids.len())),
         |conn| {
             let mut stmt = conn.prepare(sql)?;
-            let mut rows = stmt.query(rusqlite::params![source, after.0, after.1])?;
-            let (mut batch, mut bytes) = (Vec::new(), 0);
-            while batch.len() < BATCH_PAGES && bytes < BATCH_BYTES {
-                let Some(row) = rows.next()? else {
-                    break;
-                };
-                let body: String = row.get(5)?;
-                let current: String = row.get(6)?;
-                bytes += body.len() + current.len();
-                batch.push(Stored {
-                    id: row.get(0)?,
-                    source: row.get(1)?,
-                    uri: row.get(2)?,
-                    status: row.get(3)?,
-                    changed_at: row.get(4)?,
-                    body,
-                    current,
-                });
+            let (mut batch, mut read, mut bytes) = (Vec::new(), 0, 0);
+            while read < ids.len() && batch.len() < BATCH_PAGES && bytes < BATCH_BYTES {
+                let row = stmt
+                    .query_row([ids[read]], |row| {
+                        Ok(Stored {
+                            source: row.get(1)?,
+                            uri: row.get(2)?,
+                            status: row.get(3)?,
+                            changed_at: row.get(4)?,
+                            body: row.get(5)?,
+                            current: row.get(6)?,
+                        })
+                    })
+                    .optional()?;
+                read += 1;
+                if let Some(stored) = row {
+                    bytes += stored.body.len() + stored.current.len();
+                    batch.push(stored);
+                }
             }
-            Ok(batch)
+            Ok((batch, read))
         },
     )
 }
@@ -278,18 +290,20 @@ impl Found {
     }
 }
 
-/// The words of stored Markdown: without its syntax, and as written.
+/// The words of stored Markdown: without its syntax and tags, with its tags, and as written.
 struct Readings<'a> {
     plain: Vec<String>,
-    /// Only a quote that its words alone did not find needs this.
-    source: LazyCell<Vec<String>, Box<dyn FnOnce() -> Vec<String> + 'a>>,
+    /// Only a quote that `plain` did not have needs these two.
+    tagged: LazyCell<Vec<String>, Box<dyn FnOnce() -> Vec<String> + 'a>>,
+    written: LazyCell<Vec<String>, Box<dyn FnOnce() -> Vec<String> + 'a>>,
 }
 
 impl<'a> Readings<'a> {
     fn of(markdown: &'a str) -> Self {
         Self {
-            plain: words(&plain_text(markdown)),
-            source: LazyCell::new(Box::new(move || words(markdown))),
+            plain: words(&plain_text(markdown, false)),
+            tagged: LazyCell::new(Box::new(move || words(&plain_text(markdown, true)))),
+            written: LazyCell::new(Box::new(move || words(markdown))),
         }
     }
 }
@@ -308,12 +322,16 @@ struct Search {
 }
 
 impl Search {
+    /// Whether the quote, as read or as written, is in any reading of the stored text.
     fn found_in(&self, stored: &Readings<'_>) -> bool {
-        self.words.is_in(&stored.plain)
-            || self
-                .source_words
-                .as_ref()
-                .is_some_and(|wanted| wanted.is_in(&stored.source))
+        [Some(&self.words), self.source_words.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|wanted| {
+                wanted.is_in(&stored.plain)
+                    || wanted.is_in(&stored.tagged)
+                    || wanted.is_in(&stored.written)
+            })
     }
 
     fn unstored(&self) -> bool {
@@ -355,51 +373,60 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// What to look for: the quote's parts between ellipses (`...`, `…`, `[...]`, `[…]`), or
-/// the whole quote, for a Page that has those dots itself.
+/// What to look for: the quote's words, in the parts its elisions leave. Dots that white
+/// space or brackets set apart, or that start or end a word, are an elision; inside a word
+/// (`wait...then`) they belong to it.
 struct Wanted {
     parts: Vec<Vec<String>>,
-    whole: Vec<String>,
 }
 
 impl Wanted {
     fn of(quote: &str) -> Self {
-        let parts = quote
-            .replace("[...]", "...")
-            .replace("[…]", "...")
-            .replace('…', "...")
-            .split("...")
-            .filter_map(trimmed_words)
-            .collect();
+        let mut parts = vec![Vec::new()];
+        for word in words(&quote.replace('…', "...").replace("[...]", " ... ")) {
+            if word.contains("...") && word.trim_matches(is_punctuation).is_empty() {
+                parts.push(Vec::new());
+                continue;
+            }
+            if word.starts_with("...") {
+                parts.push(Vec::new());
+            }
+            let ends = word.ends_with("...");
+            if let Some(part) = parts.last_mut() {
+                part.push(word);
+            }
+            if ends {
+                parts.push(Vec::new());
+            }
+        }
         Self {
-            parts,
-            whole: trimmed_words(quote).unwrap_or_default(),
+            parts: parts.into_iter().filter_map(trim_part).collect(),
         }
     }
 
-    /// Whether `page` has the parts in order, or the whole.
+    /// Whether `page` has the parts, in order.
     fn is_in(&self, page: &[String]) -> bool {
         let mut from = 0;
-        let in_order = !self.parts.is_empty()
+        !self.parts.is_empty()
             && self.parts.iter().all(|part| match find(page, part, from) {
                 Some(end) => {
                     from = end;
                     true
                 }
                 None => false,
-            });
-        in_order || find(page, &self.whole, 0).is_some()
+            })
     }
 }
 
-/// The words of `text` less those at its ends that are only punctuation or a free-standing
-/// `-`; `None` when nothing is left.
-fn trimmed_words(text: &str) -> Option<Vec<String>> {
+/// `words` less those at its ends that are only punctuation or a free-standing `-`; `None`
+/// when nothing is left.
+fn trim_part(mut words: Vec<String>) -> Option<Vec<String>> {
     let droppable = |word: &String| matches!(word.trim_matches(is_punctuation), "" | "-");
-    let words = words(text);
     let first = words.iter().position(|word| !droppable(word))?;
     let last = words.iter().rposition(|word| !droppable(word))?;
-    Some(words[first..=last].to_vec())
+    words.truncate(last + 1);
+    words.drain(..first);
+    Some(words)
 }
 
 /// How many words the quote holds: those with a letter or a digit.
@@ -463,6 +490,10 @@ fn is_punctuation(c: char) -> bool {
             | '〉'
             | '《'
             | '》'
+            | '｡'
+            | '､'
+            | '｢'
+            | '｣'
     )
 }
 
@@ -478,53 +509,14 @@ fn trim_front(word: &str) -> &str {
     ""
 }
 
-/// Whether `tag`, the inside of a `<…>`, is one element HTML does not have.
-fn is_unknown_tag(tag: &str) -> bool {
-    let name = tag.strip_prefix('/').unwrap_or(tag);
-    let name = name.strip_suffix('/').unwrap_or(name);
-    name.starts_with(|c: char| c.is_alphabetic())
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || "-_.:".contains(c))
-        && !is_html_element(name)
-}
-
-/// The two forms a word can take at the outer end of a quote: without its punctuation, and
-/// also without the non-HTML tags (`<Note>The`, `today.</Note>`) it wears there.
-fn outer_forms(word: &str, front: bool, back: bool) -> [&str; 2] {
-    let mut trimmed = word;
-    if front {
-        trimmed = trim_front(trimmed);
-    }
+/// `word` without the punctuation at the outer ends it has in the quote.
+fn loosened(word: &str, front: bool, back: bool) -> &str {
+    let word = if front { trim_front(word) } else { word };
     if back {
-        trimmed = trimmed.trim_end_matches(is_punctuation);
+        word.trim_end_matches(is_punctuation)
+    } else {
+        word
     }
-    let mut bare = trimmed;
-    if front {
-        while let Some((tag, rest)) = bare.strip_prefix('<').and_then(|w| w.split_once('>')) {
-            if !is_unknown_tag(tag) {
-                break;
-            }
-            bare = trim_front(rest);
-        }
-    }
-    if back {
-        while let Some((rest, tag)) = bare.strip_suffix('>').and_then(|w| w.rsplit_once('<')) {
-            if !(tag.starts_with('/') && is_unknown_tag(tag)) {
-                break;
-            }
-            bare = rest.trim_end_matches(is_punctuation);
-        }
-    }
-    [trimmed, bare]
-}
-
-/// Whether two words are the same once their outer ends are loosened.
-fn same_at_end(quote: &[&str; 2], page: &str, front: bool, back: bool) -> bool {
-    let page = outer_forms(page, front, back);
-    quote
-        .iter()
-        .any(|form| !form.is_empty() && page.contains(form))
 }
 
 /// Where the first run of words equal to `quote`, at or after word `from`, ends. Its inner
@@ -532,21 +524,18 @@ fn same_at_end(quote: &[&str; 2], page: &str, front: bool, back: bool) -> bool {
 fn find(page: &[String], quote: &[String], from: usize) -> Option<usize> {
     let (first, rest) = quote.split_first()?;
     let Some((last, inner)) = rest.split_last() else {
-        let word = outer_forms(first, true, true);
+        let word = loosened(first, true, true);
         let at = page
             .get(from..)?
             .iter()
-            .position(|candidate| same_at_end(&word, candidate, true, true))?;
+            .position(|candidate| loosened(candidate, true, true) == word)?;
         return Some(from + at + 1);
     };
-    let (first, last) = (
-        outer_forms(first, true, false),
-        outer_forms(last, false, true),
-    );
+    let (first, last) = (loosened(first, true, false), loosened(last, false, true));
     // Whether the quote's ends fit around inner words that start at word `at`.
     let ends_fit = |at: usize| {
-        same_at_end(&first, &page[at - 1], true, false)
-            && same_at_end(&last, &page[at + inner.len()], false, true)
+        loosened(&page[at - 1], true, false) == first
+            && loosened(&page[at + inner.len()], false, true) == last
     };
     // Inner words need one word of the page before them and one after.
     let (start, stop) = (from + 1, page.len().checked_sub(1)?);
@@ -1072,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn any_unicode_punctuation_at_the_ends_of_a_quote_is_ignored() {
+    fn punctuation_at_the_ends_of_a_quote_is_ignored_and_signs_are_not() {
         let (_dir, config) = vault(&[(
             "alpha",
             "u",
@@ -1163,15 +1152,8 @@ mod tests {
             ("alpha", "b", "active", &body),
             ("alpha", "c", "active", "only the third page says this"),
         ]);
-        let ids = |after: i64| -> Vec<i64> {
-            read_batch(&config, PAGES_SQL, 1, &("active".to_string(), after))
-                .expect("batch")
-                .iter()
-                .map(|stored| stored.id)
-                .collect()
-        };
-        assert_eq!(ids(0), [1, 2]);
-        assert_eq!(ids(2), [3]);
+        let (batch, read) = read_batch(&config, PAGES_SQL, &[1, 2, 3]).expect("batch");
+        assert_eq!((batch.len(), read), (2, 2));
         assert_eq!(
             one(&config, "only the third page says this"),
             Verdict::Verified
@@ -1386,7 +1368,6 @@ mod tests {
             ),
             ("We pay $5 for each of them.", "5 for each of them"),
             ("Match it with a.*b in the filter.", "Match it with a."),
-            ("Use a Vec<String> for the list.", "Use a Vec for the"),
         ] {
             let (_dir, config) = vault(&[("alpha", "u", "active", page)]);
             assert_eq!(one(&config, quote), Verdict::Missing, "{page} / {quote}");
@@ -1394,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn sentence_punctuation_and_unknown_tags_are_ignored_at_the_ends_of_a_quote() {
+    fn brackets_tags_dashes_and_case_do_not_hide_a_quote() {
         for (page, quote) in [
             ("It takes (.5 seconds) to start up.", ".5 seconds) to start"),
             ("It falls to &minus;9 degrees at night.", "falls to -9 degrees"),
@@ -1428,10 +1409,14 @@ mod tests {
     }
 
     #[test]
-    fn a_scoped_read_searches_the_source_index_without_sorting() {
+    fn reads_go_through_an_index_and_sort_nothing() {
         let (_dir, config) = vault(&[]);
         let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
-        for sql in [PAGES_SQL, REVISIONS_SQL] {
+        for (sql, index) in [
+            (IDS_SQL, "USING COVERING INDEX"),
+            (PAGES_SQL, "USING INTEGER PRIMARY KEY"),
+            (REVISIONS_SQL, "USING INTEGER PRIMARY KEY"),
+        ] {
             let mut stmt = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .expect("prepare");
@@ -1441,24 +1426,25 @@ mod tests {
                 plan.push_str(&row.get::<_, String>(3).expect("detail"));
                 plan.push('\n');
             }
-            assert!(plan.contains("idx_pages_source_status"), "{plan}");
-            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+            assert!(plan.contains(index), "{plan}");
+            assert!(
+                !plan.contains("SCAN") && !plan.contains("TEMP B-TREE"),
+                "{plan}"
+            );
         }
     }
 
     /// Every start, word by word: what `find` must agree with.
     fn reference(page: &[String], quote: &[String], from: usize) -> Option<usize> {
         let bare = |word: &str, front: bool, back: bool| {
-            let mut word = word.to_string();
+            let mut word = word;
             if front {
-                word = word.trim_start_matches(['(', '.']).replace("<x>", "");
-                word = word.trim_start_matches(['(', '.']).to_string();
+                word = word.trim_start_matches(['(', '.']);
             }
             if back {
-                word = word.trim_end_matches([')', '.']).replace("</x>", "");
-                word = word.trim_end_matches([')', '.']).to_string();
+                word = word.trim_end_matches([')', '.']);
             }
-            word
+            word.to_string()
         };
         let n = quote.len();
         (from..(page.len() + 1).saturating_sub(n))
@@ -1473,7 +1459,7 @@ mod tests {
 
     #[test]
     fn the_matcher_agrees_with_trying_every_start() {
-        const WORDS: [&str; 8] = ["a", "a", "b", "a.", "(a", "a-", "<x>a", "a</x>"];
+        const WORDS: [&str; 8] = ["a", "a", "b", "a.", "(a", "a-", ".a", "a)"];
         let mut seed = 7u64;
         let mut roll = move |below: usize| {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -1511,5 +1497,154 @@ mod tests {
             assert_eq!(one(&config, quote), Verdict::Verified, "{quote}");
         }
         assert_eq!(one(&config, "We wait then retry x"), Verdict::Missing);
+    }
+
+    #[test]
+    fn a_tag_is_a_word_of_the_quote_and_optional_on_the_page() {
+        let (_dir, config) = vault(&[(
+            "alpha",
+            "u",
+            "active",
+            "Then rm <source> now please.\n\n\
+             <Callout type=\"info\">The port is always fixed.</Callout>\n\n\
+             <Note>\n  The **daemon** reads every [Source](https://e.example/s) once.\n</Note>\n\n\
+             Run `__init__` and `rm <path>` to delete the file first.",
+        )]);
+        assert_eq!(one(&config, "Then rm <label> now please"), Verdict::Missing);
+        for present in [
+            "Then rm <source> now please",
+            "The port is always fixed.",
+            "The daemon reads every Source once.",
+            "Run __init__ and rm <path> to delete",
+        ] {
+            let report = check(&config, &format!("\"{present}\""));
+            assert_eq!(report.summary.verified, 1, "{present}: {report:?}");
+        }
+    }
+
+    #[test]
+    fn dots_are_an_elision_only_where_white_space_or_brackets_set_them_apart() {
+        let (_dir, config) = vault(&[(
+            "alpha",
+            "u",
+            "active",
+            "We wait...then retry. First one\u{2026} and two and three and four.",
+        )]);
+        for present in [
+            "We wait\u{2026}then retry. First",
+            "First one... two and three",
+            "First one [\u{2026}] three and four",
+            "and two \u{2026}and four",
+        ] {
+            assert_eq!(one(&config, present), Verdict::Verified, "{present}");
+        }
+        assert_eq!(one(&config, "We wait...then we retry"), Verdict::Missing);
+        assert_eq!(one(&config, "We then retry. First one"), Verdict::Missing);
+    }
+
+    #[test]
+    fn a_source_named_twice_counts_its_pages_once() {
+        let (_dir, config) = vault(&[("alpha", "a", "active", "these words are stored once")]);
+        let names = ["alpha".to_string(), "alpha".to_string()];
+        let report = verify(&config, "> these words are stored once", &names, 4).expect("verify");
+        assert_eq!(report.quotes[0].matching_pages, Some(1));
+    }
+
+    #[test]
+    fn a_page_whose_status_changes_between_batches_is_still_read() {
+        let names: Vec<String> = (0..BATCH_PAGES + 1).map(|i| format!("p{i}")).collect();
+        let mut pages = vec![("alpha", "turning", "stale", "x")];
+        pages.extend(names.iter().map(|n| ("alpha", n.as_str(), "active", "x")));
+        let (_dir, config) = vault(&pages);
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        let mut seen = std::collections::BTreeSet::new();
+        for_each_stored(&config, PAGES_SQL, &[1], |page| {
+            if seen.is_empty() {
+                conn.execute("UPDATE pages SET status = 'active'", [])
+                    .expect("turn");
+            }
+            seen.insert(page.uri.clone());
+        })
+        .expect("read");
+        assert_eq!(seen.len(), pages.len());
+    }
+
+    #[test]
+    fn halfwidth_marks_and_punctuation_behave_like_the_full_width_ones() {
+        let (_dir, config) = vault(&[("alpha", "u", "active", "｢ﾎﾟｰﾄの番号｣｡ここまで､です")]);
+        assert_eq!(one(&config, "ﾎﾟｰﾄの番号"), Verdict::Verified);
+        assert_eq!(check(&config, "\"ﾎ ｰﾄの番号\"").summary.missing, 1);
+        assert_eq!(one(&config, "ここまで､です｡"), Verdict::Verified);
+    }
+
+    /// Tags, code and elisions, decided token by token.
+    #[test]
+    fn readings_and_elisions_agree_with_working_them_out_by_hand() {
+        // What a token of the Page is without tags, and with them.
+        const PAGE: [(&str, &[&str], &[&str]); 7] = [
+            ("a", &["a"], &["a"]),
+            ("b", &["b"], &["b"]),
+            ("<x>a", &["a"], &["<x>", "a"]),
+            ("b</x>", &["b"], &["b", "</x>"]),
+            ("<i>", &[], &["<i>"]),
+            ("`<p>`", &["<p>"], &["<p>"]),
+            ("a...b", &["a...b"], &["a...b"]),
+        ];
+        // What a token of the quote is; `None` is an elision.
+        const QUOTE: [(&str, Option<&str>); 8] = [
+            ("a", Some("a")),
+            ("b", Some("b")),
+            ("a", Some("a")),
+            ("<x>", Some("<x>")),
+            ("`<p>`", Some("<p>")),
+            ("a...b", Some("a...b")),
+            ("...", None),
+            ("[\u{2026}]", None),
+        ];
+        let mut seed = 11u64;
+        let mut roll = move |below: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % below
+        };
+        let mut found = 0;
+        for _ in 0..3_000 {
+            let tokens: Vec<_> = (0..roll(9)).map(|_| PAGE[roll(PAGE.len())]).collect();
+            let few = 1 + roll(QUOTE.len());
+            let quote: Vec<_> = (0..1 + roll(4)).map(|_| QUOTE[roll(few)]).collect();
+            // A leading word keeps the Page a paragraph, the answer a block quote.
+            let page = tokens
+                .iter()
+                .fold("w".to_string(), |page, t| page + " " + t.0);
+            let answer = quote
+                .iter()
+                .fold(">".to_string(), |answer, t| answer + " " + t.0);
+
+            let parts: Vec<Vec<&str>> = quote
+                .split(|t| t.1.is_none())
+                .map(|part| part.iter().filter_map(|t| t.1).collect())
+                .filter(|part: &Vec<&str>| !part.is_empty())
+                .collect();
+            let has = |reading: Vec<&str>| {
+                let mut from = 0;
+                !parts.is_empty()
+                    && parts.iter().all(|part| {
+                        let at = (from..(reading.len() + 1).saturating_sub(part.len()))
+                            .find(|&at| reading[at..at + part.len()] == part[..]);
+                        from = at.map_or(from, |at| at + part.len());
+                        at.is_some()
+                    })
+            };
+            let expected = has(tokens.iter().flat_map(|t| t.1).copied().collect())
+                || has(tokens.iter().flat_map(|t| t.2).copied().collect());
+
+            let readings = Readings::of(&page);
+            let actual = extract_quotes(&answer).first().is_some_and(|quote| {
+                let wanted = Wanted::of(&quote.words);
+                wanted.is_in(&readings.plain) || wanted.is_in(&readings.tagged)
+            });
+            assert_eq!(actual, expected, "{page:?} {answer:?}");
+            found += usize::from(expected);
+        }
+        assert!((300..2_700).contains(&found), "{found}");
     }
 }
