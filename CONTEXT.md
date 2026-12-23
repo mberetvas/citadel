@@ -73,6 +73,12 @@ A Sync whose first crawl used up the page budget (`max_pages`), or that collecte
 A Sync whose crawl was stopped because no page finished for 5 minutes. It writes the Pages it finished, leaves unvisited Pages as they were (even with `--prune`), and is recorded as failed.
 _Avoid_: hung sync, timed-out sync
 
+### Context packs
+
+**Context pack**:
+A file of Sections exported from the vault under a word budget, with a manifest of where each came from and a hash of its text, so it can be checked and rebuilt.
+_Avoid_: snapshot, bundle, export
+
 ### Daemon
 
 **Supervised daemon**:
@@ -102,5 +108,21 @@ A page whose `rel=canonical` names another collected page that differs only by i
 Another URL of a collected document: a redirect source, or a `/` or `/index` variant (`/guide/`, `/guide/index.html` for `/guide`). A Sync stores the document once, at its redirect destination; among variants, a cleanly fetched one wins, then the one a `rel=canonical` names, then the shortest URL.
 _Avoid_: duplicate URL
 
+**Coverage gap**:
+A URL, other than a static file, that an active Page of a web Source links to and no Page of the vault is at. It is missed (the Source's scope would store it), out of scope (same host and port, equal when both use their own scheme's default port or both name the same other port, but the path prefix or a pattern keeps it out) or external (another host or port).
+_Avoid_: broken link, dead link
+
 **Error page**:
 A Page whose latest fetch or parse failed, including a body that was cut off (truncated). It keeps its last good content.
+
+**Doc impact**:
+The local files that cite a Page which is Stale, an Error page or recently changed.
+_Avoid_: link check, broken links
+
+**Breaking signal**:
+A sign that a Page's last recorded change is likely to break something: a removed code name, a removed heading or a new deprecation notice. A rule of thumb, never proof.
+_Avoid_: breaking change (the thing itself, which Citadel cannot know)
+
+**Quote verdict**:
+What the vault says about one quote of an answer: `verified` (in an active Page), `outdated` (only in a Stale or Error page), `removed` (only in a Page's previous version, before its last recorded change) or `missing`.
+_Avoid_: confidence, score

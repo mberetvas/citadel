@@ -367,9 +367,16 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel inspect <FILE\|-> [--as html\|md] [--safety-level L]` | Dry-run the sanitizer on a local file or stdin (default level `high`) and print each snippet a rule would strip. Writes and fetches nothing. |
 | `citadel list [--json] [--totals]` | List configured sources, page counts, health status, safety level (`SAFETY`), pages with stripped content (`STRIPS`), and the storage size of each source (`SIZE` column, an estimate in B/KB/MB/GB), with a total line under the table: `Sources: 412.0 MB · database file: 530.4 MB`. `--json` adds `size_bytes` per source; `--totals` prints only the total line (`--totals --json`: `sources_bytes`, `database_file_bytes`). |
 | `citadel show <NAME> [--json]` | Inspect source details, safety level (pages pending re-sanitization, pages with strips), size breakdown (page text, sections, search index, last changes), recent sync runs, and stale/error pages. |
+| `citadel impact [PATH] [--since D] [--exclude GLOB]... [--check] [--json]` | List the files at or under `PATH` (default `.`) that cite a documentation page which is gone, failing or changed (see [Doc impact](#doc-impact)). |
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
+| `citadel gaps [NAME] [--limit N] [--json]` | Report what web Sources' active pages link to and the vault lacks. Reads only; see [Coverage gaps](#coverage-gaps). |
+| `citadel changes [--source NAME]... [--since DUR] [--breaking] [--limit N] [--json]` | Rank the recorded Page changes by whether they are likely breaking: removed code names, removed headings and new deprecation notices. Reads only the vault (default 50 changes). [Example and limits](#what-changed-and-does-it-matter). |
+| `citadel verify <FILE\|-> [--source NAME]... [--min-words N] [--json]` | Check that the quotes in an answer are in the vault: `verified`, `outdated` (only in a stale or error page), `removed` (deleted by the page's last change) or `missing`. Exits 1 unless every checked quote is `verified`. See [Checking quotes](#checking-quotes). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
+| `citadel pack build "<TERMS>" [--source NAME]... [--max-words N] [--output FILE] [--force]` | Write the best-matching Sections as one Markdown file with a manifest (default 3000 words). |
+| `citadel pack check <FILE> [--json]` | Compare a pack with the vault; exits 1 if a Section is changed, Stale or missing, or the file was edited. |
+| `citadel pack refresh <FILE> [--force]` | Rebuild a pack from its own manifest; `--force` discards edits made by hand. |
 | `citadel ui [--port PORT] [--no-open]` | Launch the embedded local Web UI server on `127.0.0.1` (default port 4317; falls back to a free port if 4317 is taken). |
 | `citadel serve [--bind ADDR] [--mcp-read-only]` | Run the all-in-one server (daemon + Web UI + MCP Streamable HTTP on `/mcp`); default bind `127.0.0.1:4317` (also respects `CITADEL_BIND`). No authentication: see [Security](#security) before you bind anything else. |
 | `citadel mcp [--read-only]` | Run the MCP server over `stdio` (newline-delimited JSON-RPC 2.0); `--read-only` hides and refuses `manage`. |
@@ -380,6 +387,112 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux). |
 
 All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the vault data directory.
+
+### Coverage gaps
+
+```text
+$ citadel gaps docs
+docs: 2 pages stored (max_pages 2)
+  missed (1 URL; linking pages, URL):
+       2  https://docs.example.org/guide/reference
+  out of scope (1 URL):
+    /api/  1 URL, linked from 1 page
+  external (1 URL):
+    github.com  1 URL, linked from 1 page
+  hint: The page budget is probably used up (2 pages stored, max_pages 2): `citadel edit docs --max-pages 100 --sync`. A new Source or --include patterns would cover the top out-of-scope group. --include patterns replace the path prefix, so list that too.
+```
+
+- `missed`: the Source's scope would store it, but no page is stored under this URL. `out of scope`: same host and port (equal when both use their own scheme's default port, or both name the same other port), but the path prefix or a pattern keeps it out. `external`: another host or port.
+- A URL can stay `missed` for several reasons. The known ones include:
+  - the page budget (`--max-pages`) ran out; Markdown twins, redirects and duplicates use it too, so it can run out before that many pages are stored;
+  - its path is deeper than `--max-depth` allows, or `robots.txt` disallows it;
+  - the crawl never finds it: links are followed from HTML pages, not from Markdown ones, and not to some file endings, such as `.txt`, `.yaml`, `.xml` or `.csv` (`sitemap.xml` or `llms.txt` can list such a URL);
+  - it redirects: only the destination is stored (as an error page when it fails), and nothing when the destination is outside the Source. No Sync or budget clears this;
+  - it is the Markdown twin a page declares at another address (`rel="alternate"`): its text is stored under the page's URL. No Sync or budget clears this;
+  - it is a duplicate by `rel="canonical"` (the same path with another query): only the canonical URL is stored. No Sync or budget clears this, unless a page is stored at the URL without its query;
+  - it was read from a relative link and does not exist (below), or no Sync has run since the link or your settings changed.
+
+  A URL whose fetch failed or returned an error status is not `missed`: it is stored as an error page.
+- Links converted from HTML are stored percent-decoded, so a missing URL can differ from the address on the site.
+- For the same reason a real gap can be hidden: `/docs/h` counts as stored when only `/docs/h%23z` is.
+- A link whose URL or text has unusual characters can be changed or lost when a page is converted to Markdown; its page may then be reported although stored, or a gap not reported (for example an unbalanced parenthesis in the URL, an unbalanced `]` in the link text, or `%2F` in a page-relative link).
+- The commands a hint prints carry no `--data-dir`: add yours if you gave one.
+- `--include` patterns replace the Source's path prefix: list the prefix too, or the next complete Sync marks the Pages outside them stale (`--prune` deletes them).
+- A run during a Sync is not one snapshot; run it again when the Sync has ended.
+- A Source without active pages has nothing to check: it says so and suggests `citadel sync <name>`. In `--json`, `active_pages` is the number of pages read.
+- `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
+- Only links in the stored text are seen. Converting a web page removes navigation, footers, sidebars (`<aside>`, role complementary) and dialogs, so a page linked only from there can be missed.
+- The vault does not record what a relative link was relative to. A reported URL that came from one may not exist (a Markdown twin in another directory, or a `<base href>`), another Sync does not clear it, and a real gap can stay hidden when another reading of the link matches a stored page.
+
+### Doc impact
+
+`citadel impact` reads the `http(s)://` URLs in your files and looks each one up among the vault's stored pages. It reports pages that are `gone` (stale), `failing` (last fetch failed) or `changed` (a change recorded within `--since`, default `30d`), with the `file:line` places that cite them. It only reads the vault and your files: no page is fetched, so run `citadel sync` first for fresh results. With `--check` it exits 1 when a page is affected, for example in a scheduled CI job that keeps its vault between runs (a new vault has no history, so nothing is `changed` there):
+
+```bash
+citadel sync --all
+citadel impact . --since 7d --check
+```
+
+Limits:
+
+- `--since` is one window for the whole run; it does not know when each file was written.
+- `.gitignore` is not read. Below `PATH`, hidden directories (except `.github`), `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__` and symlinks are skipped. So are binary files and files over 1 MiB, with a warning when `PATH` is that file. Add more with `--exclude`, a glob relative to `PATH` (`*` also matches `/`; a leading `./` is ignored and a trailing `/` matches directories only; a pattern with a leading or doubled `/`, or a `.` or `..` part, is an error). It does not apply to a file given as `PATH`.
+- A file or directory that cannot be read is a warning and does not fail `--check`.
+- Two addresses name one document when their paths are equal once trailing `/`, the index names `index`, `index.html` and `index.htm`, and `.md` are stripped until nothing changes. A URL with a query falls back to the pages without it.
+- A page merged into another one (a query variant or Markdown twin) is judged by the live page. A stored page that a redirect replaced cannot be told from a removed one and is reported `gone`, as is a twin at another address. A query variant or twin that really vanished is judged by the live page.
+- A URL ends at whitespace, quotes and typographic marks such as `“ ” …`; write such characters percent-encoded if they belong to it. Punctuation and `*` at its end are left out, and `_` only where one opens before it (`_https://ex.com/a_`), so `__main__` is kept; `_` around a longer phrase therefore stays on the URL. `<…>` delimits a URL exactly, brackets and punctuation included, as long as no white space, quote or other `<` comes before the `>`.
+- A URL cut at `{`, such as `https://ex.com/{version}/guide`, is a template: it is left out, and not counted as "not in the vault". `<` only ends a URL, because a placeholder cannot be told from an HTML tag, so `https://ex.com/<version>` cites `https://ex.com/`.
+- A character and its percent-encoding are the same URL, except `/`, `?`, `#` and `%`, and in a query `&`, `=` and `+`. HTML entities are not decoded: `&amp;` in an attribute stays as written.
+- The vault keeps one change per page, so the change time and line counts are those of the most recent recorded change, not of everything that changed within the window.
+- Line counts of a diff cut at 64 KB may be too low and are shown as `12+`.
+
+### Context packs
+
+A context pack is a documentation excerpt you can commit next to `AGENTS.md`, so that an agent without Citadel has it too. The file records where each Section came from, so it can be checked and rebuilt:
+
+```bash
+citadel pack build "incremental model" --source dbt --output docs/dbt-pack.md
+citadel pack check docs/dbt-pack.md     # exit 1 once the vault no longer matches
+citadel pack refresh docs/dbt-pack.md
+```
+
+A pack kept inside a local Source is never packed into itself. Citadel does not write a pack over its database or inside its data directory. The budget (`--max-words`) counts words, not tokens: Citadel ships no model tokenizer. `check` says whether the packed text is still in the vault; it does not look for better matches added since (`refresh` does). It compares with the vault on that machine, so sync first.
+
+### What changed, and does it matter
+
+After a few Syncs, `citadel changes` puts the changes that are likely to break something first:
+
+```text
+$ citadel changes --since 7d
+likely breaking  demo  guide.md
+  CLI guide (changed 2026-12-23T00:00:50Z, +4/-9)
+  removed code: --full-refresh, DBT_PROFILES_DIR, etc/dbt
+  removed heading: Full refresh
+routine  demo  intro.md
+  Intro (changed 2026-12-23T00:00:50Z, +1/-1)
+1 likely breaking, 1 routine
+```
+
+Read "likely" as a guess:
+
+- Only the last recorded change of a Page is seen, and at most 64 KB of its diff. The output marks an incomplete one.
+- A removal is missed while the Page still mentions the name anywhere, a comment included. One can be reported that is none when markup now splits the name.
+- Deprecation notices are found by English words that stand on one line.
+- Raw HTML is read best effort, and only for deprecation notices.
+- A 2 MB Page with 100,000 names takes roughly 50 to 100 times its size in memory.
+
+The [specification](Docs/SPEC.md#ranked-changes-changes) has the exact rules and limits.
+
+### Checking quotes
+
+```bash
+$ citadel verify answer.md
+verified  "the default port is 4317 unless you pass --bind"  notes guide.md (active, changed 2026-12-01T09:30:00Z)
+missing   "the daemon refreshes every Source once an hour"
+2 checked: 1 verified, 0 outdated, 0 removed, 1 missing; 0 skipped
+```
+
+A quote is a block quote (also `<blockquote>`), or a `"…"` or `“…”` span in prose or HTML text (other quote marks are not checked), of at least 4 words with a letter or a digit (`--min-words`). Matching is by whole words. Markdown syntax, the page's HTML tags, spacing, case, the style of quote marks, and whether a dash is en or em make no difference; a hyphen is not a dash. Punctuation is ignored only at the ends of a quote, and `...` skips text where it stands alone or starts or ends a word (not in code such as `a[...]`). The parts around it may be single words anywhere later on the same page, so a quote made of short parts proves little. So `50%` is not `50`, and a true paraphrase in quote marks is `missing`. A quote is also found when the page has it exactly as typed, for example `Set __name__ to main` without the page's backticks; the report then shows it as typed, but a reader of the rendered answer can see something else (`2**3**2` as 232, `&lt;` as `<`, a comment not at all). `removed` sees only each page's last recorded change (at most 64 KB of it). The answer is at most 1 MiB. Nothing is written or fetched.
 
 ### Update checks
 

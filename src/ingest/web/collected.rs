@@ -855,7 +855,7 @@ fn head_links(html: &str, base: &Url) -> HeadLinks {
 
 /// The URLs a site may serve the Markdown copy of HTML page `url` at: `X.md` and `X/index.md`
 /// (for `X`, `X/` and `X/index.html`), without the query string.
-fn markdown_twin_urls(url: &Url) -> Vec<Url> {
+pub(super) fn markdown_twin_urls(url: &Url) -> Vec<Url> {
     let mut base = url.clone();
     base.set_query(None);
     base.set_fragment(None);

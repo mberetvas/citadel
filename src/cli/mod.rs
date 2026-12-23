@@ -1,4 +1,6 @@
-pub mod escape;
+mod changes;
+mod impact;
+mod verify;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,17 +12,20 @@ pub use crate::skill::SkillTarget;
 
 use crate::config::VaultConfig;
 use crate::db::{execute_readonly_query, QueryResult};
+use crate::error::VaultError;
+use crate::escape::format_terminal_escaped;
 use crate::ingest::safety::{DocInput, DocKind, MAX_RAW_HTML_BYTES};
+use crate::ingest::web::gaps::{coverage_gaps, GapReport};
 use crate::ingest::{
     self, parse_duration_secs, sanitize_document, SafetyLevel, SafetyReport, SourceDetail,
     SourceSummary, SyncSummary,
 };
+use crate::plural;
 use crate::setup::agents::{AgentKind, McpTransport, SetupComponents, SetupScope};
 use crate::sources::{
     AddSourceParams, MutationPolicy, Removal, SourceLifecycle, SourceSyncResult, SyncOutcome,
     UpdateOutcome, UpdateSourceParams,
 };
-use escape::format_terminal_escaped;
 
 /// Local knowledge vault & MCP server for documentation sites and Markdown folders.
 #[derive(Debug, Parser)]
@@ -153,6 +158,56 @@ pub enum Commands {
         safety_level: SafetyLevelArg,
     },
 
+    /// List the local files that cite documentation Pages that changed, failed or vanished.
+    Impact {
+        /// File or directory to scan.
+        #[arg(value_name = "PATH", default_value = ".")]
+        path: PathBuf,
+
+        /// How far back a recorded change counts (e.g. 7d, 24h); gone and failing Pages
+        /// are reported whatever their age.
+        #[arg(long, value_name = "DURATION", default_value = "30d")]
+        since: String,
+
+        /// Glob of paths relative to PATH to skip (repeatable); `*` also matches `/`, a
+        /// leading `./` is ignored and a trailing `/` matches directories only. A leading or
+        /// doubled `/` and a `.` or `..` part are errors.
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
+
+        /// Exit with status 1 when a cited Page is gone, failing or changed.
+        #[arg(long)]
+        check: bool,
+
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Check that the quotes in an answer are in the vault. Exits 1 if one is not verified.
+    Verify {
+        /// Markdown or text file of at most 1 MiB, or `-` for stdin.
+        #[arg(value_name = "FILE|-")]
+        input: String,
+
+        /// Search only this Source (repeatable).
+        #[arg(long = "source", value_name = "NAME")]
+        sources: Vec<String>,
+
+        /// Skip quotes with fewer words than this. Only a word with a letter or a digit counts.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 4,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        min_words: u32,
+
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// List configured sources and health metrics.
     List {
         /// Output as JSON.
@@ -169,6 +224,44 @@ pub enum Commands {
         /// Source slug name.
         name: String,
         /// Output as JSON (sizes in exact bytes).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Report links of web Sources' active pages to URLs no page is stored under. Reads only.
+    /// A Source without active pages is reported as not checked.
+    Gaps {
+        /// Web Source name (every web Source when omitted).
+        name: Option<String>,
+
+        /// Entries shown per list and Source.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
+
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Rank recorded Page changes by whether they are likely breaking.
+    Changes {
+        /// Only this Source (repeatable).
+        #[arg(long = "source", value_name = "NAME")]
+        sources: Vec<String>,
+
+        /// Only changes recorded within this duration (e.g. 24h, 7d).
+        #[arg(long, value_name = "DURATION")]
+        since: Option<String>,
+
+        /// Only the likely breaking changes.
+        #[arg(long)]
+        breaking: bool,
+
+        /// Maximum number of changes to print, after ranking.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
+
+        /// Output as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -209,6 +302,12 @@ pub enum Commands {
         /// Output format.
         #[arg(long, value_enum, default_value_t = QueryFormat::Table)]
         format: QueryFormat,
+    },
+
+    /// Build a documentation excerpt you can commit, check it against the vault, and refresh it.
+    Pack {
+        #[command(subcommand)]
+        command: PackCommands,
     },
 
     /// Run the all-in-one server (daemon + Web UI + MCP Streamable HTTP on /mcp).
@@ -385,6 +484,52 @@ pub enum DaemonCommands {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum PackCommands {
+    /// Write the best-matching Sections as one Markdown file.
+    Build {
+        /// Words every Section must match (a trailing * is a prefix); one the index finds no word in is refused.
+        #[arg(value_name = "TERMS")]
+        terms: String,
+
+        /// Limit to this Source (repeatable).
+        #[arg(long = "source", value_name = "NAME")]
+        sources: Vec<String>,
+
+        /// Most words of documentation in the pack.
+        #[arg(long, default_value_t = crate::pack::DEFAULT_MAX_WORDS)]
+        max_words: u64,
+
+        /// Write to this file instead of standard output.
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+
+        /// Replace an existing file.
+        #[arg(long, requires = "output")]
+        force: bool,
+    },
+    /// Compare a pack with the vault; exits 1 unless it is unedited and current.
+    Check {
+        /// The pack file.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rebuild a pack from the terms, Sources and budget it records.
+    Refresh {
+        /// The pack file.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+
+        /// Discard edits made to the file by hand.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum SkillCommands {
     /// Install the embedded SKILL.md router file.
     Install {
@@ -466,8 +611,15 @@ fn checks_for_update(command: &Commands) -> bool {
             | Commands::Ui { .. }
             | Commands::Daemon { .. }
             | Commands::Doctor { .. }
+            | Commands::Impact { json: true, .. }
             | Commands::List { json: true, .. }
             | Commands::Show { json: true, .. }
+            | Commands::Gaps { json: true, .. }
+            | Commands::Pack {
+                command: PackCommands::Check { json: true, .. }
+            }
+            | Commands::Changes { json: true, .. }
+            | Commands::Verify { json: true, .. }
             | Commands::Query {
                 format: QueryFormat::Json,
                 ..
@@ -587,6 +739,48 @@ fn dispatch_command<W: Write>(
                 )
             }
         }
+        Commands::Impact {
+            path,
+            since,
+            exclude,
+            check,
+            json,
+        } => {
+            let since_secs = parse_duration_secs(&since)?;
+            let report = crate::impact::impact(&config, &path, since_secs, &exclude)?;
+            impact::write_report(out, &report, json)?;
+            if check && !report.pages.is_empty() {
+                return Err(SilentExit.into());
+            }
+            Ok(())
+        }
+        Commands::Verify {
+            input,
+            sources,
+            min_words,
+            json,
+        } => {
+            let document = if input == "-" {
+                crate::verify::read_document(std::io::stdin().lock())?
+            } else {
+                // One message with the path, not an error chain that says it twice.
+                std::fs::File::open(&input)
+                    .map_err(VaultError::from)
+                    .and_then(crate::verify::read_document)
+                    .map_err(|err| anyhow::anyhow!("cannot read '{input}': {err}"))?
+            };
+            let report = crate::verify::verify(&config, &document, &sources, min_words as usize)?;
+            if json {
+                serde_json::to_writer_pretty(&mut *out, &report)?;
+                writeln!(out)?;
+            } else {
+                verify::write_report(out, &report)?;
+            }
+            if report.summary.verified < report.summary.checked {
+                return Err(SilentExit.into());
+            }
+            Ok(())
+        }
         Commands::List { json, totals } => {
             if totals {
                 let totals = ingest::vault_totals(&config)?;
@@ -619,6 +813,33 @@ fn dispatch_command<W: Write>(
             } else {
                 write_source_detail(out, &detail)?;
             }
+            Ok(())
+        }
+        Commands::Gaps { name, limit, json } => {
+            let report = coverage_gaps(&config, name.as_deref(), limit as usize)?;
+            if json {
+                serde_json::to_writer_pretty(&mut *out, &report)?;
+                writeln!(out)?;
+            } else {
+                write_gaps(out, &report)?;
+            }
+            Ok(())
+        }
+        Commands::Changes {
+            sources,
+            since,
+            breaking,
+            limit,
+            json,
+        } => {
+            let query = crate::changes::ChangesQuery {
+                sources,
+                since_secs: since.as_deref().map(parse_duration_secs).transpose()?,
+                breaking,
+                limit: usize::try_from(limit)?,
+            };
+            let report = crate::changes::report(&config, &query)?;
+            changes::write_report(&report, json, out)?;
             Ok(())
         }
         Commands::Sync { name, all, prune } => {
@@ -699,6 +920,37 @@ fn dispatch_command<W: Write>(
             write_query_result(out, &result, format)?;
             Ok(())
         }
+        Commands::Pack { command } => match command {
+            PackCommands::Build {
+                terms,
+                sources,
+                max_words,
+                output,
+                force,
+            } => {
+                crate::pack::build(
+                    &config,
+                    &terms,
+                    &sources,
+                    max_words,
+                    output.as_deref(),
+                    force,
+                    out,
+                )?;
+                Ok(())
+            }
+            PackCommands::Check { file, json } => {
+                if crate::pack::check(&config, &file, json, out)? {
+                    Ok(())
+                } else {
+                    Err(SilentExit.into())
+                }
+            }
+            PackCommands::Refresh { file, force } => {
+                crate::pack::refresh(&config, &file, force, out)?;
+                Ok(())
+            }
+        },
         Commands::Serve { bind, .. } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -975,14 +1227,6 @@ fn write_sync_summary<W: Write>(out: &mut W, sum: &SyncSummary) -> std::io::Resu
         writeln!(out, "Warning: {}", format_terminal_escaped(warning))?;
     }
     Ok(())
-}
-
-fn plural(count: usize) -> &'static str {
-    if count == 1 {
-        ""
-    } else {
-        "s"
-    }
 }
 
 /// "1 page with strips" / "3 pages with strips".
@@ -1288,6 +1532,112 @@ fn write_size_breakdown<W: Write>(out: &mut W, detail: &SourceDetail) -> std::io
         writeln!(out, "  {label:<15}{}", ingest::format_bytes(bytes))?;
     }
     Ok(())
+}
+
+/// The text of `citadel gaps`.
+fn write_gaps<W: Write>(out: &mut W, report: &GapReport) -> std::io::Result<()> {
+    if report.sources.is_empty() {
+        return writeln!(out, "No web Sources to check.");
+    }
+    for (index, source) in report.sources.iter().enumerate() {
+        if index > 0 {
+            writeln!(out)?;
+        }
+        let read = if source.error.is_none() && source.active_pages != source.pages {
+            format!(", {} read", source.active_pages)
+        } else {
+            String::new()
+        };
+        writeln!(
+            out,
+            "{}: {} stored{read} (max_pages {})",
+            source.name,
+            counted(usize::try_from(source.pages).unwrap_or(usize::MAX), "page"),
+            source.max_pages
+        )?;
+        if let Some(error) = &source.error {
+            writeln!(out, "  error: {}", format_terminal_escaped(error))?;
+            continue;
+        }
+        if !source.missed.is_empty() {
+            writeln!(
+                out,
+                "  missed ({}; linking pages, URL):",
+                counted(source.totals.missed, "URL")
+            )?;
+            for gap in &source.missed {
+                writeln!(
+                    out,
+                    "    {:>4}  {}",
+                    gap.linked_from,
+                    format_terminal_escaped(&gap.url)
+                )?;
+            }
+            write_left_out(out, source.totals.missed - source.missed.len())?;
+        }
+        if !source.out_of_scope.is_empty() {
+            writeln!(
+                out,
+                "  out of scope ({}):",
+                counted(source.totals.out_of_scope, "URL")
+            )?;
+            for group in &source.out_of_scope {
+                write_group(out, &group.prefix, group.urls, group.linked_from)?;
+            }
+            let left = source.out_of_scope_groups - source.out_of_scope.len();
+            write_left_out(out, left)?;
+        }
+        if !source.external.is_empty() {
+            writeln!(
+                out,
+                "  external ({}):",
+                counted(source.totals.external, "URL")
+            )?;
+            for group in &source.external {
+                write_group(out, &group.host, group.urls, group.linked_from)?;
+            }
+            let left = source.external_groups - source.external.len();
+            write_left_out(out, left)?;
+        }
+        if source.active_pages == 0 {
+            writeln!(out, "  no active pages to check")?;
+        } else if source.missed.is_empty()
+            && source.out_of_scope.is_empty()
+            && source.external.is_empty()
+        {
+            writeln!(out, "  no gaps")?;
+        }
+        if let Some(hint) = &source.hint {
+            writeln!(out, "  hint: {hint}")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_group<W: Write>(
+    out: &mut W,
+    name: &str,
+    urls: usize,
+    linked_from: usize,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "    {}  {}, linked from {}",
+        format_terminal_escaped(name),
+        counted(urls, "URL"),
+        counted(linked_from, "page")
+    )
+}
+
+fn write_left_out<W: Write>(out: &mut W, left: usize) -> std::io::Result<()> {
+    if left > 0 {
+        writeln!(out, "    ... and {left} more (raise --limit)")?;
+    }
+    Ok(())
+}
+
+fn counted(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", plural(n))
 }
 
 /// The vault total line: the Sources' sum next to the database file size.
@@ -1719,6 +2069,17 @@ mod tests {
         report_stopped(&mut out, Stopped::Stopped(7)).expect("a finished stop succeeds");
     }
 
+    #[test]
+    fn pack_check_json_prints_no_update_notice() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).expect("parse").command;
+        assert!(!checks_for_update(&command(&[
+            "citadel", "pack", "check", "p.md", "--json"
+        ])));
+        assert!(checks_for_update(&command(&[
+            "citadel", "pack", "check", "p.md"
+        ])));
+    }
+
     fn run_args(vault_dir: &std::path::Path, args: &[&str]) -> anyhow::Result<String> {
         let vault_str = vault_dir.to_string_lossy().into_owned();
         let mut argv = vec!["citadel".to_string(), "--data-dir".to_string(), vault_str];
@@ -1727,6 +2088,301 @@ mod tests {
         let mut buf = Vec::new();
         run_cli_with_writer(cli, &mut buf)?;
         Ok(String::from_utf8(buf)?)
+    }
+
+    fn vault_with_gaps() -> tempfile::TempDir {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        let conn = crate::db::open_rw_db(&config.db_path()).expect("db");
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, kind, origin, max_pages) VALUES
+                 (1, 'docs', 'web', 'https://ex.com/docs', 100),
+                 (2, 'quiet', 'web', 'https://quiet.io/', 500);
+             INSERT INTO pages (source_id, uri, title, content_md, content_hash) VALUES
+                 (1, 'https://ex.com/docs/a', 'A',
+                  '[1](b) [2](c) [3](/api/x) [4](https://gh.io/y)', 'h'),
+                 (2, 'https://quiet.io/', 'Q', 'No links.', 'h');",
+        )
+        .expect("seed");
+        dir
+    }
+
+    #[test]
+    fn gaps_prints_each_list_the_hint_and_no_gaps() {
+        let vault = vault_with_gaps();
+        let before = std::fs::read(vault.path().join("vault.db")).expect("db bytes");
+        let text = run_args(vault.path(), &["gaps", "--limit", "1"]).expect("gaps");
+        for needle in [
+            "docs: 1 page stored (max_pages 100)",
+            "missed (2 URLs;",
+            "https://ex.com/docs/b",
+            "and 1 more (raise --limit)",
+            "out of scope (1 URL):",
+            "/api/  1 URL, linked from 1 page",
+            "external (1 URL):",
+            "gh.io",
+            "hint: Run `citadel sync docs`",
+            "quiet: 1 page stored",
+            "no gaps",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        assert!(!text.contains("https://ex.com/docs/c"), "{text}");
+        assert!(
+            text.ends_with("\n\nquiet: 1 page stored (max_pages 500)\n  no gaps\n"),
+            "{text}"
+        );
+        let after = std::fs::read(vault.path().join("vault.db")).expect("db bytes");
+        assert_eq!(before, after, "gaps never writes");
+    }
+
+    #[test]
+    fn the_readme_sample_is_the_real_output() {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        let conn = crate::db::open_rw_db(&config.db_path()).expect("db");
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, kind, origin, max_pages)
+                 VALUES (1, 'docs', 'web', 'https://docs.example.org/guide', 2);
+             INSERT INTO pages (source_id, uri, content_md, content_hash) VALUES
+                 (1, 'https://docs.example.org/guide/start',
+                  '[ref](reference) [api](/api/client) [gh](https://github.com/x/y)', 'h'),
+                 (1, 'https://docs.example.org/guide/install', '[ref](reference)', 'h2');",
+        )
+        .expect("seed");
+        let (_, rest) = include_str!("../../README.md")
+            .split_once("```text\n$ citadel gaps docs\n")
+            .expect("sample");
+        let (sample, _) = rest.split_once("```").expect("end of sample");
+        assert_eq!(
+            run_args(dir.path(), &["gaps", "docs"]).expect("gaps"),
+            sample
+        );
+    }
+
+    #[test]
+    fn gaps_json_carries_every_field() {
+        let vault = vault_with_gaps();
+        let text = run_args(vault.path(), &["gaps", "docs", "--json"]).expect("gaps");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({"sources": [{
+                "name": "docs",
+                "pages": 1,
+                "active_pages": 1,
+                "max_pages": 100,
+                "error": null,
+                "missed": [
+                    {"url": "https://ex.com/docs/b", "linked_from": 1},
+                    {"url": "https://ex.com/docs/c", "linked_from": 1},
+                ],
+                "out_of_scope": [{"prefix": "/api/", "urls": 1, "linked_from": 1}],
+                "external": [{"host": "gh.io", "urls": 1, "linked_from": 1}],
+                "totals": {"missed": 2, "out_of_scope": 1, "external": 1},
+                "hint": "Run `citadel sync docs`. If some stay missed, check the page budget \
+                         (twins, redirects and duplicates use it too; `citadel edit docs \
+                         --max-pages 200 --sync` raises it), max depth, robots.txt, redirects, \
+                         duplicates and relative links. A new Source or --include patterns would cover the top \
+                         out-of-scope group. --include patterns replace the path prefix, so list \
+                         that too.",
+            }]})
+        );
+    }
+
+    #[test]
+    fn gaps_json_suppresses_the_update_notice_and_limit_starts_at_one() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        let json = parse(&["citadel", "gaps", "--json"]).expect("parse");
+        assert!(!checks_for_update(&json));
+        let text = parse(&["citadel", "gaps"]).expect("parse");
+        assert!(checks_for_update(&text));
+        assert!(parse(&["citadel", "gaps", "--limit", "0"]).is_err());
+        assert!(matches!(text, Commands::Gaps { limit: 10, .. }));
+    }
+
+    #[test]
+    fn gaps_escapes_remote_text_and_leaves_a_missing_vault_missing() {
+        let dir = tempdir().expect("tempdir");
+        let text = run_args(dir.path(), &["gaps"]).expect("gaps");
+        assert!(text.contains("No web Sources"), "{text}");
+        assert!(!dir.path().join("vault.db").exists());
+
+        let mut report = gap_report("a", 1);
+        let source = &mut report.sources[0];
+        source.error = Some("bad\u{1b}[31m\u{202e}".into());
+        source.missed.clear();
+        source.out_of_scope.clear();
+        source.external.clear();
+        let text = gap_text(&report);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert!(!text.contains("no gaps"), "{text}");
+    }
+
+    /// One Source's report with one entry per list, out of `n` of each.
+    fn gap_report(name: &str, n: usize) -> GapReport {
+        use crate::ingest::web::gaps::{GapTotals, HostGap, MissedUrl, PrefixGap, SourceGaps};
+        GapReport {
+            sources: vec![SourceGaps {
+                name: "docs".into(),
+                pages: 2,
+                active_pages: 2,
+                max_pages: 5,
+                error: None,
+                missed: vec![MissedUrl {
+                    url: format!("https://ex.com/{name}"),
+                    linked_from: 1,
+                }],
+                out_of_scope: vec![PrefixGap {
+                    prefix: format!("/{name}/"),
+                    urls: 1,
+                    linked_from: 2,
+                }],
+                external: vec![HostGap {
+                    host: format!("{name}.io"),
+                    urls: 2,
+                    linked_from: 1,
+                }],
+                totals: GapTotals {
+                    missed: n,
+                    out_of_scope: n,
+                    external: n,
+                },
+                hint: None,
+                out_of_scope_groups: n,
+                external_groups: n,
+            }],
+        }
+    }
+
+    fn gap_text(report: &GapReport) -> String {
+        let mut out = Vec::new();
+        write_gaps(&mut out, report).expect("write");
+        String::from_utf8(out).expect("utf8")
+    }
+
+    #[test]
+    fn gaps_says_what_each_list_leaves_out_and_counts_in_the_singular() {
+        assert_eq!(
+            gap_text(&gap_report("a", 4)),
+            "docs: 2 pages stored (max_pages 5)\n\
+             \x20 missed (4 URLs; linking pages, URL):\n\
+             \x20      1  https://ex.com/a\n\
+             \x20   ... and 3 more (raise --limit)\n\
+             \x20 out of scope (4 URLs):\n\
+             \x20   /a/  1 URL, linked from 2 pages\n\
+             \x20   ... and 3 more (raise --limit)\n\
+             \x20 external (4 URLs):\n\
+             \x20   a.io  2 URLs, linked from 1 page\n\
+             \x20   ... and 3 more (raise --limit)\n"
+        );
+        let one = gap_text(&gap_report("a", 1));
+        assert!(one.contains("missed (1 URL;"), "{one}");
+        assert!(!one.contains("more"), "{one}");
+    }
+
+    #[test]
+    fn gaps_says_no_gaps_only_when_every_list_is_empty() {
+        for kept in 0..3 {
+            let mut report = gap_report("a", 1);
+            let source = &mut report.sources[0];
+            if kept != 0 {
+                source.missed.clear();
+            }
+            if kept != 1 {
+                source.out_of_scope.clear();
+            }
+            if kept != 2 {
+                source.external.clear();
+            }
+            let text = gap_text(&report);
+            assert!(!text.contains("no gaps"), "{text}");
+        }
+        let mut report = gap_report("a", 1);
+        report.sources[0].pages = 0;
+        assert!(gap_text(&report).starts_with("docs: 0 pages stored"));
+    }
+
+    #[test]
+    fn gaps_gives_no_read_count_for_a_source_it_could_not_check() {
+        let mut report = gap_report("a", 1);
+        report.sources[0].error = Some("bad pattern".to_string());
+        report.sources[0].active_pages = 0;
+        assert_eq!(
+            gap_text(&report),
+            "docs: 2 pages stored (max_pages 5)\n  error: bad pattern\n"
+        );
+    }
+
+    #[test]
+    fn gaps_says_when_a_source_has_no_active_page_to_check() {
+        // (statuses of the stored Pages, header, active Pages, checked)
+        let cases: [(&[&str], &str, u64, bool); 4] = [
+            (&[], "docs: 0 pages stored (max_pages 500)", 0, false),
+            (
+                &["error", "error"],
+                "docs: 2 pages stored, 0 read (max_pages 500)",
+                0,
+                false,
+            ),
+            (
+                &["stale"],
+                "docs: 1 page stored, 0 read (max_pages 500)",
+                0,
+                false,
+            ),
+            (
+                &["active", "active", "stale", "error"],
+                "docs: 4 pages stored, 2 read (max_pages 500)",
+                2,
+                true,
+            ),
+        ];
+        for (statuses, header, active, checked) in cases {
+            let vault = tempdir().expect("tempdir");
+            let conn = crate::db::open_rw_db(&vault.path().join("vault.db")).expect("db");
+            conn.execute_batch(
+                "INSERT INTO sources (name, kind, origin) VALUES ('docs', 'web', 'https://ex.com/docs')",
+            )
+            .expect("source");
+            for (n, status) in statuses.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO pages (source_id, uri, content_md, content_hash, status)
+                     VALUES (1, ?1, '', 'h', ?2)",
+                    [&format!("https://ex.com/docs/{n}"), *status],
+                )
+                .expect("page");
+            }
+            let text = run_args(vault.path(), &["gaps"]).expect("gaps");
+            assert!(text.starts_with(&format!("{header}\n")), "{text}");
+            let unchecked = "  no active pages to check\n  hint: Run `citadel sync docs`.\n";
+            assert_eq!(text.contains(unchecked), !checked, "{text}");
+            assert_eq!(text.contains("no gaps"), checked, "{text}");
+            let json = run_args(vault.path(), &["gaps", "--json"]).expect("json");
+            let json: serde_json::Value = serde_json::from_str(&json).expect("json");
+            let source = &json["sources"][0];
+            assert_eq!(source["active_pages"], active, "{source}");
+            assert_eq!(source["pages"], statuses.len(), "{source}");
+            let hint = if checked {
+                serde_json::Value::Null
+            } else {
+                "Run `citadel sync docs`.".into()
+            };
+            assert_eq!(source["hint"], hint, "{source}");
+        }
+    }
+
+    #[test]
+    fn gaps_escapes_every_url_prefix_and_host() {
+        let text = gap_text(&gap_report("x\u{1b}\u{202e}", 1));
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert_eq!(text.matches("x\\x1b\\u{202E}").count(), 3, "{text}");
     }
 
     #[test]
@@ -2152,6 +2808,189 @@ mod tests {
 }
 
 #[cfg(test)]
+mod changes_cli_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn run_args(vault_dir: &std::path::Path, args: &[&str]) -> anyhow::Result<String> {
+        let vault_str = vault_dir.to_string_lossy().into_owned();
+        let mut argv = vec!["citadel".to_string(), "--data-dir".to_string(), vault_str];
+        argv.extend(args.iter().map(|s| (*s).to_string()));
+        let cli = Cli::try_parse_from(argv)?;
+        let mut buf = Vec::new();
+        run_cli_with_writer(cli, &mut buf)?;
+        Ok(String::from_utf8(buf)?)
+    }
+
+    /// A vault whose Source `notes` lost a flag and gained a deprecation on one Page.
+    fn changed_vault() -> (tempfile::TempDir, tempfile::TempDir) {
+        let vault = tempdir().expect("vault tempdir");
+        let docs = tempdir().expect("docs tempdir");
+        let page = docs.path().join("a.md");
+        std::fs::write(&page, "# Sync \u{202e}guide\n\nUse `--full-refresh`.\n").expect("write");
+        let docs_path = docs.path().to_string_lossy().into_owned();
+        run_args(
+            vault.path(),
+            &[
+                "add",
+                &docs_path,
+                "--name",
+                "notes",
+                "--safety-level",
+                "none",
+            ],
+        )
+        .expect("add");
+        let old: Vec<String> = (0..11).map(|i| format!("`opt_{i:02}`")).collect();
+        std::fs::write(
+            &page,
+            format!(
+                "# Sync \u{202e}guide\n\nUse `--full-refresh`. {}\n",
+                old.join(" ")
+            ),
+        )
+        .expect("write");
+        run_args(vault.path(), &["sync", "notes"]).expect("sync");
+        std::fs::write(
+            &page,
+            "# Sync \u{202e}guide\n\nThis is deprecated \u{1b}[31m.\n",
+        )
+        .expect("write");
+        run_args(vault.path(), &["sync", "notes"]).expect("sync");
+        (vault, docs)
+    }
+
+    #[test]
+    fn changes_text_lists_rank_signals_and_counts_with_remote_text_escaped() {
+        let (vault, _docs) = changed_vault();
+        let out = run_args(vault.path(), &["changes"]).expect("changes");
+        assert!(out.contains("likely breaking  notes  a.md"), "{out}");
+        assert!(out.contains("  Sync \\u{202E}guide (changed 2"), "{out}");
+        assert!(out.contains(", +1/-1)"), "{out}");
+        assert!(
+            out.contains("  removed code: --full-refresh, opt_00, "),
+            "{out}"
+        );
+        assert!(out.contains("opt_08 (+2 more)"), "{out}");
+        assert!(
+            out.contains("  deprecation: This is deprecated \\x1b[31m."),
+            "{out}"
+        );
+        assert!(out.ends_with("1 likely breaking, 0 routine\n"), "{out}");
+        assert!(
+            !out.contains('\u{1b}') && !out.contains('\u{202e}'),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn changes_json_has_the_documented_shape() {
+        let (vault, _docs) = changed_vault();
+        let out = run_args(vault.path(), &["changes", "--json", "--since", "1d"]).expect("json");
+        let value: serde_json::Value = serde_json::from_str(&out).expect("json");
+        let change = &value["changes"][0];
+        assert_eq!(change["source"], "notes");
+        assert_eq!(change["uri"], "a.md");
+        assert_eq!(change["page_status"], "active");
+        assert_eq!(change["rank"], "likely_breaking");
+        assert_eq!(change["diff"], "complete");
+        assert_eq!(change["lines_added"], 1);
+        assert_eq!(change["lines_removed"], 1);
+        assert!(change["changed_at"].is_string() && change["title"].is_string());
+        assert_eq!(change["signals"][0]["kind"], "removed_code");
+        assert_eq!(change["signals"][0]["total"], 12);
+        assert_eq!(change["signals"][0]["evidence"][0], "--full-refresh");
+        assert_eq!(change["signals"][1]["kind"], "deprecation");
+        assert_eq!(
+            value["summary"],
+            serde_json::json!({"likely_breaking": 1, "routine": 0, "incomplete": 0, "omitted": 0})
+        );
+    }
+
+    #[test]
+    fn changes_passes_breaking_and_limit_on() {
+        let vault = tempdir().expect("vault tempdir");
+        let docs = tempdir().expect("docs tempdir");
+        let write = |name: &str, text: &str| {
+            std::fs::write(docs.path().join(name), text).expect("write");
+        };
+        write("a.md", "Use `--old-flag`.\n");
+        write("b.md", "one\n");
+        let docs_path = docs.path().to_string_lossy().into_owned();
+        run_args(vault.path(), &["add", &docs_path, "--name", "notes"]).expect("add");
+        write("a.md", "Use it.\n");
+        write("b.md", "two\n");
+        run_args(vault.path(), &["sync", "notes"]).expect("sync");
+
+        let out = run_args(vault.path(), &["changes", "--breaking"]).expect("breaking");
+        assert!(out.contains("a.md") && !out.contains("b.md"), "{out}");
+        let out = run_args(vault.path(), &["changes", "--limit", "1"]).expect("limit");
+        assert!(out.ends_with("1 left out by --limit\n"), "{out}");
+    }
+
+    #[test]
+    fn changes_since_leaves_out_what_is_older() {
+        let (vault, _docs) = changed_vault();
+        let conn = rusqlite::Connection::open(VaultConfig::new(vault.path()).db_path())
+            .expect("open vault");
+        conn.execute(
+            "UPDATE page_revisions
+             SET changed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 hours')",
+            [],
+        )
+        .expect("age the change");
+        for (since, shown) in [("1h", false), ("3h", true)] {
+            let out = run_args(vault.path(), &["changes", "--since", since]).expect(since);
+            assert_eq!(out.contains("a.md"), shown, "{since}: {out}");
+        }
+    }
+
+    #[test]
+    fn changes_prints_fifty_unless_told_otherwise() {
+        let cli = Cli::try_parse_from(["citadel", "changes"]).expect("parse");
+        assert!(matches!(cli.command, Commands::Changes { limit: 50, .. }));
+    }
+
+    #[test]
+    fn changes_parses_its_flags() {
+        let (vault, _docs) = changed_vault();
+        for bad in [
+            &["changes", "--limit", "0"][..],
+            &["changes", "--since", "0"],
+            &["changes", "--since", "soon"],
+            &["changes", "--source", "nope"],
+        ] {
+            assert!(run_args(vault.path(), bad).is_err(), "{bad:?}");
+        }
+        let args = [
+            "changes",
+            "--source",
+            "notes",
+            "--source",
+            "notes",
+            "--breaking",
+            "--limit",
+            "1",
+        ];
+        let out = run_args(vault.path(), &args).expect("flags");
+        assert!(out.contains("a.md"), "{out}");
+        let cli = Cli::try_parse_from(["citadel", "changes", "--json"]).expect("parse");
+        assert!(!checks_for_update(&cli.command));
+        let cli = Cli::try_parse_from(["citadel", "changes"]).expect("parse");
+        assert!(checks_for_update(&cli.command));
+    }
+
+    #[test]
+    fn changes_of_a_missing_vault_succeeds_with_nothing() {
+        let dir = tempdir().expect("tempdir");
+        let vault = dir.path().join("none");
+        let out = run_args(&vault, &["changes"]).expect("changes");
+        assert_eq!(out, "0 likely breaking, 0 routine\n");
+        assert!(!vault.exists());
+    }
+}
+
+#[cfg(test)]
 mod safety_cli_tests {
     use super::*;
     use clap::CommandFactory;
@@ -2389,6 +3228,24 @@ mod safety_cli_tests {
     }
 
     #[test]
+    fn impact_json_skips_the_update_check() {
+        let json = Cli::try_parse_from(["citadel", "impact", "--json"]).expect("parse");
+        assert!(!checks_for_update(&json.command));
+        let text = Cli::try_parse_from(["citadel", "impact"]).expect("parse");
+        assert!(checks_for_update(&text.command));
+        let Commands::Impact { since, path, .. } = text.command else {
+            panic!("impact");
+        };
+        assert_eq!((since.as_str(), path.as_os_str()), ("30d", ".".as_ref()));
+        let two = Cli::try_parse_from(["citadel", "impact", "--exclude", "a", "--exclude", "b"])
+            .expect("parse");
+        let Commands::Impact { exclude, .. } = two.command else {
+            panic!("impact");
+        };
+        assert_eq!(exclude, ["a", "b"]);
+    }
+
+    #[test]
     fn inspect_reports_rules_and_escaped_snippets_for_html() {
         let dir = tempdir().expect("tempdir");
         let page = dir.path().join("page.html");
@@ -2574,5 +3431,250 @@ mod safety_cli_tests {
             "{text:?}"
         );
         assert!(text.contains("2 new safety signals"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod verify_cli_tests {
+    use super::*;
+    use tempfile::{tempdir, TempDir};
+
+    /// Run `citadel verify` on `answer`; the output and the command's result.
+    fn verify(vault: &TempDir, answer: &[u8], args: &[&str]) -> (String, anyhow::Result<()>) {
+        let file = vault.path().join("answer.md");
+        std::fs::write(&file, answer).expect("write answer");
+        let mut argv = vec![
+            "citadel".to_string(),
+            "--data-dir".to_string(),
+            vault.path().join("vault").display().to_string(),
+            "verify".to_string(),
+            file.display().to_string(),
+        ];
+        argv.extend(args.iter().map(|s| (*s).to_string()));
+        let cli = Cli::try_parse_from(argv).expect("parse");
+        let mut out = Vec::new();
+        let result = run_cli_with_writer(cli, &mut out);
+        (String::from_utf8(out).expect("utf8"), result)
+    }
+
+    fn seed(vault: &TempDir, uri: &str, body: &str) {
+        let db = vault.path().join("vault").join("vault.db");
+        let conn = crate::db::open_rw_db(&db).expect("open_rw_db");
+        conn.execute(
+            "INSERT OR IGNORE INTO sources (id, name, kind, origin)
+             VALUES (1, 'docs', 'web', 'https://docs.example.com/')",
+            [],
+        )
+        .expect("source");
+        conn.execute(
+            "INSERT INTO pages (source_id, uri, content_md, content_hash, last_changed_at)
+             VALUES (1, ?1, ?2, ?1, '2026-11-01T00:00:00Z')",
+            [uri, body],
+        )
+        .expect("page");
+    }
+
+    #[test]
+    fn a_verified_answer_exits_zero_and_names_the_page() {
+        let vault = tempdir().expect("tempdir");
+        seed(
+            &vault,
+            "https://docs.example.com/a",
+            "The port is 4317 by default.",
+        );
+        let (out, result) = verify(&vault, b"It says \"the port is 4317 by default\".", &[]);
+        result.expect("all verified");
+        assert_eq!(
+            out,
+            "verified  \"the port is 4317 by default\"  docs https://docs.example.com/a \
+             (active, changed 2026-11-01T00:00:00Z)\n\
+             1 checked: 1 verified, 0 outdated, 0 removed, 0 missing; 0 skipped\n"
+        );
+    }
+
+    #[test]
+    fn a_quote_in_more_than_one_page_says_how_many() {
+        let vault = tempdir().expect("tempdir");
+        for uri in ["https://docs.example.com/b", "https://docs.example.com/a"] {
+            seed(&vault, uri, "The port is 4317 by default.");
+        }
+        let (out, _) = verify(&vault, b"> The port is 4317 by default.", &[]);
+        assert!(
+            out.contains("docs https://docs.example.com/a (active, changed 2026-11-01T00:00:00Z; 2 pages match)\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_unverified_quote_exits_one_after_the_full_report() {
+        let vault = tempdir().expect("tempdir");
+        seed(
+            &vault,
+            "https://docs.example.com/a",
+            "The port is 4317 by default.",
+        );
+        let long = "nobody ever wrote this very long sentence about the port in any stored page";
+        let answer = format!("> the port is 4317 by default\n\n> {long}\n\n\"too short\"");
+        let (out, result) = verify(&vault, answer.as_bytes(), &[]);
+        let err = result.expect_err("one quote is missing");
+        assert!(err.is::<SilentExit>(), "{err}");
+        assert_eq!(out.lines().count(), 3, "{out}");
+        assert!(
+            out.contains("\nmissing   \"nobody ever wrote this very long sentence about the port in\u{2026}\"\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("2 checked: 1 verified, 0 outdated, 0 removed, 1 missing; 1 skipped\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn nothing_to_check_exits_zero() {
+        let vault = tempdir().expect("tempdir");
+        let (out, result) = verify(&vault, b"No quotes here.", &[]);
+        result.expect("nothing checked");
+        assert_eq!(
+            out,
+            "0 checked: 0 verified, 0 outdated, 0 removed, 0 missing; 0 skipped\n"
+        );
+        assert!(!vault.path().join("vault").join("vault.db").exists());
+    }
+
+    #[test]
+    fn json_reports_every_field_with_null_where_none_applies() {
+        let vault = tempdir().expect("tempdir");
+        seed(
+            &vault,
+            "https://docs.example.com/a",
+            "stored words are right here",
+        );
+        seed(
+            &vault,
+            "https://docs.example.com/b",
+            "stored words are right here",
+        );
+        let (out, result) = verify(
+            &vault,
+            b"> stored words are right here\n\n> invented words are not here",
+            &["--json", "--source", "docs"],
+        );
+        assert!(result.expect_err("missing").is::<SilentExit>());
+        let value: Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "quotes": [
+                    {"text": "stored words are right here", "verdict": "verified",
+                     "source": "docs", "uri": "https://docs.example.com/a",
+                     "page_status": "active", "changed_at": "2026-11-01T00:00:00Z",
+                     "matching_pages": 2},
+                    {"text": "invented words are not here", "verdict": "missing",
+                     "source": null, "uri": null, "page_status": null, "changed_at": null,
+                     "matching_pages": null}
+                ],
+                "summary": {"checked": 2, "verified": 1, "outdated": 0, "removed": 0,
+                            "missing": 1, "skipped": 0}
+            })
+        );
+    }
+
+    #[test]
+    fn a_quote_found_only_as_written_is_shown_as_typed() {
+        for (page, typed) in [
+            (
+                "The value of `2**3**2` is 512 in Python.",
+                "The value of 2**3**2 is 512 in Python.",
+            ),
+            (
+                "Write `&lt;` in the text of a page.",
+                "Write &lt; in the text of a page.",
+            ),
+            (
+                "Escape the star as `\\*` in the text.",
+                "Escape the star as \\* in the text.",
+            ),
+            (
+                "Put `<!-- prettier-ignore -->` before the table.",
+                "Put <!-- prettier-ignore --> before the table.",
+            ),
+        ] {
+            let vault = tempdir().expect("tempdir");
+            seed(&vault, "https://docs.example.com/a", page);
+            for answer in [format!("> {typed}"), format!("\"{typed}\"")] {
+                let (out, result) = verify(&vault, answer.as_bytes(), &[]);
+                result.expect("verified");
+                let shown = crate::escape::format_terminal_escaped(typed);
+                let line = format!("verified  \"{shown}\"  docs https://docs.example.com/a (");
+                assert!(out.starts_with(&line), "{out}");
+                let (out, _) = verify(&vault, answer.as_bytes(), &["--json"]);
+                let value: Value = serde_json::from_str(&out).expect("json");
+                assert_eq!(value["quotes"][0]["verdict"], "verified");
+                assert_eq!(value["quotes"][0]["text"], typed);
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_control_characters_are_escaped() {
+        let vault = tempdir().expect("tempdir");
+        seed(
+            &vault,
+            "https://docs.example.com/\u{1b}[31m",
+            "stored words are right here",
+        );
+        let (out, _) = verify(
+            &vault,
+            b"> stored words are right here\n\n> an &#27;[2J escape in the quote",
+            &[],
+        );
+        assert!(!out.contains('\u{1b}'), "{out:?}");
+        assert!(
+            out.contains("/\\x1b[31m") && out.contains("an \\x1b[2J"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn input_over_one_mib_is_refused_and_invalid_utf8_is_read_lossily() {
+        let vault = tempdir().expect("tempdir");
+        let (out, result) = verify(&vault, &vec![b'a'; (1 << 20) + 1], &[]);
+        let err = result.expect_err("too large").to_string();
+        assert!(err.contains("1 MiB") && out.is_empty(), "{err}");
+        verify(&vault, &vec![b'a'; 1 << 20], &[])
+            .1
+            .expect("at the limit");
+
+        let (out, _) = verify(&vault, b"> caf\xff is not valid utf8 text", &[]);
+        assert!(out.contains("caf\u{fffd} is not valid"), "{out}");
+    }
+
+    #[test]
+    fn min_words_and_unknown_sources() {
+        let vault = tempdir().expect("tempdir");
+        let (out, _) = verify(&vault, b"\"two words\"", &["--min-words", "2"]);
+        assert!(out.contains("1 checked"), "{out}");
+        assert!(Cli::try_parse_from(["citadel", "verify", "-", "--min-words", "0"]).is_err());
+        let (_, result) = verify(&vault, b"x", &["--source", "nope"]);
+        assert!(result.expect_err("unknown").to_string().contains("'nope'"));
+    }
+
+    #[test]
+    fn a_json_run_skips_the_update_check() {
+        let cli = Cli::try_parse_from(["citadel", "verify", "-", "--json"]).expect("parse");
+        assert!(!checks_for_update(&cli.command));
+        let cli = Cli::try_parse_from(["citadel", "verify", "-"]).expect("parse");
+        assert!(checks_for_update(&cli.command));
+    }
+
+    #[test]
+    fn a_directory_as_input_is_one_error_that_names_it() {
+        let vault = tempdir().expect("tempdir");
+        let path = vault.path().display().to_string();
+        let cli =
+            Cli::try_parse_from(["citadel", "--data-dir", &path, "verify", &path]).expect("parse");
+        let err = run_cli_with_writer(cli, &mut Vec::new()).expect_err("a directory");
+        assert!(err.to_string().contains(&path), "{err}");
+        assert_eq!(err.chain().count(), 1, "{err:?}");
     }
 }
