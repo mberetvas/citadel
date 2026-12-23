@@ -1747,6 +1747,12 @@ mod tests {
                 "is the system drive",
                 true,
             ),
+            // A tag may stand behind a list marker and a tab.
+            (
+                "<ul>\n-\t<p>The **port** is always fixed</p>\n</ul>",
+                "The port is always fixed",
+                true,
+            ),
             // Autolinks are links.
             (
                 "<div>\nSee <https://example.com/a> for more\n</div>",

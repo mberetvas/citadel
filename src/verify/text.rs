@@ -156,12 +156,10 @@ fn is_inline(end: &TagEnd) -> bool {
 /// HTML block starts, so that all of it is read. The Markdown parser finds the tags. Comments
 /// go, and the text of a literal element is escaped.
 fn without_html_blocks(block: &str) -> String {
+    let block = &block.replace(['\t', '\r'], " ");
     // On one line, a list or quote marker inside a tag or a comment does not end it. The
     // backticks and backslashes go because a literal element is found before those in it.
-    let line = format!(
-        "{NOT_INDENTED}{}",
-        block.replace(['\n', '\r', '`', '\\'], " ")
-    );
+    let line = format!("{NOT_INDENTED}{}", block.replace(['\n', '`', '\\'], " "));
     let tags: Vec<Range<usize>> = Parser::new(&line)
         .into_offset_iter()
         .filter(|(event, _)| matches!(event, Event::InlineHtml(_)))
@@ -193,7 +191,7 @@ fn without_html_blocks(block: &str) -> String {
             None => out.push_str(text),
         }
         from = at.end;
-        let raw = block[at.clone()].replace(['\n', '\r'], " ");
+        let raw = block[at.clone()].replace('\n', " ");
         let Some(tag) = HtmlTag::of(&raw) else {
             continue;
         };
@@ -213,7 +211,7 @@ fn without_html_blocks(block: &str) -> String {
     out.lines()
         .map(|line| {
             // A tag can start an HTML block on a new line and after a list marker.
-            let line = format!(" {}\n", line.trim_start_matches([' ', '\t']));
+            let line = format!(" {}\n", line.trim_start_matches(' '));
             line.replace(" <", &format!(" {NOT_INDENTED}<"))
         })
         .collect()
@@ -244,7 +242,7 @@ fn push_escaped(out: &mut String, text: &str) {
         if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '~' | '|' | '<') {
             out.push('\\');
         }
-        out.push(if matches!(c, '\n' | '\r') { ' ' } else { c });
+        out.push(if c == '\n' { ' ' } else { c });
     }
 }
 
@@ -401,9 +399,11 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
                 answer.line_break();
                 if tag.opens() {
                     html_quotes.push(answer.text.len());
-                } else if let Some(start) = html_quotes.pop() {
-                    nest(&mut answer.quoted, start..answer.text.len(), None);
-                    answer.line_break();
+                } else if tag.closes() {
+                    if let Some(start) = html_quotes.pop() {
+                        nest(&mut answer.quoted, start..answer.text.len(), None);
+                        answer.line_break();
+                    }
                 }
             } else if tag.name == "br" {
                 answer.text.push('\n');
@@ -858,6 +858,7 @@ mod tests {
             "<blockquote>\n<p>the quoted words</p>\n</blockquote>",
             "<blockquote>\n\nthe \"quoted\" words\n\n</blockquote>",
             "see <blockquote>the quoted words</blockquote>",
+            "<blockquote>the quoted <blockquote/> words</blockquote>",
         ] {
             assert_eq!(quotes(block).len(), 1, "{block}");
             assert!(quotes(block)[0].contains("words"), "{block}");
