@@ -1,4 +1,4 @@
-pub mod escape;
+pub use crate::escape;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -403,8 +403,7 @@ pub enum PackCommands {
         sources: Vec<String>,
 
         /// Most words of documentation in the pack.
-        #[arg(long, default_value_t = crate::pack::DEFAULT_MAX_WORDS,
-              value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, default_value_t = crate::pack::DEFAULT_MAX_WORDS)]
         max_words: u64,
 
         /// Write to this file instead of standard output.

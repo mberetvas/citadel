@@ -142,6 +142,7 @@ fn check_after_a_sync_names_only_the_changed_section_and_refresh_clears_it() {
     );
     let (json, result) = vault.run(&["pack", "check", &file, "--json"]);
     assert!(result.is_err());
+    assert!(json.starts_with("{\n  \"file\": "), "indented: {json}");
     let json: serde_json::Value = serde_json::from_str(&json).expect("json");
     assert_eq!(json["file"], file.as_str());
     assert_eq!(json["edited"], false);
@@ -663,9 +664,22 @@ fn paths_and_source_names_are_escaped_in_messages() {
 fn a_pack_too_large_to_check_is_not_built() {
     let vault = Vault::new();
     vault.source("docs", &[("a.md", "# Heading\n\nsmall\n")]);
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "heading", "--output", &file]);
+    let built = std::fs::read(&file).expect("pack");
     vault.sql("UPDATE sections SET content_md = printf('%.*c', 17000000, 'a')");
-    let err = fails(&vault, &["pack", "build", "heading"]);
-    assert!(err.contains("exceed 16 MiB"), "{err}");
+    // To standard output, to a file and on refresh alike.
+    let elsewhere = path(&vault, "other.md");
+    for args in [
+        &["pack", "build", "heading"][..],
+        &["pack", "build", "heading", "--output", &elsewhere],
+        &["pack", "refresh", &file],
+    ] {
+        let err = fails(&vault, args);
+        assert!(err.contains("exceed 16 MiB"), "{err}");
+    }
+    assert_eq!(std::fs::read(&file).expect("kept"), built);
+    assert!(!std::path::Path::new(&elsewhere).exists());
 }
 
 #[test]
@@ -690,4 +704,107 @@ fn a_vault_that_cannot_be_read_names_the_pack() {
         assert!(err.contains(&format!("cannot {verb} {file}")), "{err}");
         assert!(err.contains("newer than"), "{err}");
     }
+}
+
+/// One category label at most, the right one, and the file's name.
+#[test]
+fn a_wrapped_error_carries_one_label() {
+    let vault = two_sources();
+    let timeout = crate::error::VaultError::QueryTimeout("too slow".into());
+    assert_eq!(
+        super::cannot("check", std::path::Path::new("many.md"), &timeout).to_string(),
+        "cannot check many.md: query timed out: too slow"
+    );
+    // Text from below is escaped like any other.
+    let raw = crate::error::VaultError::Other("\u{1b}".into());
+    assert_eq!(
+        super::cannot("check", std::path::Path::new("p.md"), &raw).to_string(),
+        "cannot check p.md: \\x1b"
+    );
+    // I/O, while writing and while reading.
+    let orphan = path(&vault, "no-such-folder/pack.md");
+    let err = fails(&vault, &["pack", "build", "merge", "--output", &orphan]);
+    assert!(
+        err.starts_with(&format!("cannot write {orphan}: I/O error: ")),
+        "{err}"
+    );
+    let absent = path(&vault, "absent.md");
+    let err = fails(&vault, &["pack", "check", &absent]);
+    assert!(
+        err.starts_with(&format!("cannot read {absent}: I/O error: ")),
+        "{err}"
+    );
+    // A rejected pack, and a rejected manifest value found while rebuilding it.
+    let file = path(&vault, "pack.md");
+    std::fs::write(&file, "# Notes\n").expect("write");
+    let err = fails(&vault, &["pack", "check", &file]);
+    assert_eq!(
+        err,
+        format!("cannot read {file}: validation error: not a citadel pack")
+    );
+    ok(
+        &vault,
+        &["pack", "build", "merge", "--output", &file, "--force"],
+    );
+    let text = std::fs::read_to_string(&file).expect("pack");
+    std::fs::write(&file, text.replacen("\"merge\"", "\"\"", 1)).expect("edit");
+    let err = fails(&vault, &["pack", "refresh", &file, "--force"]);
+    assert_eq!(
+        err,
+        format!("cannot refresh {file}: validation error: the search terms are empty")
+    );
+}
+
+#[test]
+fn a_pack_of_exactly_16_mib_is_built_and_read() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let vault = Vault::new();
+    vault.source("docs", &[("a.md", "# Heading\n\nsmall\n")]);
+    let around = ok(&vault, &["pack", "build", "heading"]).len() - "small".len();
+    let resize = |bytes: usize| {
+        vault.sql(&format!(
+            "UPDATE sections SET content_md = printf('%.*c', {bytes}, 'a')"
+        ))
+    };
+    let file = path(&vault, "pack.md");
+    resize(LIMIT - around);
+    ok(&vault, &["pack", "build", "heading", "--output", &file]);
+    assert_eq!(std::fs::metadata(&file).expect("pack").len(), LIMIT as u64);
+    ok(&vault, &["pack", "check", &file]);
+    resize(LIMIT - around + 1);
+    let err = fails(&vault, &["pack", "build", "heading"]);
+    assert!(err.contains("exceed 16 MiB"), "{err}");
+}
+
+/// A bare file name is in the current folder. Neither command gets as far as writing.
+#[test]
+fn a_bare_file_name_is_resolved_in_the_current_folder() {
+    let vault = two_sources();
+    let name = "citadel-test-no-such-pack.md";
+    let err = fails(&vault, &["pack", "refresh", name]);
+    assert!(err.starts_with(&format!("cannot read {name}: ")), "{err}");
+    let err = fails(&vault, &["pack", "build", "absent", "--output", name]);
+    assert!(err.contains("no Section"), "{err}");
+}
+
+#[test]
+fn a_folder_below_the_data_directory_is_inside_it() {
+    let vault = two_sources();
+    let below = vault.config().data_dir.join("sub");
+    std::fs::create_dir(&below).expect("mkdir");
+    let target = below.join("pack.md").to_string_lossy().into_owned();
+    let err = fails(&vault, &["pack", "build", "merge", "--output", &target]);
+    assert!(err.contains("inside the Citadel data directory"), "{err}");
+}
+
+/// The same URI in two Sources is two Pages.
+#[test]
+fn check_keeps_pages_of_two_sources_apart() {
+    let vault = Vault::new();
+    vault.source("first", &[("same.md", "# A\n\nshared first text\n")]);
+    vault.source("second", &[("same.md", "# A\n\nshared second text\n")]);
+    let file = path(&vault, "pack.md");
+    ok(&vault, &["pack", "build", "shared", "--output", &file]);
+    let report = ok(&vault, &["pack", "check", &file]);
+    assert!(report.contains("2 current"), "{report}");
 }

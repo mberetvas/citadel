@@ -4,6 +4,7 @@ pub mod daemon;
 pub mod db;
 pub mod doctor;
 pub mod error;
+pub mod escape;
 pub(crate) mod fsutil;
 pub mod ingest;
 pub mod mcp;

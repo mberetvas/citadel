@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::cli::escape::{escape_json, format_terminal_escaped};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
+use crate::escape::{escape_json, format_terminal_escaped};
 use crate::fsutil::write_file_atomic;
 use check::Verdict;
 use format::ParsedPack;
@@ -261,7 +261,7 @@ fn writable_target(config: &VaultConfig, path: &Path) -> Result<PathBuf> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let parent = std::fs::canonicalize(parent).map_err(|e| cannot("write", path, &e))?;
+    let parent = std::fs::canonicalize(parent).map_err(|e| cannot("write", path, &e.into()))?;
     let target = parent.join(name);
     match std::fs::symlink_metadata(&target) {
         // A write through a symlink would replace a file the path does not name.
@@ -272,7 +272,7 @@ fn writable_target(config: &VaultConfig, path: &Path) -> Result<PathBuf> {
         Ok(_) => {}
         // Only this means nothing is there; any other error leaves that unknown.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(cannot("write", path, &e)),
+        Err(e) => return Err(cannot("write", path, &e.into())),
     }
     if lies_inside(&parent, &config.data_dir) {
         return Err(refuse(
@@ -285,9 +285,10 @@ fn writable_target(config: &VaultConfig, path: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
-/// An error that names the file it is about.
-fn cannot(verb: &str, path: &Path, error: &dyn std::fmt::Display) -> VaultError {
-    VaultError::Validation(format!(
+/// An error that names the file it is about. `Other` adds no label of its own, so the
+/// only one left is that of `error`.
+fn cannot(verb: &str, path: &Path, error: &VaultError) -> VaultError {
+    VaultError::Other(format!(
         "cannot {verb} {}: {}",
         shown(path),
         format_terminal_escaped(&error.to_string())
@@ -350,16 +351,17 @@ fn write_pack(target: &Path, path: &Path, text: &str) -> Result<()> {
 /// The text of a pack file and what it parses to.
 /// Errors name it `named`, as the caller typed it.
 fn read_pack(path: &Path, named: &Path) -> Result<(String, ParsedPack)> {
-    let fail = |why: &str| VaultError::Validation(format!("cannot read {}: {why}", shown(named)));
+    let fail = |why: &str| cannot("read", named, &VaultError::Validation(why.to_string()));
+    let failed = |e: std::io::Error| cannot("read", named, &e.into());
     // Checked before opening: opening a FIFO would block.
-    let meta = std::fs::metadata(path).map_err(|e| fail(&e.to_string()))?;
+    let meta = std::fs::metadata(path).map_err(failed)?;
     if !meta.is_file() {
         return Err(fail("not a regular file"));
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(MAX_PACK_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| fail(&e.to_string()))?;
+        .map_err(failed)?;
     if bytes.len() as u64 > MAX_PACK_BYTES {
         return Err(fail("larger than 16 MiB"));
     }

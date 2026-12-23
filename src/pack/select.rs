@@ -7,9 +7,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::counted;
 use super::format::{PackSection, HEADER_PREFIX, NOTICE};
-use crate::cli::escape::format_terminal_escaped;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
+use crate::escape::format_terminal_escaped;
 use crate::ingest::{fts_phrases, read_vault, sha256_hex};
 
 /// Most ranked matches looked at for one pack.
@@ -20,7 +20,8 @@ const MAX_CANDIDATES: usize = 200;
 /// a manifest may hold millions.
 const MAX_TERM_WORDS: usize = 64;
 
-/// Most bytes of search terms: one word of punctuated letters is as many FTS5 tokens.
+/// Most bytes of search terms. It bounds what the word count does not: the length of a
+/// word, and private-use characters, which FTS5 indexes though they are no letters.
 const MAX_TERM_BYTES: usize = 4096;
 
 /// Sections with text, of active Pages, matching every term, best first, while they fit
@@ -154,10 +155,10 @@ fn ranked_candidates(
                 source,
                 uri,
                 heading_path: found.get(0)?,
-                ordinal: found.get::<_, i64>(1)?.max(0).unsigned_abs(),
+                ordinal: found.get::<_, i64>(1)?.unsigned_abs(),
                 last_changed_at,
                 content_md: found.get(2)?,
-                word_count: found.get::<_, i64>(3)?.max(0).unsigned_abs(),
+                word_count: found.get::<_, i64>(3)?.unsigned_abs(),
             })
         })?);
     }
