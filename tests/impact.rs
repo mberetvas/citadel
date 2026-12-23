@@ -157,6 +157,17 @@ fn a_tree_deeper_than_the_open_file_limit_is_scanned_whole() {
 }
 
 #[test]
+fn check_exits_1_when_a_page_only_changed() {
+    let env = Env::new();
+    std::fs::write(
+        env.tmp.path().join("project/src/a.rs"),
+        "https://ex.com/changed",
+    )
+    .expect("write");
+    assert_eq!(env.impact(&["--check"]).status.code(), Some(1));
+}
+
+#[test]
 fn since_narrows_the_window_and_is_validated() {
     let env = Env::new();
     std::thread::sleep(std::time::Duration::from_millis(2100));

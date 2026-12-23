@@ -122,21 +122,15 @@ impl UrlKey {
             path: path.to_string(),
             ..plain.clone()
         };
-        let page = plain
-            .path
-            .strip_suffix("/index.md")
-            .or_else(|| plain.path.strip_suffix(".md"));
-        let twins = match page {
+        let twins = match plain.path.strip_suffix(".md") {
             Some(page) => vec![at(without_index(page))],
             None => vec![
                 at(&format!("{}.md", plain.path)),
                 at(&format!("{}/index.md", plain.path)),
             ],
         };
-        let mut candidates = vec![self.clone()];
-        if self.query.is_some() {
-            candidates.push(plain);
-        }
+        // Without a query the first two are the same address, which is harmless.
+        let mut candidates = vec![self.clone(), plain];
         candidates.extend(twins);
         candidates
     }
@@ -855,6 +849,78 @@ mod tests {
                 (Verdict::Gone, "https://ex.com/z", "alpha"),
             ]
         );
+    }
+
+    #[test]
+    fn a_verdict_is_spelled_the_same_in_both_outputs() {
+        for verdict in [
+            Verdict::Gone,
+            Verdict::Failing,
+            Verdict::Changed,
+            Verdict::Current,
+        ] {
+            let json = serde_json::to_value(verdict).expect("json");
+            assert_eq!(json, verdict.as_str());
+        }
+    }
+
+    #[test]
+    fn places_are_ordered_by_file_then_line() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/a", "stale");
+        f.cite("a.md", "\n\nhttps://ex.com/a");
+        f.cite("b.md", "https://ex.com/a");
+        let report = f.run();
+        assert_eq!(lines(&report.pages[0].cited_at), [3, 1]);
+    }
+
+    #[test]
+    fn a_page_on_another_host_is_another_page() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/a", "stale");
+        f.cite("a.md", "https://other.com/a");
+        assert_eq!(f.run().summary.not_in_vault, 1);
+    }
+
+    #[test]
+    fn a_report_carries_the_warnings_of_the_scan() {
+        let f = Fixture::new();
+        f.cite("a.bin", "\0");
+        let file = f.repo.path().join("a.bin");
+        let report = impact(&f.config, &file, MONTH, &[]).expect("impact");
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    }
+
+    #[test]
+    fn a_stale_copy_takes_the_first_live_address() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/a?v=1", "stale");
+        f.page(1, "https://ex.com/a", "active");
+        f.page(1, "https://ex.com/a.md", "error");
+        f.cite("a.md", "https://ex.com/a?v=1");
+        assert_eq!(f.run().summary.current, 1);
+    }
+
+    #[test]
+    fn equal_copies_are_reported_at_the_lowest_uri() {
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/p/", "stale");
+        f.page(1, "https://ex.com/p", "stale");
+        f.page(1, "https://ex.com/p/index", "stale");
+        f.cite("a.md", "https://ex.com/p");
+        assert_eq!(
+            found(&f.run()),
+            [(Verdict::Gone, "https://ex.com/p", "alpha")]
+        );
+    }
+
+    #[test]
+    fn a_diff_that_only_mentions_truncation_is_whole() {
+        let f = Fixture::new();
+        let page = f.page(1, "https://ex.com/a", "active");
+        f.change(page, "p", "@@ -1 +1 @@\n+the log is truncated", RECENT);
+        f.cite("a.md", "https://ex.com/a");
+        assert!(!f.run().pages[0].diff_truncated);
     }
 
     #[test]

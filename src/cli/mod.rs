@@ -2440,7 +2440,7 @@ mod safety_cli_tests {
         let Commands::Impact { since, path, .. } = text.command else {
             panic!("impact");
         };
-        assert_eq!((since.as_str(), path), ("30d", PathBuf::from(".")));
+        assert_eq!((since.as_str(), path.as_os_str()), ("30d", ".".as_ref()));
     }
 
     #[test]

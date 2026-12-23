@@ -112,21 +112,24 @@ impl Exclude {
 
 /// Scan `dir`, found at `relative` under `root` (`""` for `root` itself).
 fn walk(root: &Path, dir: &Path, relative: &str, excludes: &[Exclude], scan: &mut Scan) {
-    let shown = shown_path(root, relative);
-    let mut entries = Vec::new();
-    match fs::read_dir(dir) {
-        Ok(listing) => {
-            for entry in listing {
-                match entry {
-                    // A `DirEntry` keeps its directory open; holding one per level would
-                    // run a deep tree out of file descriptors.
-                    Ok(entry) => entries.push((entry.file_name(), entry.file_type())),
-                    Err(err) => scan.warnings.push(unreadable(&shown, &err)),
-                }
-            }
+    let listing = fs::read_dir(dir).and_then(|listing| {
+        listing
+            .map(|entry| {
+                // A `DirEntry` keeps its directory open; holding one per level would run a
+                // deep tree out of file descriptors.
+                let entry = entry?;
+                Ok((entry.file_name(), entry.file_type()?))
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+    });
+    let mut entries = match listing {
+        Ok(entries) => entries,
+        Err(err) => {
+            let shown = shown_path(root, relative);
+            scan.warnings.push(unreadable(&shown, &err));
+            return;
         }
-        Err(err) => scan.warnings.push(unreadable(&shown, &err)),
-    }
+    };
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     for (file_name, kind) in entries {
         let name = file_name.to_string_lossy();
@@ -135,7 +138,7 @@ fn walk(root: &Path, dir: &Path, relative: &str, excludes: &[Exclude], scan: &mu
         } else {
             format!("{relative}/{name}")
         };
-        let is_dir = kind.as_ref().is_ok_and(fs::FileType::is_dir);
+        let is_dir = kind.is_dir();
         if excludes.iter().any(|e| e.matches(&child, is_dir)) {
             continue;
         }
@@ -143,20 +146,13 @@ fn walk(root: &Path, dir: &Path, relative: &str, excludes: &[Exclude], scan: &mu
         let path = dir.join(&file_name);
         // Does not follow symlinks, so a link is neither a directory nor a file here; nor
         // is a pipe or a socket, which would block a read.
-        match kind {
-            Ok(kind) if kind.is_dir() => {
-                let hidden = name.starts_with('.') && name != ".github";
-                if !hidden && !SKIPPED_DIRS.contains(&&*name) {
-                    walk(root, &path, &child, excludes, scan);
-                }
+        if is_dir {
+            let hidden = name.starts_with('.') && name != ".github";
+            if !hidden && !SKIPPED_DIRS.contains(&&*name) {
+                walk(root, &path, &child, excludes, scan);
             }
-            Ok(kind) if kind.is_file() => {
-                read_file(&path, &shown_path(root, &child), scan);
-            }
-            Ok(_) => {}
-            Err(err) => scan
-                .warnings
-                .push(unreadable(&shown_path(root, &child), &err)),
+        } else if kind.is_file() {
+            read_file(&path, &shown_path(root, &child), scan);
         }
     }
 }
@@ -314,6 +310,12 @@ mod tests {
     }
 
     #[test]
+    fn a_url_inside_a_url_is_part_of_it() {
+        let archived = "https://web.archive.org/web/2020/https://ex.com/a";
+        assert_eq!(extract_urls(archived), [archived]);
+    }
+
+    #[test]
     fn a_url_ends_at_typographic_punctuation() {
         for end in ["\u{201c}", "\u{201d}", "‘", "’", "«", "»", "…", "\u{2009}"] {
             assert_eq!(
@@ -400,6 +402,9 @@ mod tests {
         big.truncate(1024 * 1024);
         write(root, "limit.txt", &big);
         write(root, "nul.bin", b"https://ex.com/nul \0");
+        let mut last = vec![b'a'; 8191];
+        last.extend_from_slice(b"\0 https://ex.com/last");
+        write(root, "last-nul.txt", &last);
         let mut late = vec![b'a'; 8192];
         late.extend_from_slice(b"\0 https://ex.com/late");
         write(root, "late-nul.txt", &late);
@@ -607,6 +612,11 @@ mod tests {
         };
         mode("locked", 0o000);
         mode("secret.md", 0o000);
+        // The scanned directory itself is named as the user wrote it.
+        let locked = root.join("locked");
+        let at_root = scan(&locked, &[]).expect("root").warnings;
+        let expected = format!("could not read {}: ", locked.display());
+        assert!(at_root[0].starts_with(&expected), "{at_root:?}");
         let result = scan(root, &[]);
         mode("locked", 0o755);
         let scan = result.expect("scan");
