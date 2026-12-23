@@ -325,7 +325,7 @@ docs: 2 pages stored (max_pages 2)
   hint: The page budget is used up: `citadel edit docs --max-pages 100 --sync`. A new Source or --include patterns would cover the top out-of-scope group.
 ```
 
-- `missed`: the Source's scope would store it, but the vault does not have it. `out of scope`: same host and port, but the path prefix or a pattern keeps it out. `external`: another host or port.
+- `missed`: the Source's scope would store it, but the vault does not have it. `out of scope`: same host and port (equal when both use their own scheme's default port, or both name the same other port), but the path prefix or a pattern keeps it out. `external`: another host or port.
 - `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
 - Only links in the stored text are seen. Converting a web page removes its `<nav>` and `<footer>`, so a page linked only from there can be missed.
 
