@@ -783,7 +783,10 @@ mod tests {
             &web_source(500, &[], &[]),
             &["https://ex.com/docs/a", "https://ex.com/docs/q?v=2"],
             2,
-            &[(1, "[1](http://ex.com/docs/a.md) [2](a/?tab=x) [3](q)")],
+            &[(
+                1,
+                "[1](http://ex.com/docs/a.md) [2](a/?tab=x) [3](q) [4](q?v=2)",
+            )],
             10,
         );
         // A Page with a query does not cover the URL without it.
