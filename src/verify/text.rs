@@ -82,6 +82,12 @@ impl<'a> HtmlTag<'a> {
     }
 }
 
+/// `text` on one line, its words set apart by single spaces.
+pub fn collapsed(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.join(" ")
+}
+
 fn one_word(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     words.join("\u{1}")
@@ -524,11 +530,7 @@ impl Answer {
             from = tag.end;
         }
         words.push_str(&self.text[from..span.end]);
-        let text = self.text[span]
-            .replace('\u{1}', " ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let text = collapsed(&self.text[span].replace('\u{1}', " "));
         (!text.is_empty()).then_some(Quote {
             text,
             words,
@@ -717,7 +719,12 @@ fn pair_marks(body: &str, answer: &Answer, block: Range<usize>, found: &mut Vec<
             let source = answer
                 .source_at(open)
                 .zip(answer.source_at(span.end))
-                .and_then(|(from, to)| body.get(from..to))
+                .and_then(|(from, to)| {
+                    // Less the opening mark, which can be an entity.
+                    let raw = body.get(from..to)?;
+                    let entity = || raw.split_once(';').map(|(_, rest)| rest);
+                    raw.strip_prefix(&text[open..span.start]).or_else(entity)
+                })
                 .map(str::to_string);
             found.extend(answer.quote(span, source).map(|quote| (open, quote)));
         }

@@ -5,11 +5,12 @@ pub mod text;
 use std::cell::LazyCell;
 use std::io::Read;
 use std::ops::Range;
+use std::slice::from_ref;
 
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 
-use self::text::{extract_quotes, normalize, plain_text, written_text, Quote};
+use self::text::{collapsed, extract_quotes, normalize, plain_text, written_text, Quote};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::DIFF_TRUNCATION_SUFFIX;
@@ -32,6 +33,7 @@ pub enum Verdict {
 /// One checked quote; the location fields are `None` when it is `missing`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct QuoteCheck {
+    /// Without its Markdown syntax, or as typed where the named Page has it only so.
     pub text: String,
     pub verdict: Verdict,
     pub source: Option<String>,
@@ -98,13 +100,14 @@ pub fn verify(
         for_each_stored(config, PAGES_SQL, &scope, |page| {
             let body = Readings::of(&page.body);
             for quote in &mut quotes {
-                if quote.found_in(&body) {
+                if let Some(text) = quote.found_in(from_ref(&body)) {
+                    let found = Found::new(page, text);
                     let slot = if page.status == "active" {
                         &mut quote.active
                     } else {
                         &mut quote.inactive
                     };
-                    Found::add(slot, page);
+                    Found::add(slot, found);
                 }
             }
         })?;
@@ -115,8 +118,9 @@ pub fn verify(
             let texts = previous_texts(&revision.current, &revision.body);
             let previous: Vec<Readings<'_>> = texts.iter().map(|text| Readings::of(text)).collect();
             for quote in quotes.iter_mut().filter(|q| q.unstored()) {
-                if previous.iter().any(|text| quote.found_in(text)) {
-                    Found::add(&mut quote.removed, revision);
+                if let Some(text) = quote.found_in(&previous) {
+                    let found = Found::new(revision, text);
+                    Found::add(&mut quote.removed, found);
                 }
             }
         })?;
@@ -253,23 +257,30 @@ struct Found {
     uri: String,
     status: String,
     changed_at: String,
+    /// The quote as this Page has it.
+    text: String,
     pages: usize,
 }
 
 impl Found {
-    /// Count `stored`, and name it when it sorts first by Source name, then URI.
-    fn add(slot: &mut Option<Self>, stored: &Stored) {
-        let named = |pages| Self {
+    fn new(stored: &Stored, text: &str) -> Self {
+        Self {
             source: stored.source.clone(),
             uri: stored.uri.clone(),
             status: stored.status.clone(),
             changed_at: stored.changed_at.clone(),
-            pages,
-        };
+            text: text.to_string(),
+            pages: 1,
+        }
+    }
+
+    /// Count `new`, and name it when it sorts first by Source name, then URI.
+    fn add(slot: &mut Option<Self>, mut new: Self) {
         match slot {
-            None => *slot = Some(named(1)),
-            Some(found) if (&stored.source, &stored.uri) < (&found.source, &found.uri) => {
-                *found = named(found.pages + 1);
+            None => *slot = Some(new),
+            Some(found) if (&new.source, &new.uri) < (&found.source, &found.uri) => {
+                new.pages += found.pages;
+                *found = new;
             }
             Some(found) => found.pages += 1,
         }
@@ -300,9 +311,11 @@ struct Search {
     text: String,
     /// The quote's words as read.
     words: Wanted,
-    /// Its words as written: syntax that needs the rest of its Page (a footnote mark, a
-    /// table row without its header) reads the same only there.
+    /// Its words as typed: syntax that needs the rest of its Page (a footnote mark, a table
+    /// row without its header), or code that lost its backticks, reads the same only there.
     source_words: Option<Wanted>,
+    /// The quote as typed; empty when it has no source.
+    source: String,
     active: Option<Found>,
     inactive: Option<Found>,
     removed: Option<Found>,
@@ -313,6 +326,7 @@ impl Search {
         Self {
             words: Wanted::of(&quote.words),
             source_words: quote.source.as_deref().map(Wanted::of),
+            source: collapsed(&quote.source.unwrap_or_default()),
             text: quote.text,
             active: None,
             inactive: None,
@@ -320,12 +334,20 @@ impl Search {
         }
     }
 
-    /// Whether the stored text has the quote: as read, or as written.
-    fn found_in(&self, stored: &Readings<'_>) -> bool {
-        let raw = self.source_words.as_ref();
-        self.words.is_in(&stored.plain)
-            || self.words.is_in(&stored.tagged)
-            || raw.is_some_and(|raw| raw.is_in(&stored.written))
+    /// The quote as one of the `stored` texts has it: as read, else as typed. The answer shows
+    /// the characters of the raw text, and the Page shows its plain text.
+    fn found_in(&self, stored: &[Readings<'_>]) -> Option<&str> {
+        let read = |stored: &Readings<'_>| {
+            self.words.is_in(&stored.plain) || self.words.is_in(&stored.tagged)
+        };
+        let typed = |stored: &Readings<'_>| {
+            let raw = self.source_words.as_ref();
+            raw.is_some_and(|raw| raw.is_in(&stored.written) || raw.is_in(&stored.plain))
+        };
+        if stored.iter().any(read) {
+            return Some(&self.text);
+        }
+        stored.iter().any(typed).then_some(&self.source)
     }
 
     fn unstored(&self) -> bool {
@@ -349,6 +371,7 @@ impl Search {
             matching_pages: None,
         };
         if let Some(found) = found {
+            check.text = found.text;
             check.source = Some(found.source);
             check.uri = Some(found.uri);
             check.page_status = Some(found.status);
@@ -1406,16 +1429,168 @@ mod tests {
         }
     }
 
+    /// The verdict on the answer's only quote, and the quote as reported.
+    fn reported(config: &VaultConfig, answer: &str) -> (Verdict, String) {
+        let mut report = verify(config, answer, &[], 2).expect("verify");
+        assert_eq!(report.quotes.len(), 1, "{answer}: {report:?}");
+        let quote = report.quotes.remove(0);
+        (quote.verdict, quote.text)
+    }
+
     #[test]
-    fn unlike_words_are_found_only_when_both_are_written_alike() {
-        // To a reader the quote says `init`, and the Page says `__init__`.
-        let page = "Run `__init__` and `a&#32;b` to delete the file.";
-        assert_eq!(verdict_on(page, "\"Run __init__ and\""), Verdict::Missing);
-        assert_eq!(verdict_on(page, "\"and `a&#32;b` to\""), Verdict::Verified);
-        assert_eq!(
-            verdict_on("```\na&#32;b\n```", "> a&#32;b"),
-            Verdict::Verified
+    fn rendered_docs_are_found_without_their_backticks_and_shown_as_typed() {
+        for (page, typed) in [
+            ("Set `__name__` to main here.", "Set __name__ to main here"),
+            (
+                "Here `*args` and `**kwargs` are passed on.",
+                "*args and **kwargs are passed on",
+            ),
+            (
+                "Use `snake_case_names` in all code.",
+                "Use snake_case_names in all code",
+            ),
+            (
+                "The sum \\_\\_a\\_\\_ is `a * b * c` in total.",
+                "sum __a__ is a * b * c in total",
+            ),
+            (
+                "The value of `2**3**2` is 512 in Python.",
+                "The value of 2**3**2 is 512 in Python.",
+            ),
+            (
+                "Write `&lt;` in the text of a page.",
+                "Write &lt; in the text of a page.",
+            ),
+            (
+                "Escape the star as `\\*` in the text.",
+                "Escape the star as \\* in the text.",
+            ),
+            (
+                "Put `<!-- prettier-ignore -->` before the table.",
+                "Put <!-- prettier-ignore --> before the table.",
+            ),
+            (
+                "```\nx = 2**3**2 is 512 here\n```",
+                "x = 2**3**2 is 512 here",
+            ),
+            ("```\na&#32;b is c\n```", "a&#32;b is c"),
+            (
+                "The port[^1] is **fixed**.\n\n[^1]: a",
+                "The port[^1] is **fixed**.",
+            ),
+        ] {
+            let (_dir, config) = vault(&[("alpha", "u", "active", page)]);
+            for answer in [
+                format!("\"{typed}\""),
+                format!("“{typed}”"),
+                format!("&quot;{typed}&quot;"),
+                format!("> {typed}\n> — Jane"),
+                format!("> {}", typed.replacen(' ', "\n>  ", 1)),
+            ] {
+                let expected = (Verdict::Verified, typed.to_string());
+                assert_eq!(reported(&config, &answer), expected, "{answer}");
+                let changed = answer
+                    .replacen(" is ", " was ", 1)
+                    .replacen("the ", "a ", 1);
+                let changed = changed
+                    .replacen("to main", "to mine", 1)
+                    .replacen("passed", "sent", 1);
+                let changed = changed.replacen("all", "no", 1);
+                assert_ne!(changed, answer);
+                assert_eq!(reported(&config, &changed).0, Verdict::Missing, "{changed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_quote_is_shown_as_the_named_page_has_it() {
+        let (code, prose) = ("Use `2**3**2` in Python.", "Use 232 in Python.");
+        let typed = "Use 2**3**2 in Python.";
+        for (first, second, shown) in [
+            (code, prose, typed),
+            (prose, code, prose),
+            ("Use 2**3**2 in Python.", code, prose),
+        ] {
+            let (_dir, config) = vault(&[
+                ("alpha", "b", "active", second),
+                ("alpha", "a", "active", first),
+                ("alpha", "0", "stale", prose),
+            ]);
+            let expected = (Verdict::Verified, shown.to_string());
+            assert_eq!(
+                reported(&config, &format!("> {typed}")),
+                expected,
+                "{first}"
+            );
+        }
+        // The same for the other verdicts; a missing quote is shown without its syntax.
+        let (_dir, config) = vault(&[("alpha", "u", "stale", code)]);
+        let expected = (Verdict::Outdated, typed.to_string());
+        assert_eq!(reported(&config, &format!("> {typed}")), expected);
+        let (_dir, config) = changed(code, "Now it is gone.");
+        let expected = (Verdict::Removed, typed.to_string());
+        assert_eq!(reported(&config, &format!("> {typed}")), expected);
+        let expected = (Verdict::Missing, "Use 232 in Perl.".to_string());
+        assert_eq!(reported(&config, "> Use 2**3**2 in Perl."), expected);
+        // One change can take away both; the text as read comes first.
+        let (_dir, config) = revised(
+            "Other text.",
+            "@@ -1,1 +1,1 @@\n-Use `2**3**2` in Python.\n+x\n@@ -9,1 +9,1 @@\n-Use 232 in Python.\n+y\n",
         );
+        let expected = (Verdict::Removed, prose.to_string());
+        assert_eq!(reported(&config, &format!("> {typed}")), expected);
+    }
+
+    /// Words in code of all sorts, quoted from the rendered Page: as Markdown, many of the
+    /// quotes say something else.
+    #[test]
+    fn code_quoted_without_its_backticks_is_found_in_no_other_form() {
+        const WORDS: [&str; 16] = [
+            "@", "__@__", "*@*", "**@", "@_@", "2**@**2", "&lt;@", "\\*@", "~~@~~", "[@](@)",
+            "![@](u)", "<!--@-->", "<@>", "</@>", "@&#32;@", "\\\\@",
+        ];
+        let mut roll = dice(57);
+        let mut as_typed = 0;
+        for id in 0..4_000 {
+            let words: Vec<String> = (0..4 + roll(5))
+                .map(|at| WORDS[roll(WORDS.len())].replace('@', &format!("w{id}x{at}")))
+                .collect();
+            let page = match roll(3) {
+                0 => format!("Say `{}` now", words.join("` `")),
+                1 => format!(
+                    "Say **`{}`** [now](u)",
+                    words.join("`** <b>`").replace("** <b>", " <b></b>")
+                ),
+                _ => format!("```sh\nSay {} now\n```", words.join("\n")),
+            };
+            let page = Readings::of(&page);
+            let found = |words: &[String]| {
+                let typed = format!("Say {} now", words.join(" "));
+                let mut shown = Vec::new();
+                for answer in [format!("\"{typed}\""), format!("> {typed}")] {
+                    let quote = extract_quotes(&answer).remove(0);
+                    let quote = Search::of(quote);
+                    shown.push(quote.found_in(from_ref(&page)).map(str::to_string));
+                }
+                assert_eq!(shown[0], shown[1], "{typed}");
+                (typed, shown.remove(0))
+            };
+            let (typed, shown) = found(&words);
+            let shown = shown.unwrap_or_else(|| panic!("{typed}"));
+            // Whatever is shown stands on the rendered Page.
+            assert_eq!(normalize(&shown), normalize(&typed));
+            as_typed += usize::from(typed.contains("__"));
+            let mut changed = words.clone();
+            let at = roll(words.len());
+            match roll(3) {
+                0 => changed[at] = changed[at].replace(&format!("w{id}x{at}"), "other"),
+                1 => changed.insert(at, "added".to_string()),
+                _ => drop(changed.remove(at)),
+            }
+            let (typed, shown) = found(&changed);
+            assert_eq!(shown, None, "{typed}");
+        }
+        assert!(as_typed > 500, "{as_typed}");
     }
 
     #[test]
@@ -2576,7 +2751,8 @@ mod tests {
             let answer: String = text.lines().map(|line| format!("> {line}\n")).collect();
             let mut quotes = extract_quotes(&answer);
             assert_eq!(quotes.len(), 1, "{answer}");
-            Search::of(quotes.remove(0)).found_in(&Readings::of(page))
+            let quote = Search::of(quotes.remove(0));
+            quote.found_in(&[Readings::of(page)]).is_some()
         };
         for id in 0..2_000 {
             let blocks: Vec<&str> = (0..2 + roll(4))
@@ -2643,7 +2819,7 @@ mod tests {
                     assert_eq!(raw, Some(normalize(&page)), "{answer}");
                     let quote = Search::of(quote);
                     if quote.words.count() > 0 {
-                        assert!(quote.found_in(&Readings::of(&page)), "{answer}");
+                        assert!(quote.found_in(&[Readings::of(&page)]).is_some(), "{answer}");
                         checked += 1;
                     }
                 }

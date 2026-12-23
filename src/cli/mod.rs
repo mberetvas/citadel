@@ -2777,6 +2777,42 @@ mod verify_cli_tests {
     }
 
     #[test]
+    fn a_quote_found_only_as_written_is_shown_as_typed() {
+        for (page, typed) in [
+            (
+                "The value of `2**3**2` is 512 in Python.",
+                "The value of 2**3**2 is 512 in Python.",
+            ),
+            (
+                "Write `&lt;` in the text of a page.",
+                "Write &lt; in the text of a page.",
+            ),
+            (
+                "Escape the star as `\\*` in the text.",
+                "Escape the star as \\* in the text.",
+            ),
+            (
+                "Put `<!-- prettier-ignore -->` before the table.",
+                "Put <!-- prettier-ignore --> before the table.",
+            ),
+        ] {
+            let vault = tempdir().expect("tempdir");
+            seed(&vault, "https://docs.example.com/a", page);
+            for answer in [format!("> {typed}"), format!("\"{typed}\"")] {
+                let (out, result) = verify(&vault, answer.as_bytes(), &[]);
+                result.expect("verified");
+                let shown = crate::cli::escape::format_terminal_escaped(typed);
+                let line = format!("verified  \"{shown}\"  docs https://docs.example.com/a (");
+                assert!(out.starts_with(&line), "{out}");
+                let (out, _) = verify(&vault, answer.as_bytes(), &["--json"]);
+                let value: Value = serde_json::from_str(&out).expect("json");
+                assert_eq!(value["quotes"][0]["verdict"], "verified");
+                assert_eq!(value["quotes"][0]["text"], typed);
+            }
+        }
+    }
+
+    #[test]
     fn terminal_control_characters_are_escaped() {
         let vault = tempdir().expect("tempdir");
         seed(
