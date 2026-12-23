@@ -373,9 +373,9 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// What to look for: the quote's words, in the parts its elisions leave. Dots that white
-/// space or brackets set apart, or that start or end a word, are an elision; inside a word
-/// (`wait...then`) they belong to it.
+/// What to look for: the quote's words, in the parts its elisions leave. Three dots, in
+/// square brackets or not, are an elision where they stand alone or start or end a word;
+/// inside a word (`wait...then`) they belong to it.
 struct Wanted {
     parts: Vec<Vec<String>>,
 }
@@ -383,19 +383,22 @@ struct Wanted {
 impl Wanted {
     fn of(quote: &str) -> Self {
         let mut parts = vec![Vec::new()];
-        for word in words(&quote.replace('…', "...").replace("[...]", " ... ")) {
+        for word in words(quote) {
             if word.contains("...") && word.trim_matches(is_punctuation).is_empty() {
                 parts.push(Vec::new());
                 continue;
             }
-            if word.starts_with("...") {
+            let rest = word.strip_prefix("[...]").unwrap_or(&word);
+            let rest = rest.trim_start_matches("...");
+            if rest.len() < word.len() {
                 parts.push(Vec::new());
             }
-            let ends = word.ends_with("...");
+            let kept = rest.strip_suffix("[...]").unwrap_or(rest);
+            let kept = kept.trim_end_matches("...");
             if let Some(part) = parts.last_mut() {
-                part.push(word);
+                part.push(kept.to_string());
             }
-            if ends {
+            if kept.len() < rest.len() {
                 parts.push(Vec::new());
             }
         }
@@ -497,16 +500,18 @@ fn is_punctuation(c: char) -> bool {
     )
 }
 
-/// `word` without the punctuation before it; the point of `.5` belongs to the number.
-fn trim_front(word: &str) -> &str {
-    let mut chars = word.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        let decimal_point = c == '.' && chars.peek().is_some_and(|(_, next)| next.is_ascii_digit());
-        if decimal_point || !is_punctuation(c) {
-            return &word[at..];
+/// `word` without the punctuation before it; the point of `.5` belongs to the number, the
+/// three of `...5` do not.
+fn trim_front(mut word: &str) -> &str {
+    loop {
+        word = word.trim_start_matches("...");
+        let mut chars = word.chars();
+        match chars.next() {
+            Some('.') if chars.next().is_some_and(|c| c.is_ascii_digit()) => return word,
+            Some(c) if is_punctuation(c) => word = &word[c.len_utf8()..],
+            _ => return word,
         }
     }
-    ""
 }
 
 /// `word` without the punctuation at the outer ends it has in the quote.
@@ -1646,5 +1651,75 @@ mod tests {
             found += usize::from(expected);
         }
         assert!((300..2_700).contains(&found), "{found}");
+    }
+
+    /// The cases (a Page, a quote, whether the Page says it) that `verify` gets wrong.
+    fn misjudged<'a>(cases: &[(&'a str, &'a str, bool)]) -> Vec<(&'a str, &'a str, Verdict)> {
+        let mut wrong = Vec::new();
+        for &(page, quote, there) in cases {
+            let (_dir, config) = vault(&[("alpha", "u", "active", page)]);
+            let report = verify(&config, &format!("> {quote}"), &[], 2).expect("verify");
+            let verdict = report.quotes[0].verdict;
+            if (verdict == Verdict::Verified) != there {
+                wrong.push((page, quote, verdict));
+            }
+        }
+        wrong
+    }
+
+    #[test]
+    fn an_elision_before_a_number_is_not_a_decimal_point() {
+        let wrong = misjudged(&[
+            (
+                "It takes 5 seconds to start up",
+                "\u{2026}5 seconds to start up",
+                true,
+            ),
+            (
+                "It takes .5 seconds to start up",
+                "\u{2026}5 seconds to start up",
+                false,
+            ),
+            (
+                "It takes .5 seconds to start up",
+                "\u{2026}.5 seconds to start up",
+                true,
+            ),
+            (
+                "It takes 5 seconds to start up",
+                "\u{2026}.5 seconds to start up",
+                false,
+            ),
+            (
+                "The port is ...4317 for all users",
+                "The port is ...4317 for all users",
+                true,
+            ),
+            (
+                "The port is ...4317 for all users",
+                "4317 for all users",
+                true,
+            ),
+            (
+                "The port is ...4317 for all users",
+                ".4317 for all users",
+                false,
+            ),
+        ]);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn bracketed_dots_inside_a_word_belong_to_it() {
+        let page = "Then a[...].copy() returns a new array. Slices with a[...] are views of it.";
+        let wrong = misjudged(&[
+            (page, "Then a[...].copy() returns a new array.", true),
+            (page, "Then a[\u{2026}].copy() returns a new array.", true),
+            (page, "Slices with a[...] are views", true),
+            (page, "Then a[...] returns a new array", false),
+            (page, "Then a.copy() returns a new array.", false),
+            (page, "returns a new [...]are views of it", true),
+        ]);
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
