@@ -1402,7 +1402,12 @@ mod tests {
     #[test]
     fn a_source_that_lost_words_is_not_compared() {
         // The answer's source is one word, its text four; the Page holds that word in code.
-        let (_dir, config) = vault(&[("alpha", "u", "active", "`one&#32;two&#32;three&#32;four`")]);
+        let (_dir, config) = vault(&[(
+            "alpha",
+            "u",
+            "active",
+            "```\none&#32;two&#32;three&#32;four\n```",
+        )]);
         let report = check(&config, "\"one&#32;two&#32;three&#32;four\"");
         assert_eq!(report.summary.missing, 1, "{report:?}");
     }
