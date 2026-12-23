@@ -43,7 +43,7 @@ use sync::Target;
 pub use sync::{RunningSync, SyncHandle};
 
 const DEFAULT_REFRESH_INTERVAL_SECS: i64 = 86_400;
-const MAX_ALLOWED_PAGES: u32 = 5_000;
+pub(crate) const MAX_ALLOWED_PAGES: u32 = 5_000;
 const MAX_ALLOWED_DEPTH: u32 = 20;
 
 /// The one interface for changing Sources.

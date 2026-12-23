@@ -1316,7 +1316,7 @@ fn write_size_breakdown<W: Write>(out: &mut W, detail: &SourceDetail) -> std::io
     Ok(())
 }
 
-/// The vault total line: the Sources' sum next to the database file size.
+/// The text of `citadel gaps`.
 fn write_gaps<W: Write>(out: &mut W, report: &GapReport) -> std::io::Result<()> {
     if report.sources.is_empty() {
         return writeln!(out, "No web Sources to check.");
@@ -1327,8 +1327,10 @@ fn write_gaps<W: Write>(out: &mut W, report: &GapReport) -> std::io::Result<()> 
         }
         writeln!(
             out,
-            "{}: {} pages stored (max_pages {})",
-            source.name, source.pages, source.max_pages
+            "{}: {} stored (max_pages {})",
+            source.name,
+            counted(usize::try_from(source.pages).unwrap_or(usize::MAX), "page"),
+            source.max_pages
         )?;
         if let Some(error) = &source.error {
             writeln!(out, "  error: {}", format_terminal_escaped(error))?;
@@ -1337,8 +1339,8 @@ fn write_gaps<W: Write>(out: &mut W, report: &GapReport) -> std::io::Result<()> 
         if !source.missed.is_empty() {
             writeln!(
                 out,
-                "  missed ({} URLs; linking pages, URL):",
-                source.totals.missed
+                "  missed ({}; linking pages, URL):",
+                counted(source.totals.missed, "URL")
             )?;
             for gap in &source.missed {
                 writeln!(
@@ -1412,6 +1414,7 @@ fn counted(n: usize, noun: &str) -> String {
     format!("{n} {noun}{plural}")
 }
 
+/// The vault total line: the Sources' sum next to the database file size.
 fn write_totals_line<W: Write>(out: &mut W, totals: &ingest::VaultTotals) -> std::io::Result<()> {
     writeln!(
         out,
@@ -1873,7 +1876,7 @@ mod tests {
         let before = std::fs::read(vault.path().join("vault.db")).expect("db bytes");
         let text = run_args(vault.path(), &["gaps", "--limit", "1"]).expect("gaps");
         for needle in [
-            "docs: 1 pages stored (max_pages 100)",
+            "docs: 1 page stored (max_pages 100)",
             "missed (2 URLs;",
             "https://ex.com/docs/b",
             "and 1 more (raise --limit)",
@@ -1882,7 +1885,7 @@ mod tests {
             "external (1 URL):",
             "gh.io",
             "hint: Run `citadel sync docs`",
-            "quiet: 1 pages stored",
+            "quiet: 1 page stored",
             "no gaps",
         ] {
             assert!(text.contains(needle), "{needle}: {text}");
@@ -1926,6 +1929,7 @@ mod tests {
         let text = parse(&["citadel", "gaps"]).expect("parse");
         assert!(checks_for_update(&text));
         assert!(parse(&["citadel", "gaps", "--limit", "0"]).is_err());
+        assert!(matches!(text, Commands::Gaps { limit: 10, .. }));
     }
 
     #[test]
@@ -1958,6 +1962,77 @@ mod tests {
             "{text:?}"
         );
         assert!(!text.contains("no gaps"), "{text}");
+    }
+
+    /// One Source's report with one entry per list, out of `n` of each.
+    fn gap_report(name: &str, n: usize) -> GapReport {
+        use crate::ingest::web::gaps::{GapTotals, HostGap, MissedUrl, PrefixGap, SourceGaps};
+        GapReport {
+            sources: vec![SourceGaps {
+                name: "docs".into(),
+                pages: 2,
+                max_pages: 5,
+                error: None,
+                missed: vec![MissedUrl {
+                    url: format!("https://ex.com/{name}"),
+                    linked_from: 1,
+                }],
+                out_of_scope: vec![PrefixGap {
+                    prefix: format!("/{name}/"),
+                    urls: 1,
+                    linked_from: 2,
+                }],
+                external: vec![HostGap {
+                    host: format!("{name}.io"),
+                    urls: 2,
+                    linked_from: 1,
+                }],
+                totals: GapTotals {
+                    missed: n,
+                    out_of_scope: n,
+                    external: n,
+                },
+                hint: None,
+                out_of_scope_groups: n,
+                external_groups: n,
+            }],
+        }
+    }
+
+    fn gap_text(report: &GapReport) -> String {
+        let mut out = Vec::new();
+        write_gaps(&mut out, report).expect("write");
+        String::from_utf8(out).expect("utf8")
+    }
+
+    #[test]
+    fn gaps_says_what_each_list_leaves_out_and_counts_in_the_singular() {
+        assert_eq!(
+            gap_text(&gap_report("a", 4)),
+            "docs: 2 pages stored (max_pages 5)\n\
+             \x20 missed (4 URLs; linking pages, URL):\n\
+             \x20      1  https://ex.com/a\n\
+             \x20   ... and 3 more (raise --limit)\n\
+             \x20 out of scope (4 URLs):\n\
+             \x20   /a/  1 URL, linked from 2 pages\n\
+             \x20   ... and 3 more (raise --limit)\n\
+             \x20 external (4 URLs):\n\
+             \x20   a.io  2 URLs, linked from 1 page\n\
+             \x20   ... and 3 more (raise --limit)\n"
+        );
+        let one = gap_text(&gap_report("a", 1));
+        assert!(one.contains("missed (1 URL;"), "{one}");
+        assert!(!one.contains("more"), "{one}");
+    }
+
+    #[test]
+    fn gaps_escapes_every_url_prefix_and_host() {
+        let text = gap_text(&gap_report("x\u{1b}\u{202e}", 1));
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert_eq!(text.matches("x\\x1b\\u{202E}").count(), 3, "{text}");
     }
 
     #[test]

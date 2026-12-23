@@ -425,6 +425,12 @@ impl WebScope {
         self.deny_set.matches(url.as_str()).matched(0)
     }
 
+    /// Whether an exclude pattern matches `url`.
+    fn is_excluded(&self, url: &Url) -> bool {
+        // Every rule of the deny set after the asset rule is an exclude.
+        self.deny_set.matches(url.as_str()).iter().any(|i| i > 0)
+    }
+
     fn should_crawl(&self, url: &Url) -> bool {
         self.same_authority(url)
             && self.crawl_allow_set.is_match(url.as_str())

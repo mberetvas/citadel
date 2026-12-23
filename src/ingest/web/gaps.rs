@@ -10,7 +10,9 @@ use url::Url;
 use super::{web_origin_and_scope, WebScope};
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
+use crate::ingest::normalize::split_yaml_frontmatter;
 use crate::ingest::{all_sources, find_source_by_name, read_vault, SourceKind, SourceRecord};
+use crate::sources::MAX_ALLOWED_PAGES;
 
 /// The host an older version of the converter resolved relative links against.
 const PLACEHOLDER_HOST: &str = "example.net";
@@ -21,11 +23,11 @@ fn page_links(page_uri: &str, markdown: &str) -> Vec<Url> {
     let Ok(page) = Url::parse(page_uri) else {
         return Vec::new();
     };
-    // Frontmatter is metadata, not page text.
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    Parser::new_ext(markdown, options)
+    // Only a block at the very start is frontmatter: pulldown-cmark's own metadata option
+    // takes any pair of `---` lines, and the links between them with it.
+    let body = split_yaml_frontmatter(markdown).map_or(markdown, |fm| &markdown[fm.body_start..]);
+    let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
+    Parser::new_ext(body, options)
         .filter_map(|event| match event {
             Event::Start(Tag::Link {
                 link_type,
@@ -38,25 +40,69 @@ fn page_links(page_uri: &str, markdown: &str) -> Vec<Url> {
         .filter(|url| url.host_str() != Some(PLACEHOLDER_HOST) || page.host_str() == url.host_str())
         .map(|mut url| {
             url.set_fragment(None);
+            // Credentials name no other Page, and have no place in the output. An http(s)
+            // URL has a host, so clearing them cannot fail.
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
             url
         })
         .collect()
 }
 
-/// The key under which URLs count as one Page: `http` as `https`, without a fragment, a
-/// trailing slash, an `index` segment or the `.md` of a Markdown twin.
+/// The key under which URLs count as one Page: `http` as `https`, without a fragment or an
+/// empty query, with the path of [`page_path`].
 fn coverage_key(url: &Url) -> String {
-    let path = url.path().trim_end_matches('/');
-    let path = path.strip_suffix(".md").unwrap_or(path);
-    let path = ["/index.html", "/index.htm", "/index"]
-        .iter()
-        .find_map(|suffix| path.strip_suffix(suffix))
-        .unwrap_or(path);
+    let path = page_path(url);
     let host = url.host_str().unwrap_or_default();
     // `port` is `None` for the scheme's default, so 80 and 443 read alike.
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let query = url
+        .query()
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("?{}", normalize_escapes(q)))
+        .unwrap_or_default();
     format!("{host}{port}{path}{query}")
+}
+
+/// `url`'s path as one Page is named: without a trailing slash, an `index` segment or the
+/// `.md` of a Markdown twin, and with its percent-escapes normalized.
+fn page_path(url: &Url) -> String {
+    let path = normalize_escapes(url.path());
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".md").unwrap_or(path);
+    ["/index.html", "/index.htm", "/index"]
+        .iter()
+        .find_map(|suffix| path.strip_suffix(suffix))
+        .unwrap_or(path)
+        .to_string()
+}
+
+/// `text` with the hex digits of its percent-escapes in upper case and the escapes of
+/// unreserved characters (RFC 3986) decoded: two spellings of one URL.
+fn normalize_escapes(text: &str) -> String {
+    let mut pieces = text.split('%');
+    let mut out = pieces.next().unwrap_or_default().to_string();
+    for piece in pieces {
+        let byte = piece
+            .get(..2)
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match byte {
+            Some(byte) if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) => {
+                out.push(char::from(byte));
+                out.push_str(&piece[2..]);
+            }
+            Some(byte) => {
+                out.push_str(&format!("%{byte:02X}"));
+                out.push_str(&piece[2..]);
+            }
+            None => {
+                out.push('%');
+                out.push_str(piece);
+            }
+        }
+    }
+    out
 }
 
 /// Why a linked URL has no Page.
@@ -242,12 +288,10 @@ fn group(gaps: &[&Gap], name: impl Fn(&Url) -> String) -> Vec<Group> {
 
 /// The first path segment below the host, as `/api/`.
 fn first_segment(url: &Url) -> String {
-    let path = url.path().trim_end_matches('/');
-    let path = ["/index.html", "/index.htm", "/index"]
-        .iter()
-        .find_map(|suffix| path.strip_suffix(suffix))
-        .unwrap_or(path);
-    match path.split('/').find(|segment| !segment.is_empty()) {
+    match page_path(url)
+        .split('/')
+        .find(|segment| !segment.is_empty())
+    {
         Some(segment) => format!("/{segment}/"),
         None => "/".to_string(),
     }
@@ -262,7 +306,13 @@ fn host_label(url: &Url) -> String {
 }
 
 /// One Source's gaps, each list cut to `limit`.
-fn source_gaps(source: &SourceRecord, pages: u64, tally: Tally, limit: usize) -> SourceGaps {
+fn source_gaps(
+    source: &SourceRecord,
+    scope: &WebScope,
+    pages: u64,
+    tally: Tally,
+    limit: usize,
+) -> SourceGaps {
     let gaps: Vec<&Gap> = tally.0.values().collect();
     let of_kind = |kind| -> Vec<&Gap> { gaps.iter().copied().filter(|g| g.kind == kind).collect() };
     let missed_gaps = of_kind(GapKind::Missed);
@@ -290,8 +340,15 @@ fn source_gaps(source: &SourceRecord, pages: u64, tally: Tally, limit: usize) ->
     let prefixes = group(&outside, first_segment);
     let hosts = group(&external, host_label);
 
+    let top_is_excluded = prefixes.first().is_some_and(|top| {
+        outside
+            .iter()
+            .filter(|gap| first_segment(&gap.url) == top.name)
+            .all(|gap| scope.is_excluded(&gap.url))
+    });
+
     SourceGaps {
-        hint: hint(source, pages, &totals),
+        hint: hint(source, pages, &totals, top_is_excluded),
         out_of_scope_groups: prefixes.len(),
         external_groups: hosts.len(),
         missed,
@@ -336,30 +393,58 @@ fn unchecked(source: &SourceRecord, pages: u64) -> SourceGaps {
 }
 
 /// What the person could change. The only vault text in it is the Source's name, a slug.
-fn hint(source: &SourceRecord, pages: u64, totals: &GapTotals) -> Option<String> {
+fn hint(
+    source: &SourceRecord,
+    pages: u64,
+    totals: &GapTotals,
+    top_is_excluded: bool,
+) -> Option<String> {
     let mut hints = Vec::new();
     let name = &source.name;
+    // A name may start with `-`, which the CLI reads as a name only after `--`.
+    let dashed = name.starts_with('-');
+    let separator = if dashed { "-- " } else { "" };
     if totals.missed > 0 {
-        if pages >= u64::from(source.max_pages) {
-            let budget = (pages + totals.missed as u64).div_ceil(100) * 100;
+        if pages < u64::from(source.max_pages) {
             hints.push(format!(
-                "The page budget is used up: `citadel edit {name} --max-pages {budget} --sync`."
+                "Run `citadel sync {separator}{name}`; its max depth or robots.txt may keep these pages out."
             ));
+        } else if source.max_pages >= MAX_ALLOWED_PAGES {
+            hints.push(
+                "The page budget is used up and already at its maximum: narrow this Source \
+                 or split it into several."
+                    .to_string(),
+            );
         } else {
+            let budget = (pages + totals.missed as u64)
+                .div_ceil(100)
+                .saturating_mul(100)
+                .min(u64::from(MAX_ALLOWED_PAGES));
+            let settings = format!("--max-pages {budget} --sync");
+            let arguments = if dashed {
+                format!("{settings} -- {name}")
+            } else {
+                format!("{name} {settings}")
+            };
             hints.push(format!(
-                "Run `citadel sync {name}`; its max depth or robots.txt may keep these pages out."
+                "The page budget is used up: `citadel edit {arguments}`."
             ));
         }
     }
     if totals.out_of_scope > 0 && source.include_patterns.is_empty() {
-        let excluded = if source.exclude_patterns.is_empty() {
-            ""
+        if top_is_excluded {
+            hints.push("An --exclude pattern keeps the top out-of-scope group out.".to_string());
         } else {
-            " (an --exclude pattern still applies)"
-        };
-        hints.push(format!(
-            "A new Source or --include patterns would cover the top out-of-scope group{excluded}."
-        ));
+            let excluded = if source.exclude_patterns.is_empty() {
+                ""
+            } else {
+                " (an --exclude pattern still applies)"
+            };
+            hints.push(format!(
+                "A new Source or --include patterns would cover the top out-of-scope \
+                 group{excluded}."
+            ));
+        }
     }
     (!hints.is_empty()).then(|| hints.join(" "))
 }
@@ -376,7 +461,7 @@ pub fn coverage_gaps(config: &VaultConfig, name: Option<&str>, limit: usize) -> 
     if sources.is_empty() {
         return Ok(GapReport::default());
     }
-    let stored = stored_keys(config)?;
+    let stored = stored_keys(config, URI_BATCH)?;
     let sources = sources
         .iter()
         .map(|source| check_source(config, source, &stored, limit))
@@ -400,7 +485,7 @@ fn web_sources(config: &VaultConfig, name: Option<&str>) -> Result<Vec<SourceRec
 }
 
 /// The coverage key of every Page of the vault, whatever its Source and status.
-fn stored_keys(config: &VaultConfig) -> Result<HashSet<String>> {
+fn stored_keys(config: &VaultConfig, batch_size: u32) -> Result<HashSet<String>> {
     let mut keys = HashSet::new();
     let mut after = 0;
     loop {
@@ -411,7 +496,7 @@ fn stored_keys(config: &VaultConfig) -> Result<HashSet<String>> {
                 let mut stmt =
                     conn.prepare("SELECT id, uri FROM pages WHERE id > ?1 ORDER BY id LIMIT ?2")?;
                 let rows = stmt
-                    .query_map((after, URI_BATCH), |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .query_map((after, batch_size), |row| Ok((row.get(0)?, row.get(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             },
@@ -446,11 +531,9 @@ fn active_pages_after(
         config,
         || Ok(Vec::new()),
         |conn| {
-            // `+` keeps SQLite on the rowid order: through the Source index it would sort
-            // the content of every remaining Page for each batch.
             let mut stmt = conn.prepare(
                 "SELECT id, uri, content_md FROM pages
-                 WHERE id > ?1 AND +source_id = ?2 AND +status = 'active'
+                 WHERE id > ?1 AND source_id = ?2 AND status = 'active'
                  ORDER BY id LIMIT ?3",
             )?;
             let rows = stmt
@@ -512,7 +595,7 @@ fn check_source(
             tally.add_page(&scope, stored, page.id, links);
         }
     }
-    Ok(source_gaps(source, pages, tally, limit))
+    Ok(source_gaps(source, &scope, pages, tally, limit))
 }
 
 #[cfg(test)]
@@ -679,7 +762,7 @@ mod tests {
             let links = page_links("https://ex.com/docs/p", md);
             tally.add_page(&scope, &stored, *id, links);
         }
-        source_gaps(source, stored_pages, tally, limit)
+        source_gaps(source, &scope, stored_pages, tally, limit)
     }
 
     #[test]
@@ -869,5 +952,180 @@ mod tests {
         let report = coverage_gaps(&config, None, 10).expect("gaps");
         assert!(report.sources.is_empty());
         assert!(!config.db_path().exists());
+    }
+
+    #[test]
+    fn only_frontmatter_at_the_start_hides_links() {
+        let md = "Intro\n\n---\nSee [a](a) and [b](b)\n\n---\n\nAfter [z](z)";
+        assert_eq!(
+            links("https://ex.com/", md),
+            ["https://ex.com/a", "https://ex.com/b", "https://ex.com/z"]
+        );
+        let start = "---\ntitle: T\nsee: <https://x.io/front>\n---\n[a](a)\n";
+        assert_eq!(links("https://ex.com/", start), ["https://ex.com/a"]);
+    }
+
+    #[test]
+    fn userinfo_is_dropped_from_links() {
+        assert_eq!(
+            links("https://ex.com/", "[a](https://u:pw@ex.com/a)"),
+            ["https://ex.com/a"]
+        );
+    }
+
+    #[test]
+    fn percent_escapes_and_an_empty_query_do_not_make_another_page() {
+        assert_eq!(key("https://ex.com/caf%c3%a9"), key("https://ex.com/café"));
+        assert_eq!(key("https://ex.com/%7Eme/%61"), key("https://ex.com/~me/a"));
+        assert_eq!(key("https://ex.com/a?"), key("https://ex.com/a"));
+        // An escaped reserved character is not the character itself.
+        assert_ne!(key("https://ex.com/a%2Fb"), key("https://ex.com/a/b"));
+        assert_ne!(key("https://ex.com/a%3Fb"), key("https://ex.com/a?b"));
+        // A lone or cut-off `%` stays as it is.
+        assert_eq!(key("https://ex.com/100%"), "ex.com/100%");
+        assert_eq!(key("https://ex.com/%zz%4"), "ex.com/%zz%4");
+    }
+
+    #[test]
+    fn prefixes_follow_the_same_path_rules_as_the_comparison() {
+        let gaps = report(
+            &web_source(500, &[], &[]),
+            &[],
+            1,
+            &[(1, "[1](/api.md) [2](/api/x) [3](/index.md)")],
+            10,
+        );
+        let prefixes: Vec<(&str, usize)> = gaps
+            .out_of_scope
+            .iter()
+            .map(|g| (g.prefix.as_str(), g.urls))
+            .collect();
+        assert_eq!(prefixes, [("/", 1), ("/api/", 2)]);
+    }
+
+    /// The commands a hint quotes must parse, with a budget `edit` accepts.
+    fn assert_hint_commands_parse(hint: &str) {
+        use clap::Parser as _;
+        for command in hint.split('`').skip(1).step_by(2) {
+            let parsed = crate::cli::Cli::try_parse_from(command.split_whitespace());
+            assert!(parsed.is_ok(), "{command}: {parsed:?}");
+            if let Some(n) = command
+                .split_whitespace()
+                .skip_while(|word| *word != "--max-pages")
+                .nth(1)
+            {
+                let n: u32 = n.parse().expect("number");
+                assert!(n <= MAX_ALLOWED_PAGES, "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_budget_hint_stays_within_what_edit_accepts() {
+        let md: &[(i64, &str)] = &[(1, "[a](a) [b](b)")];
+        let near = report(&web_source(4999, &[], &[]), &[], 4999, md, 10);
+        let hint = near.hint.expect("hint");
+        assert!(hint.contains("--max-pages 5000 --sync"), "{hint}");
+        assert_hint_commands_parse(&hint);
+
+        let full = report(&web_source(5000, &[], &[]), &[], 5000, md, 10);
+        let hint = full.hint.expect("hint");
+        assert!(!hint.contains('`'), "no command: {hint}");
+        assert!(hint.contains("maximum"), "{hint}");
+        assert!(hint.contains("narrow") && hint.contains("split"), "{hint}");
+    }
+
+    #[test]
+    fn hint_commands_parse_even_for_a_name_that_starts_with_a_dash() {
+        let md: &[(i64, &str)] = &[(1, "[a](a)")];
+        for name in ["docs", "-docs"] {
+            for max_pages in [1, 500] {
+                let mut source = web_source(max_pages, &[], &[]);
+                source.name = name.to_string();
+                let hint = report(&source, &[], 1, md, 10).hint.expect("hint");
+                assert!(hint.contains('`'), "{hint}");
+                assert_hint_commands_parse(&hint);
+            }
+        }
+    }
+
+    #[test]
+    fn the_include_remark_says_when_an_exclude_keeps_the_group_out() {
+        let excluding = web_source(500, &[], &["private"]);
+        let only = report(&excluding, &[], 1, &[(1, "[a](private/a)")], 10);
+        let hint = only.hint.expect("hint");
+        assert!(!hint.contains("--include"), "{hint}");
+        assert!(hint.contains("--exclude pattern keeps"), "{hint}");
+
+        let partly = report(
+            &excluding,
+            &[],
+            1,
+            &[(1, "[a](private/a) [b](/api/b)"), (2, "[b](/api/b)")],
+            10,
+        );
+        let hint = partly.hint.expect("hint");
+        assert!(hint.contains("--include patterns would cover"), "{hint}");
+        assert!(
+            hint.contains("(an --exclude pattern still applies)"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn groups_linked_from_equally_often_sort_by_name() {
+        let md = "[1](/d/1) [2](/b/1) [3](/c/1) [4](/a/1) [5](https://z.io/) [6](https://m.io/)                   [7](https://y.io/) [8](https://n.io/)";
+        let gaps = report(&web_source(500, &[], &[]), &[], 1, &[(1, md)], 10);
+        let prefixes: Vec<&str> = gaps
+            .out_of_scope
+            .iter()
+            .map(|g| g.prefix.as_str())
+            .collect();
+        assert_eq!(prefixes, ["/a/", "/b/", "/c/", "/d/"]);
+        let hosts: Vec<&str> = gaps.external.iter().map(|g| g.host.as_str()).collect();
+        assert_eq!(hosts, ["m.io", "n.io", "y.io", "z.io"]);
+        let cut = report(&web_source(500, &[], &[]), &[], 1, &[(1, md)], 1);
+        assert_eq!((cut.out_of_scope.len(), cut.external.len()), (1, 1));
+        assert_eq!((cut.out_of_scope_groups, cut.external_groups), (4, 4));
+    }
+
+    #[test]
+    fn one_page_shows_the_spelling_a_sync_would_store_then_the_shortest() {
+        let plain = web_source(500, &[], &[]);
+        for md in ["[1](b/) [2](b) [3](b.md)", "[1](b.md) [2](b) [3](b/)"] {
+            let gaps = report(&plain, &[], 1, &[(1, md)], 10);
+            assert_eq!(gaps.missed[0].url, "https://ex.com/docs/b", "{md}");
+        }
+        // The shorter spelling is excluded, so the longer one a Sync stores wins.
+        let excluding = web_source(500, &[], &["docs/b"]);
+        let gaps = report(&excluding, &[], 1, &[(1, "[1](b) [2](b.md)")], 10);
+        assert_eq!(gaps.totals.out_of_scope, 0);
+        assert_eq!(gaps.missed[0].url, "https://ex.com/docs/b.md");
+    }
+
+    #[test]
+    fn an_explicit_port_is_the_same_under_http_and_https() {
+        let mut source = web_source(500, &[], &[]);
+        source.origin = "http://ex.com:8080/docs".to_string();
+        assert_eq!(
+            kind_of(&source, "https://ex.com:8080/docs/a"),
+            Some(GapKind::Missed)
+        );
+        assert_eq!(
+            kind_of(&source, "https://ex.com/docs/a"),
+            Some(GapKind::External)
+        );
+        assert_eq!(
+            kind_of(&source, "http://ex.com:443/docs/a"),
+            Some(GapKind::External)
+        );
+    }
+
+    #[test]
+    fn every_stored_page_covers_whatever_the_batch_it_is_read_in() {
+        let (_dir, config, _conn) = seeded_vault();
+        let all = stored_keys(&config, URI_BATCH).expect("keys");
+        assert_eq!(all.len(), 4, "the local Page has no URL");
+        assert_eq!(stored_keys(&config, 1).expect("keys"), all);
     }
 }
