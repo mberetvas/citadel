@@ -145,8 +145,16 @@ pub fn parse(text: &str) -> std::result::Result<ParsedPack, String> {
     }
     let (json, rest) = rest.split_once('\n').ok_or_else(not_a_pack)?;
     let body = rest.strip_prefix("-->\n").ok_or_else(not_a_pack)?;
-    let manifest: Manifest =
-        serde_json::from_str(json).map_err(|e| format!("invalid pack manifest: {e}"))?;
+    let manifest: Manifest = serde_json::from_str(json).map_err(|e| {
+        // serde counts lines within the JSON, which is line 2 of the file.
+        let why = e.to_string();
+        let place = format!(" at line {} column {}", e.line(), e.column());
+        format!(
+            "invalid pack manifest on line 2, column {}: {}",
+            e.column(),
+            why.strip_suffix(&place).unwrap_or(&why)
+        )
+    })?;
     if manifest.sections.is_empty() {
         return Err("invalid pack manifest: it lists no Section".to_string());
     }
@@ -192,6 +200,17 @@ mod tests {
             }
         }
         blocks
+    }
+
+    #[test]
+    fn a_bad_manifest_value_is_placed_on_its_line_of_the_file() {
+        let why =
+            parse("<!-- citadel-pack v1\n{\"terms\":\"a\",\"sources\":[],\"max_words\":-1}\n-->\n")
+                .expect_err("negative budget");
+        assert_eq!(
+            why,
+            "invalid pack manifest on line 2, column 40: invalid value: integer `-1`, expected u64"
+        );
     }
 
     #[test]
