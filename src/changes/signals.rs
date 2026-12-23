@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Options, Parser, Tag as MdTag, TagEnd};
+use pulldown_cmark::{Event, Parser, Tag as MdTag, TagEnd};
 use serde::Serialize;
 use similar::{capture_diff_slices, Algorithm, ChangeTag};
 
@@ -13,6 +13,7 @@ use crate::ingest::normalize::{
     append_heading_text, split_yaml_frontmatter, DIFF_TRUNCATION_SUFFIX,
 };
 use crate::ingest::persist::DIFF_OMITTED;
+use crate::ingest::safety::PARSER_OPTIONS;
 
 const DEPRECATION_PHRASES: [&str; 14] = [
     "deprecated",
@@ -377,13 +378,11 @@ impl Document {
             line.push_str(raw);
         }
 
-        // Without it a footnote's text reads as a link definition's address.
-        let options = Options::ENABLE_FOOTNOTES;
         let mut heading: Option<String> = None;
         let mut block: Option<String> = None;
         // An HTML block and its first line: a tag or comment may span its lines.
         let mut html: Option<(usize, String)> = None;
-        for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
+        for (event, range) in Parser::new_ext(body, PARSER_OPTIONS).into_offset_iter() {
             let range = range.start + body_start..range.end + body_start;
             let line = newlines.partition_point(|&newline| newline < range.start);
             match &event {
@@ -402,6 +401,8 @@ impl Document {
                         collect_names(&text, false, &mut doc.block_names);
                     }
                 }
+                // Cells are separate words, and no phrase runs from one into the next.
+                Event::End(TagEnd::TableCell) => doc.add_plain(line, " | "),
                 Event::Start(MdTag::Emphasis) => doc.mark(range, 1),
                 Event::Start(MdTag::Strong) => doc.mark(range, 2),
                 Event::Code(text) => {
@@ -695,11 +696,22 @@ fn automaton(candidates: &[String]) -> Vec<State> {
                 step(&states, states[at].fail as usize, states[next].byte)
             };
             states[next].fail = fail as u32;
-            states[next].shorter = if states[fail].ends == NONE {
-                states[fail].shorter
+            // A shorter candidate that starts inside a word of this state's text does so
+            // wherever this state is reached: leave it out.
+            let (low, _, depth) = under[next];
+            let mut shorter = if states[fail].ends == NONE {
+                states[fail].shorter as usize
             } else {
-                fail as u32
+                fail
             };
+            while shorter != 0 {
+                let length = candidates[states[shorter].ends as usize].len();
+                if may_start(&candidates[low][..depth - length]) {
+                    break;
+                }
+                shorter = states[shorter].shorter as usize;
+            }
+            states[next].shorter = shorter as u32;
         }
     }
     states
@@ -724,10 +736,27 @@ fn step(states: &[State], mut at: usize, byte: u8) -> usize {
     }
 }
 
-/// The candidates `text` does not name. One pass over the text, whatever their number.
+/// The first state from `at` down the `shorter` chain whose candidate is still unnamed,
+/// or 0. The chain is shortened on the way, so a named candidate is passed over once.
+fn unsettled(states: &mut [State], named: &[bool], mut at: usize) -> usize {
+    let mut end = at;
+    while end != 0 && named[states[end].ends as usize] {
+        end = states[end].shorter as usize;
+    }
+    while at != end {
+        let next = states[at].shorter as usize;
+        states[at].shorter = end as u32;
+        at = next;
+    }
+    end
+}
+
+/// The candidates `text` does not name, in one pass over it. A candidate found once is not
+/// looked at again, and one that starts inside a word within a longer match is no part of
+/// that match's chain, so a place costs what is newly found there plus at most two checks.
 fn unnamed(candidates: BTreeSet<String>, text: &str) -> BTreeSet<String> {
     let candidates: Vec<String> = candidates.into_iter().collect();
-    let states = automaton(&candidates);
+    let mut states = automaton(&candidates);
     let mut named = vec![false; candidates.len()];
     let mut at = 0;
     for (i, byte) in text.bytes().enumerate() {
@@ -737,14 +766,21 @@ fn unnamed(candidates: BTreeSet<String>, text: &str) -> BTreeSet<String> {
         if !text.is_char_boundary(end) || !may_end(&text[end..]) {
             continue;
         }
-        let mut hit = at;
-        while hit != 0 {
-            let index = states[hit].ends;
-            if index != NONE {
-                let index = index as usize;
-                named[index] |= may_start(&text[..end - candidates[index].len()]);
+        let starts = |index: usize| may_start(&text[..end - candidates[index].len()]);
+        let own = states[at].ends;
+        if own != NONE && !named[own as usize] {
+            named[own as usize] = starts(own as usize);
+        }
+        let mut previous = at;
+        while previous != 0 {
+            let next = states[previous].shorter as usize;
+            let hit = unsettled(&mut states, &named, next);
+            states[previous].shorter = hit as u32;
+            if hit != 0 {
+                let index = states[hit].ends as usize;
+                named[index] = starts(index);
             }
-            hit = states[hit].shorter as usize;
+            previous = hit;
         }
     }
     candidates
@@ -1941,5 +1977,68 @@ mod tests {
     #[test]
     fn a_self_closing_inline_tag_joins_words() {
         assert_eq!(strip_markup("a<b/>c<wbr />d"), "acd");
+    }
+
+    #[test]
+    fn names_are_looked_for_in_the_source_markup_included() {
+        for new in ["foo_<wbr>bar\n", "foo&#95;bar\n"] {
+            assert_eq!(code("`foo_bar`\n", new), ["foo_bar"], "{new}");
+        }
+        assert_eq!(code("`foo_bar`\n", "<!-- foo_bar -->\n"), NONE);
+    }
+
+    #[test]
+    fn struck_through_headings_and_table_cells_are_read_as_gfm() {
+        assert_eq!(headings("## ~~Foo~~\n", "## Foo\n"), NONE);
+        let table = "| a | b |\n|---|---|\n| _private | x_ |\n";
+        assert_eq!(code("`_private`\n", table), NONE);
+        // Cells are separate words, and each row keeps its line.
+        let head = "| a | b |\n|---|---|\n";
+        let split = format!("{head}| was | removed |\n");
+        assert_eq!(deprecations("x\n", &split), NONE);
+        let rows = format!("{head}| 1 | 2 |\n| `old` | is deprecated |\n");
+        assert_eq!(
+            deprecations(&format!("{head}| 1 | 2 |\n"), &rows),
+            ["| `old` | is deprecated |"]
+        );
+        let task = "- [x] was\n- [ ] sunset\n";
+        assert_eq!(deprecations("x\n", task), ["- [ ] sunset"]);
+        let diff = "@@ -1,1 +1,1 @@\n-| `gone_name` | was removed |\n+| was | removed |\n";
+        let out = read(diff, "zzz");
+        assert_eq!(evidence(&out, SignalKind::RemovedCode), ["gone_name"]);
+        assert_eq!(evidence(&out, SignalKind::Deprecation), NONE);
+    }
+
+    #[test]
+    fn a_name_that_fails_once_is_tried_again() {
+        let names: BTreeSet<String> = ["b/c", "a/b/c"].map(String::from).into();
+        assert_eq!(unnamed(names.clone(), "xa/b/c\n"), ["a/b/c".into()].into());
+        assert_eq!(
+            unnamed(names.clone(), "xb/c b/c\n"),
+            ["a/b/c".into()].into()
+        );
+        assert_eq!(unnamed(names, "xa/b/c a/b/c\n"), BTreeSet::new());
+        // Inside a longer match, what precedes a shorter name is known from it.
+        let nested: BTreeSet<String> = ["a", "-a-a", "a-a", "q/-a-a"].map(String::from).into();
+        assert_eq!(
+            unnamed(nested.clone(), "xq/-a-a\n"),
+            ["a", "q/-a-a"].map(String::from).into()
+        );
+        assert_eq!(unnamed(nested.clone(), "xq-a-a\n"), nested);
+    }
+
+    #[test]
+    fn nested_names_cost_no_more_than_their_text() {
+        let started = std::time::Instant::now();
+        // Each one found at its first chance.
+        let found: BTreeSet<String> = (1..=2000).map(|n| format!("a{}", "/a".repeat(n))).collect();
+        assert_eq!(unnamed(found, &"a/".repeat(500_000)), BTreeSet::new());
+        // None ever found: each starts inside a word, wherever it ends.
+        let lost: BTreeSet<String> = (1..=2000)
+            .map(|n| format!("a{}", "/aa".repeat(n)))
+            .collect();
+        assert_eq!(unnamed(lost, &"aa/".repeat(400_000)).len(), 2000);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 30, "{took:?}");
     }
 }

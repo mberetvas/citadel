@@ -22,6 +22,7 @@ use super::normalize::{normalize_and_sanitize, NormalizedDocument};
 use super::SourceKind;
 
 pub use covert::sanitize_covert_chars;
+pub(crate) use markdown::PARSER_OPTIONS;
 pub use markdown::{diff_contains_disallowed_content, sanitize_markdown_body};
 pub use stamp::SafetyStamp;
 

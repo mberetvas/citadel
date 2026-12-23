@@ -557,6 +557,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_limit_keeps_the_first_of_the_ranking_not_of_the_vault() {
+        for routine in [1, BATCH] {
+            let vault = Vault::new();
+            let names: Vec<String> = (0..routine).map(|i| format!("a{i:03}.md")).collect();
+            let mut pages: Vec<_> = names
+                .iter()
+                .map(|n| (n.as_str(), PLAIN.0, PLAIN.1))
+                .collect();
+            pages.push(("z.md", FLAG, NO_FLAG));
+            vault.source("docs", &pages).await;
+
+            let report = report(&vault.config, &ChangesQuery { limit: 1, ..all() }).unwrap();
+
+            assert_eq!(uris(&report), ["z.md"], "{routine}");
+            assert_eq!(report.summary.omitted, routine);
+        }
+    }
+
+    #[tokio::test]
     async fn every_batch_is_read() {
         let vault = Vault::new();
         let names: Vec<String> = (0..BATCH + 1).map(|i| format!("p{i:03}.md")).collect();
