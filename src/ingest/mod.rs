@@ -8,6 +8,7 @@ pub mod safety;
 pub mod sections;
 mod size;
 pub(crate) mod stored_diff;
+pub(crate) mod url_key;
 pub mod web;
 
 use serde::{Deserialize, Serialize};
