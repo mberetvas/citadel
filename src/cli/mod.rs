@@ -2072,6 +2072,17 @@ mod tests {
     }
 
     #[test]
+    fn gaps_gives_no_read_count_for_a_source_it_could_not_check() {
+        let mut report = gap_report("a", 1);
+        report.sources[0].error = Some("bad pattern".to_string());
+        report.sources[0].active_pages = 0;
+        assert_eq!(
+            gap_text(&report),
+            "docs: 2 pages stored (max_pages 5)\n  error: bad pattern\n"
+        );
+    }
+
+    #[test]
     fn gaps_says_when_a_source_has_no_active_page_to_check() {
         // (statuses of the stored Pages, header, active Pages, checked)
         let cases: [(&[&str], &str, u64, bool); 4] = [
@@ -2089,9 +2100,9 @@ mod tests {
                 false,
             ),
             (
-                &["active", "stale", "error"],
-                "docs: 3 pages stored, 1 read (max_pages 500)",
-                1,
+                &["active", "active", "stale", "error"],
+                "docs: 4 pages stored, 2 read (max_pages 500)",
+                2,
                 true,
             ),
         ];
