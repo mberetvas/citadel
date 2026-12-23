@@ -233,8 +233,7 @@ fn without_html_blocks(block: &str) -> String {
         if tag.is_block() && tag.name != "br" {
             out.push_str("\n\n");
         }
-        let line_so_far = out.trim_end_matches([' ', '\t']);
-        if line_so_far.is_empty() || line_so_far.ends_with('\n') {
+        if out.trim_end_matches([' ', '\t']).ends_with('\n') {
             out.push_str(NOT_INDENTED);
         }
         out.push_str(&raw);
@@ -1037,6 +1036,7 @@ mod tests {
     #[test]
     fn an_attribution_may_stand_in_an_element_over_several_lines() {
         for answer in [
+            "> the words <b>said</b>\n> — Jane",
             "> the words <b>said</b>\n> <cite>\n> — Jane\n> </cite>",
             "> the words <b>said</b>\n>\n> <cite>\n> — Jane\n> </cite>",
             "> the words <b>said</b> <cite>\n> — Jane</cite>",
