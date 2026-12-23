@@ -1465,11 +1465,7 @@ mod tests {
     #[test]
     fn the_matcher_agrees_with_trying_every_start() {
         const WORDS: [&str; 8] = ["a", "a", "b", "a.", "(a", "a-", ".a", "a)"];
-        let mut seed = 7u64;
-        let mut roll = move |below: usize| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (seed >> 33) as usize % below
-        };
+        let mut roll = dice(7);
         let mut found = 0;
         for _ in 0..20_000 {
             let page: Vec<String> = (0..roll(14)).map(|_| WORDS[roll(8)].to_string()).collect();
@@ -1606,11 +1602,7 @@ mod tests {
             ("...", None),
             ("[\u{2026}]", None),
         ];
-        let mut seed = 11u64;
-        let mut roll = move |below: usize| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (seed >> 33) as usize % below
-        };
+        let mut roll = dice(11);
         let mut found = 0;
         for _ in 0..3_000 {
             let tokens: Vec<_> = (0..roll(9)).map(|_| PAGE[roll(PAGE.len())]).collect();
@@ -1897,11 +1889,7 @@ mod tests {
     #[test]
     fn a_previous_version_is_rebuilt_exactly() {
         const LINES: [&str; 6] = ["a", "b", "c", "", "- a", "@@ -1 +1 @@"];
-        let mut seed = 5u64;
-        let mut roll = move |below: usize| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (seed >> 33) as usize % below
-        };
+        let mut roll = dice(5);
         let mut changed = 0;
         for _ in 0..5_000 {
             let old: Vec<&str> = (0..roll(16)).map(|_| LINES[roll(6)]).collect();
@@ -1930,5 +1918,188 @@ mod tests {
             );
         }
         assert!(changed > 3_000, "{changed}");
+    }
+
+    /// A linear congruential generator: `roll(n)` is below `n`.
+    fn dice(mut seed: u64) -> impl FnMut(usize) -> usize {
+        move |below| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % below
+        }
+    }
+
+    /// Sentences whose words are known, each word in some markup and the whole in some
+    /// element: what a reader sees is there, and nothing else is.
+    #[test]
+    fn a_sentence_is_found_as_its_reader_sees_it_whatever_holds_it() {
+        // `@` is the word. The second form is how an answer quotes what the first shows.
+        const MARKUP: [(&str, &str); 16] = [
+            ("@", "@"),
+            ("@", "@"),
+            ("**@**", "@"),
+            ("_@_", "@"),
+            ("`@`", "@"),
+            ("`<@>`", "`<@>`"),
+            ("`a<@>b`", "`a<@>b`"),
+            ("`<!--@-->`", "`<!--@-->`"),
+            ("<kbd>@</kbd>", "@"),
+            ("<b class=\"x > y\">**@**</b>", "@"),
+            ("[@](https://e.example/a_b_)", "@"),
+            ("[<i>@</i>][ref]", "@"),
+            ("&lt;@&gt;", "`<@>`"),
+            ("<!-- hidden ** `words --> @", "@"),
+            ("<https://e.example/@>", "https://e.example/@"),
+            ("**<kbd>@</kbd>:**", "@:"),
+        ];
+        const HOLDERS: [&str; 12] = [
+            "<div>@</div>",
+            "<div>\n@\n</div>",
+            "<table>\n  <tr>\n    <td>one *</td><td>@</td><td>* two</td>\n  </tr>\n</table>",
+            "<Note>\n      @\n</Note>",
+            "<Note>\n\n@\n\n</Note>",
+            "<details>\n<summary>**more</summary>\n<p>\n@</p>\n</details>",
+            "<Steps>\n  <Step\n    title=\"x\"\n  >\n    @\n  </Step>\n</Steps>",
+            "<Tab>\n  ```sh\n  one\n\n  <two>\n  ```\n  @\n</Tab>",
+            "<ul>\n  <li><div>@</div></li>\n</ul>",
+            "<Note>\n  1. one\n  - @\n  - two\n</Note>",
+            "<div>\n<pre>\n# ` **one\n</pre>\n@\n<code>two_ `</code></div>",
+            "<section><Script src=\"a\" />@ <!-- never closed</section>",
+        ];
+        let mut roll = dice(23);
+        let mut pages = Vec::new();
+        let (mut said, mut unsaid) = (String::new(), String::new());
+        for id in 0..600 {
+            let words: Vec<(String, String)> = (0..5 + roll(4))
+                .map(|at| {
+                    let (page, answer) = MARKUP[roll(MARKUP.len())];
+                    let word = format!("w{id}x{at}");
+                    (page.replace('@', &word), answer.replace('@', &word))
+                })
+                .collect();
+            let written: Vec<&str> = words.iter().map(|(page, _)| page.as_str()).collect();
+            let mut seen: Vec<&str> = words.iter().map(|(_, answer)| answer.as_str()).collect();
+            let sentence = written.join([" ", "\n", "  \n"][roll(3)]);
+            let holder = HOLDERS[roll(HOLDERS.len())];
+            pages.push(format!(
+                "{}\n\n[ref]: https://e.example/",
+                holder.replace('@', &sentence)
+            ));
+            said += &format!("> {}\n\n-\n\n", seen.join(" "));
+            // One inner word changed, dropped or added.
+            let at = 1 + roll(seen.len() - 2);
+            match roll(3) {
+                0 => seen[at] = "other",
+                1 => drop(seen.remove(at)),
+                _ => seen.insert(at, "other"),
+            }
+            unsaid += &format!("> {}\n\n-\n\n", seen.join(" "));
+        }
+        let uris: Vec<String> = (0..pages.len()).map(|id| format!("{id:03}")).collect();
+        let rows: Vec<_> = pages
+            .iter()
+            .zip(&uris)
+            .map(|(page, uri)| ("alpha", uri.as_str(), "active", page.as_str()))
+            .collect();
+        let (_dir, config) = vault(&rows);
+        for (answer, expected) in [(said, Verdict::Verified), (unsaid, Verdict::Missing)] {
+            let report = check(&config, &answer);
+            assert_eq!(report.quotes.len(), pages.len());
+            for (quote, page) in report.quotes.iter().zip(&pages) {
+                assert_eq!(quote.verdict, expected, "{}\n{page}", quote.text);
+            }
+        }
+    }
+
+    /// Text in a literal element is shown as it is, whatever it would be as Markdown.
+    #[test]
+    fn a_literal_element_shows_its_text_as_it_is() {
+        const TOKENS: [&str; 16] = [
+            "**a**", "_b_", "`", "``", "\\", "\\*", "[x](y)", "![x][y]", "<b>", "</pre>", "&amp;",
+            "~~c~~", "|", "<!--", "#", "1.",
+        ];
+        const HOLDERS: [&str; 4] = [
+            "<div><pre>\n@\n</pre> and `more` **text**</div>",
+            "<p><code>@</code> and `more` **text**</p>",
+            "<table><tr><td><code>`</code></td><td><code>@</code></td></tr></table>",
+            "<pre>\n@\n</pre>",
+        ];
+        let mut roll = dice(3);
+        let mut wrong = Vec::new();
+        for id in 0..400 {
+            let mut tokens: Vec<String> = (0..4 + roll(5))
+                .map(|at| format!("{}{at}", TOKENS[roll(TOKENS.len())]))
+                .collect();
+            let shown = tokens.join([" ", "\n", "\n    "][roll(3)]);
+            let html = shown.replace('&', "&amp;").replace('<', "&lt;");
+            let page = HOLDERS[roll(HOLDERS.len())].replace('@', &html);
+            let readings = Readings::of(&page);
+            let said = |tokens: &[String]| {
+                let answer = format!("> ~~~\n> {}\n> ~~~", tokens.join("\n> "));
+                let quote = extract_quotes(&answer).remove(0);
+                Wanted::of(&quote.words).is_in(&readings.plain)
+            };
+            let as_shown = said(&tokens);
+            let dropped = tokens.remove(1 + roll(tokens.len() - 2));
+            if !as_shown || said(&tokens) {
+                wrong.push((id, page.clone(), dropped));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn hostile_html_takes_linear_time_and_never_panics() {
+        let started = std::time::Instant::now();
+        for unit in [
+            "<div>",
+            "<code>",
+            "<!-- ",
+            "<a x=\"",
+            "- <p>",
+            "<pre>`</pre>",
+            "` `` ",
+        ] {
+            let text = format!("<div>\n{}", unit.repeat(100_000));
+            let readings = Readings::of(&text);
+            assert!(readings.tagged.len() > 1, "{unit}");
+            extract_quotes(&text);
+        }
+        // Linear work takes seconds even unoptimized; quadratic work takes many minutes.
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+
+        const TOKENS: [&str; 24] = [
+            "<b>",
+            "</b>",
+            "<div>",
+            "</div>",
+            "<!--",
+            "-->",
+            "`",
+            "```",
+            "\n",
+            "\n\n",
+            " ",
+            "é",
+            "\u{a0}",
+            "<code>",
+            "</code>",
+            "\\",
+            "**",
+            "\"",
+            "> ",
+            "- ",
+            "<blockquote>",
+            "</blockquote>",
+            "<",
+            "\r\n",
+        ];
+        let mut roll = dice(99);
+        for _ in 0..2_000 {
+            let text: String = (0..roll(40)).map(|_| TOKENS[roll(TOKENS.len())]).collect();
+            let readings = Readings::of(&text);
+            // The two lazy readings are made by looking at them.
+            let _ = (readings.tagged.len(), readings.written.len());
+            extract_quotes(&text);
+        }
     }
 }
