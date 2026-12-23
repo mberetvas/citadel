@@ -1857,6 +1857,12 @@ mod tests {
                 "rm now please",
                 false,
             ),
+            ("<Tab>\n~~~~\nmake\n\n~~~\n\nrm <path> now please\n~~~~\n</Tab>\n\nThe **port** is fixed.", "The port is fixed", true),
+            (
+                "<Tab>\nFirst:\n~~~\nmake\n\nrm <path> now please\n~~~\n</Tab>",
+                "rm now please",
+                false,
+            ),
             (
                 "<Tab>\n```\n```x\n\nrm <path> now please\n```\n</Tab>",
                 "rm now please",
@@ -1864,13 +1870,13 @@ mod tests {
             ),
             // Blank lines elsewhere still end a block.
             (
-                "<p>\n```a``` is code\n</p>\n\n| x | y |\n|---|---|\n| one | two three |\n\n```\nz\n```",
-                "one two three",
+                "<p>\n```a``` is code\n</p>\n\n[g]: /u\n\nRead [the port][g] now\n\n```\nz\n```",
+                "Read the port now",
                 true,
             ),
             (
-                "<p>x</p>\n\n- ```\n  a\n  ```\n\ntext\n\n| x | y |\n|---|---|\n| one | two three |\n\n- ```\n  b\n  ```",
-                "one two three",
+                "<p>x</p>\n\n- ```\n  a\n  ```\n\ntext\n\n[g]: /u\n\nRead [the port][g] now\n\n- ```\n  b\n  ```",
+                "Read the port now",
                 true,
             ),
             // A tag over several lines is one tag, whatever its lines start with.
