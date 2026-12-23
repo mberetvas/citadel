@@ -385,14 +385,9 @@ impl Document {
                 Event::Start(MdTag::Emphasis) => doc.mark(range, 1),
                 Event::Start(MdTag::Strong) => doc.mark(range, 2),
                 Event::Code(text) => {
-                    // A wrapped span's text has spaces for its line breaks: take each
-                    // line's part from the source instead.
-                    let source = &content[range.clone()];
-                    if source.contains('\n') {
-                        doc.add_plain(line, source.trim_matches('`'));
-                    } else {
-                        doc.plain[line].push_str(text);
-                    }
+                    // From the source: a wrapped span's text has spaces for its line breaks,
+                    // and each part belongs to the line it stands on.
+                    doc.add_plain(line, content[range.clone()].trim_matches('`'));
                     doc.code.push(range);
                     collect_names(text, true, &mut doc.names);
                 }
@@ -1663,6 +1658,15 @@ mod tests {
         assert_eq!(deprecations(old, new), ["the deprecated` flag"]);
         let quoted = "> a `b\n> sunset` c\n";
         assert_eq!(deprecations("> a `b\n", quoted), ["> sunset` c"]);
+        let later = "intro\n\nsee `run\nthe deprecated` flag\n";
+        assert_eq!(
+            deprecations("intro\n\nsee `run\n", later),
+            ["the deprecated` flag"]
+        );
+        assert_eq!(
+            deprecations("x\n", "It `was` removed.\n"),
+            ["It `was` removed."]
+        );
     }
 
     #[test]
@@ -1722,6 +1726,7 @@ mod tests {
             ("&amp;nbsp;", "&nbsp;"),
             ("<style>\nx\n</style>y", "\n\ny"),
             ("a</script>b", "ab"),
+            ("<STYLE>x</Style>y", "y"),
         ] {
             assert_eq!(strip_markup(html), text, "{html:?}");
         }
