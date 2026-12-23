@@ -307,6 +307,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(temp).expect("kept"), "theirs");
     }
 
+    #[test]
+    fn a_failed_rename_removes_the_temp_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).expect("mkdir");
+
+        let staged = StagedFile::new(&folder, "a").expect("stage");
+        staged
+            .replace()
+            .expect_err("a file cannot replace a folder");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+    }
+
     /// A pid does not tell apart processes in containers that share a folder.
     #[test]
     fn temp_names_are_random() {
