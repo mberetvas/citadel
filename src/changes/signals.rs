@@ -524,19 +524,12 @@ fn strip_markup(html: &str) -> String {
         out.push_str(&html[at..at + found]);
         at += found;
         let rest = &html[at..];
-        let comment = rest.strip_prefix("<!--");
-        let markup = match comment {
-            Some(inside) => inside
-                .find("-->")
-                .map(|end| "<!--".len() + end + "-->".len())
-                .ok_or(rest.len()),
-            None => tag_len(rest),
-        };
+        let markup = markup_len(rest);
         match markup {
             Ok(len) => {
                 let name = tag_name(&rest[..len]);
-                // `<!…>` is a comment or a declaration, no tag.
-                if !rest.starts_with("<!") && !INLINE.contains(&name.as_str()) {
+                // `<!…>` and `<?…>` are no tags.
+                if !rest[1..].starts_with(['!', '?']) && !INLINE.contains(&name.as_str()) {
                     out.push(' ');
                 }
                 let mut skipped = len;
@@ -557,6 +550,29 @@ fn strip_markup(html: &str) -> String {
     out.push_str(&html[at..]);
     // `&amp;` last, so that `&amp;nbsp;` stays the text `&nbsp;`.
     out.replace("&nbsp;", " ").replace("&amp;", "&")
+}
+
+/// The length of the markup `html` starts with, or else how much of it is text. Comments,
+/// processing instructions, declarations and CDATA sections end where CommonMark ends
+/// them: `<!-->` and `<!--->` are whole comments.
+fn markup_len(html: &str) -> std::result::Result<usize, usize> {
+    let closed_by = |from: usize, mark: &str| {
+        html[from..]
+            .find(mark)
+            .map(|at| from + at + mark.len())
+            .ok_or(html.len())
+    };
+    if html.starts_with("<!--") {
+        closed_by("<!".len(), "-->")
+    } else if html.starts_with("<![CDATA[") {
+        closed_by("<![CDATA[".len(), "]]>")
+    } else if html.starts_with("<?") {
+        closed_by("<?".len(), "?>")
+    } else if html.starts_with("<!") && html[2..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+        closed_by("<!".len(), ">")
+    } else {
+        tag_len(html)
+    }
 }
 
 /// The length of the tag `html` starts with, or else how much of it is text.
@@ -2113,5 +2129,57 @@ mod tests {
         assert_eq!(count("@@ -1,3 +1,1 @@\n x\n-a\n-b\n"), (0, 1));
         // Context after the removal closes the change.
         assert_eq!(count("@@ -1,3 +1,2 @@\n-a\n x\n+n\n+ha"), (1, 1));
+    }
+
+    #[test]
+    fn markup_ends_where_commonmark_ends_it() {
+        for (html, text) in [
+            // `<!-->` and `<!--->` are whole, empty comments.
+            ("a<!-->b", "ab"),
+            ("a<!--->b", "ab"),
+            ("a<!-->", "a"),
+            ("a<!--->", "a"),
+            ("a<!-->b<!-- x -->c", "abc"),
+            ("a<!--->b<!-- x -->c", "abc"),
+            ("<div>\n<!-->\nb\n<!-- x -->\n</div>", " \n\nb\n\n "),
+            ("<!--->\nb -->", "\nb -->"),
+            // A declaration ends at its first `>`, quoted or not.
+            ("a<!D q=\">\">b", "a\">b"),
+            ("a<!D <x>b", "ab"),
+            // Processing instructions and CDATA sections end at their own marks.
+            ("a<?x > y ?>b", "ab"),
+            ("a<??>b", "ab"),
+            ("a<?>b", "a<?>b"),
+            ("a<![CDATA[ > ]] ]]>b", "ab"),
+            ("a<?x>\n<br>", "a<?x>\n<br>"),
+            ("a<![CDATA[x>b", "a<![CDATA[x>b"),
+        ] {
+            assert_eq!(strip_markup(html), text, "{html:?}");
+        }
+        for new in [
+            "It was <!--> removed\n",
+            "It was <!---> removed\n",
+            "<div>\n<!-->\nIt was removed\n<!-- x -->\n</div>\n",
+            // The parser leaves this one as text inside a paragraph.
+            "a <![CDATA[ ]] deprecated ]]> b\n",
+        ] {
+            assert_eq!(deprecations("x\n", new).len(), 1, "{new:?}");
+        }
+        for new in [
+            "a <?x deprecated ?> b\n",
+            "<div><![CDATA[>deprecated]]></div>\n",
+        ] {
+            assert_eq!(deprecations("x\n", new), NONE, "{new:?}");
+        }
+    }
+
+    #[test]
+    fn the_spec_lists_the_inline_tags_the_code_knows() {
+        let spec = include_str!("../../Docs/SPEC.md");
+        let (_, after) = spec
+            .split_once("every tag but the inline ones (`")
+            .expect("the list in SPEC.md");
+        let (list, _) = after.split_once('`').expect("its end");
+        assert_eq!(list.split_whitespace().collect::<Vec<_>>(), INLINE);
     }
 }
