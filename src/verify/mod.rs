@@ -397,15 +397,17 @@ impl Wanted {
             let after = after.filter(|rest| inner == word || !rest.starts_with(is_outer));
             let word = after.unwrap_or(&word);
             let inner = word.trim_end_matches(is_outer);
-            let before = inner.strip_suffix("...");
-            let before = before.filter(|rest| inner == word || !rest.ends_with(is_outer));
+            let closes = inner
+                .strip_suffix("...")
+                .is_some_and(|rest| inner == word || !rest.ends_with(is_outer));
             if after.is_some() {
                 parts.push(Vec::new());
             }
+            // Dots left at its end are ignored there like any punctuation.
             if let Some(part) = parts.last_mut() {
-                part.push(before.unwrap_or(word).to_string());
+                part.push(word.to_string());
             }
-            if before.is_some() {
+            if closes {
                 parts.push(Vec::new());
             }
         }
