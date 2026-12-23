@@ -13,6 +13,7 @@ use crate::ingest::normalize::{
     append_heading_text, split_yaml_frontmatter, DIFF_TRUNCATION_SUFFIX,
 };
 use crate::ingest::persist::DIFF_OMITTED;
+use crate::ingest::safety::covert::is_covert_candidate;
 use crate::ingest::safety::PARSER_OPTIONS;
 
 const DEPRECATION_PHRASES: [&str; 14] = [
@@ -379,9 +380,9 @@ impl Document {
                 Event::Start(MdTag::Heading { .. }) => heading = Some(String::new()),
                 Event::End(TagEnd::Heading(_)) => {
                     let text = heading.take().unwrap_or_default();
-                    let text = text.trim();
-                    if !text.is_empty() {
-                        doc.headings.push(text.to_string());
+                    // Without a key it has no text anyone sees.
+                    if !heading_key(&text).is_empty() {
+                        doc.headings.push(text.trim().to_string());
                     }
                 }
                 Event::Start(MdTag::CodeBlock(_)) => {
@@ -446,7 +447,7 @@ impl Document {
     /// One line read on its own, for a diff that cannot be applied. Its indentation is
     /// dropped, or a list line would read as a code block.
     fn alone(line: &str) -> Self {
-        Self::parse(line.trim_start())
+        Self::parse(line.trim_start_matches([' ', '\t']))
     }
 
     fn mark(&mut self, range: Range<usize>, len: usize) {
@@ -857,9 +858,10 @@ fn is_unspaced(ch: char) -> bool {
         .any(|&(first, last)| (first..=last).contains(&ch))
 }
 
-/// A letter or digit that makes one name with what it touches.
+/// A letter or digit that makes one name with what it touches, or a combining mark (as in
+/// `é` written as two characters), which belongs to the letter before it.
 fn joins(ch: char) -> bool {
-    ch.is_alphanumeric() && !is_unspaced(ch)
+    (ch.is_alphanumeric() && !is_unspaced(ch)) || ('\u{300}'..='\u{36f}').contains(&ch)
 }
 
 /// What makes a name or a phrase part of a longer word when it stands right next to it.
@@ -898,61 +900,53 @@ fn atx_heading(line: &str) -> Option<String> {
     Document::parse(trimmed).headings.into_iter().next()
 }
 
-/// What two headings must share to be the same one.
+/// What two headings must share to be the same one: the characters anyone sees, whatever
+/// their case. Folded one by one and by way of the capital, since `Σ` has two small letters.
 fn heading_key(text: &str) -> String {
-    text.split_whitespace().collect::<String>().to_lowercase()
+    text.chars()
+        .filter(|&ch| !ch.is_whitespace() && !is_covert_candidate(ch))
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
-/// A line as phrases are looked for in it: lower case, one space for each run of white
-/// space, and for each byte where its character starts in the line.
-struct Folded {
-    text: String,
-    from: Vec<usize>,
+/// Plain text as phrases are looked for in it: without invisible characters, one space for
+/// each run of white space.
+fn collapsed(plain: &str) -> String {
+    let seen: String = plain
+        .chars()
+        .filter(|&ch| ch.is_whitespace() || !is_covert_candidate(ch))
+        .collect();
+    seen.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-impl Folded {
-    fn new(line: &str) -> Self {
-        let mut text = String::with_capacity(line.len());
-        let mut from = Vec::with_capacity(line.len());
-        for (at, ch) in line.char_indices() {
-            if !ch.is_whitespace() {
-                text.extend(ch.to_lowercase());
-            } else if !text.ends_with(' ') {
-                text.push(' ');
-            }
-            from.resize(text.len(), at);
-        }
-        Self { text, from }
-    }
-
-    /// Where in the line `phrase` first stands as whole words.
-    fn find(&self, phrase: &str) -> Option<Range<usize>> {
-        let (at, _) = self.text.match_indices(phrase).find(|(at, _)| {
-            !self.text[..*at].ends_with(continues)
-                && !self.text[at + phrase.len()..].starts_with(continues)
-        })?;
-        // Phrases end in an ASCII letter, which is one byte in the line too.
-        Some(self.from[at]..self.from[at + phrase.len() - 1] + 1)
-    }
+/// Where in `text`, which is [`collapsed`], `phrase` first stands as whole words. Phrases
+/// are ASCII, and folding only ASCII letters moves nothing.
+fn find_phrase(text: &str, phrase: &str) -> Option<Range<usize>> {
+    let text = text.to_ascii_lowercase();
+    let found = text.match_indices(phrase).find(|(at, _)| {
+        !text[..*at].ends_with(continues) && !text[at + phrase.len()..].starts_with(continues)
+    });
+    found.map(|(at, _)| at..at + phrase.len())
 }
 
 /// The deprecation phrases a line holds as whole words.
-fn phrases_in(line: &str) -> impl Iterator<Item = &'static str> {
-    let line = Folded::new(line);
+fn phrases_in(plain: &str) -> impl Iterator<Item = &'static str> {
+    let text = collapsed(plain);
     DEPRECATION_PHRASES
         .into_iter()
-        .filter(move |phrase| line.find(phrase).is_some())
+        .filter(move |phrase| find_phrase(&text, phrase).is_some())
 }
 
-/// A line as evidence of `phrase`: as it is when short enough, else the part of its plain
-/// text, spaces collapsed, around the phrase. In the line itself the first occurrence may
+/// A line as evidence of `phrase`: as it is when short enough, else the part of its
+/// [`collapsed`] plain text around the phrase. In the line itself the first occurrence may
 /// stand in a comment or an address, and markup may split the one the line says.
 fn excerpt(line: &str, plain: &str, phrase: &str) -> String {
     if line.chars().count() <= MAX_EVIDENCE_CHARS {
         return line.to_string();
     }
-    let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
-    let range = Folded::new(&plain).find(phrase).unwrap_or_default();
+    let plain = collapsed(plain);
+    let range = find_phrase(&plain, phrase).unwrap_or_default();
     window(&plain, range)
 }
 
@@ -2344,5 +2338,112 @@ mod tests {
             (signal.total, &signal.evidence[..]),
             (1, &["- It was removed.".to_string()][..])
         );
+    }
+
+    #[test]
+    fn headings_that_differ_only_in_case_or_invisible_characters_are_one() {
+        for (old, new) in [
+            // Greek has two small sigmas for one capital, by where in the word it stands.
+            ("ΟΡΟΣ API", "Ορος API"),
+            ("ΟΡΟΣ API", "οροσ api"),
+            ("Übersicht", "ÜBERSICHT"),
+            ("Straße", "STRASSE"),
+            ("Set up", "Setup"),
+            ("Set\u{3000}up", "Set up"),
+            ("Setup", "Set&#8203;up"),
+            ("Setup", "Set\u{200b}up"),
+            ("Setup ❤\u{fe0f}", "Setup ❤"),
+        ] {
+            for (old, new) in [(old, new), (new, old)] {
+                let page = |title: &str| format!("## {title}\n\nx\n");
+                assert_eq!(headings(&page(old), &page(new)), NONE, "{old:?} {new:?}");
+            }
+        }
+        assert_eq!(
+            headings("# Übersicht\n\nx\n", "# Ubersicht\n\nx\n").len(),
+            1
+        );
+        for empty in ["&#8203;", "\u{200b}", "&nbsp;", "&shy; &zwj;"] {
+            assert_eq!(
+                headings(&format!("# {empty}\n\nx\n"), "x\n"),
+                NONE,
+                "{empty}"
+            );
+        }
+    }
+
+    #[test]
+    fn phrases_are_ascii_words_whatever_stands_next_to_them() {
+        for new in [
+            // Letters, a letter that lower-cases to two characters, a combining mark.
+            "Иsunset\n",
+            "İsunset\n",
+            "sunsetİ\n",
+            "sunset\u{301}\n",
+            "resume\u{301}sunset\n",
+            // The Kelvin sign is no K, the long s no s.
+            "brea\u{212a}ing change\n",
+            "\u{17f}unset\n",
+            // An invisible character does not end a word.
+            "un\u{ad}deprecated\n",
+            "sunset&#8203;s\n",
+        ] {
+            assert_eq!(deprecations("x\n", new), NONE, "{new:?}");
+        }
+        for new in [
+            "«sunset»\n",
+            "—SUNSET…\n",
+            "sun&shy;set\n",
+            "was\u{3000}removed\n",
+            "was\u{85}removed\n",
+        ] {
+            assert_eq!(deprecations("x\n", new).len(), 1, "{new:?}");
+        }
+        assert_eq!(deprecations("x\n", "\u{3000}sunset\u{3000}\n"), ["sunset"]);
+        // What is cut keeps its characters, but for those nobody sees.
+        let long = format!("{}İ\u{200b}ẞ was\u{3000}Removed\n", "é".repeat(200));
+        let expected = format!("…{}İẞ was Removed", "é".repeat(105));
+        assert_eq!(deprecations("x\n", &long), [expected]);
+    }
+
+    #[test]
+    fn names_are_made_of_the_letters_and_digits_of_any_spaced_script() {
+        let block = |text: &str| code(&format!("```\n{text}\n```\n"), "x\n");
+        assert_eq!(block("old class_ x"), ["class_"]);
+        assert_eq!(block("old имя_поля x"), ["имя_поля"]);
+        assert_eq!(block("old максСтраниц x"), ["максСтраниц"]);
+        assert_eq!(block("old страниц x"), NONE);
+        // A combining mark belongs to the letter before it.
+        assert_eq!(block("old gro\u{308}ße_max x"), ["gro\u{308}ße_max"]);
+        assert_eq!(code("`max_page`\n", "max_page\u{301}\n"), ["max_page"]);
+        assert_eq!(code("`max_page`\n", "e\u{301}max_page\n"), ["max_page"]);
+        // Only the ASCII parenthesis makes a call.
+        assert_eq!(block("old load（x）"), NONE);
+        assert_eq!(code("`\u{3000}verbose\u{a0}`\n", "x\n"), ["verbose"]);
+        for new in ["«max_page»\n", "max_page。\n", "max_page\u{a0}x\n"] {
+            assert_eq!(code("`max_page`\n", new), NONE, "{new:?}");
+        }
+    }
+
+    #[test]
+    fn markup_is_ascii() {
+        for (html, text) in [
+            // Characters that change their length or become ASCII when lower-cased.
+            ("İ<SCRIPT>x</Script>y", "İ  y"),
+            ("a<mar\u{212a}>b", "a b"),
+            ("a<é>b", "a<é>b"),
+            ("a＜b＞c", "a＜b＞c"),
+        ] {
+            assert_eq!(strip_markup(html), text, "{html:?}");
+        }
+        // A line read alone loses its spaces and tabs, and no other white space.
+        let out = read(
+            "@@ -1,2 +1,3 @@\n-\u{a0}# Title\n-＃ Title\n+\u{a0}```sunset\n",
+            "y",
+        );
+        assert_eq!(evidence(&out, SignalKind::RemovedHeading), NONE);
+        assert_eq!(evidence(&out, SignalKind::Deprecation), ["```sunset"]);
+        let out = read("@@ -1 +1 @@\n-x\n+ \t ```sunset\n", "y");
+        assert_eq!(evidence(&out, SignalKind::Deprecation), NONE);
     }
 }
