@@ -486,27 +486,42 @@ fn hint(
         }
     };
     if totals.missed > 0 {
-        if pages < u64::from(source.max_pages) {
-            hints.push(format!(
-                "Run `{}`; max depth or robots.txt may keep these pages out, and a URL read \
-                 from a relative link may not exist.",
-                command("sync", "")
-            ));
-        } else if source.max_pages >= MAX_ALLOWED_PAGES {
-            hints.push(
-                "The page budget is used up and already at its maximum: narrow this Source \
-                 or split it into several."
-                    .to_string(),
-            );
-        } else {
-            let budget = (pages + totals.missed as u64)
+        // The vault does not record whether a crawl used up its budget, which counts pages
+        // received, not Pages stored: neither remark can state it.
+        let at_maximum = source.max_pages >= MAX_ALLOWED_PAGES;
+        let raise = |from: u64| {
+            let budget = (from + totals.missed as u64)
                 .next_multiple_of(100)
                 .min(u64::from(MAX_ALLOWED_PAGES));
-            hints.push(format!(
-                "The page budget is used up: `{}`.",
-                command("edit", &format!(" --max-pages {budget} --sync"))
-            ));
-        }
+            command("edit", &format!(" --max-pages {budget} --sync"))
+        };
+        let max_pages = u64::from(source.max_pages);
+        hints.push(if pages < max_pages {
+            let raise = if at_maximum {
+                "it is already at its maximum".to_string()
+            } else {
+                format!("`{}` raises it", raise(max_pages))
+            };
+            format!(
+                "Run `{}`. If some stay missed, check the page budget (twins, redirects and \
+                 duplicates use it too; {raise}), max depth, robots.txt, redirects and relative \
+                 links.",
+                command("sync", "")
+            )
+        } else {
+            let used = format!(
+                "The page budget is probably used up ({pages} pages stored, max_pages \
+                 {max_pages})"
+            );
+            if at_maximum {
+                format!(
+                    "{used} and already at its maximum: narrow this Source or split it into \
+                     several."
+                )
+            } else {
+                format!("{used}: `{}`.", raise(pages))
+            }
+        });
     }
     if totals.out_of_scope > 0 && source.include_patterns.is_empty() {
         if top_is_excluded {
@@ -977,7 +992,10 @@ mod tests {
         let full = report(&web_source(200, &[], &[]), &[], 200, md, 10);
         let hint = full.hint.expect("hint");
         assert!(
-            hint.contains("`citadel edit docs --max-pages 300 --sync`"),
+            hint.contains(
+                "The page budget is probably used up (200 pages stored, max_pages 200): \
+                 `citadel edit docs --max-pages 300 --sync`."
+            ),
             "{hint}"
         );
         assert!(hint.contains("--include patterns"), "{hint}");
@@ -989,7 +1007,14 @@ mod tests {
         let room = report(&web_source(500, &["/docs"], &[]), &[], 3, md, 10);
         let hint = room.hint.expect("hint");
         assert!(hint.contains("`citadel sync docs`"), "{hint}");
-        assert!(hint.contains("depth or robots.txt"), "{hint}");
+        // Two sentences: the command, then what can keep pages out, the budget first.
+        assert_eq!(
+            hint,
+            "Run `citadel sync docs`. If some stay missed, check the page budget (twins, \
+             redirects and duplicates use it too; `citadel edit docs --max-pages 600 --sync` \
+             raises it), max depth, robots.txt, redirects and relative links."
+        );
+        assert_hint_commands_parse(&hint);
         assert!(!hint.contains("--include"), "{hint}");
 
         let none = report(&web_source(500, &[], &[]), &[], 3, &[], 10);
@@ -1172,8 +1197,25 @@ mod tests {
         let full = report(&web_source(5000, &[], &[]), &[], 5000, md, 10);
         let hint = full.hint.expect("hint");
         assert!(!hint.contains('`'), "no command: {hint}");
-        assert!(hint.contains("maximum"), "{hint}");
-        assert!(hint.contains("narrow") && hint.contains("split"), "{hint}");
+        assert_eq!(
+            hint,
+            "The page budget is probably used up (5000 pages stored, max_pages 5000) and \
+             already at its maximum: narrow this Source or split it into several."
+        );
+
+        // Below the budget the crawl may still have used it up.
+        let room = report(&web_source(5000, &[], &[]), &[], 10, md, 10);
+        let hint = room.hint.expect("hint");
+        assert!(
+            hint.contains("too; it is already at its maximum), max depth"),
+            "{hint}"
+        );
+        assert!(!hint.contains("edit"), "{hint}");
+
+        // The budget to raise to is capped too.
+        let below = report(&web_source(4999, &[], &[]), &[], 10, md, 10);
+        let hint = below.hint.expect("hint");
+        assert!(hint.contains("--max-pages 5000 --sync"), "{hint}");
     }
 
     #[test]
@@ -1553,7 +1595,7 @@ mod tests {
         let gaps = source_gaps(&web_source(500, &[], &[]), 1, tally, 10);
         assert_eq!(gaps.missed[0].url, "https://ex.com/docs/deep/other");
         let hint = gaps.hint.expect("hint");
-        assert!(hint.contains("relative link may not exist"), "{hint}");
+        assert!(hint.contains("relative links"), "{hint}");
     }
 
     #[test]

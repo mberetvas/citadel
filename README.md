@@ -322,10 +322,19 @@ docs: 2 pages stored (max_pages 2)
     /api/  1 URL, linked from 1 page
   external (1 URL):
     github.com  1 URL, linked from 1 page
-  hint: The page budget is used up: `citadel edit docs --max-pages 100 --sync`. A new Source or --include patterns would cover the top out-of-scope group. --include patterns replace the path prefix, so list that too.
+  hint: The page budget is probably used up (2 pages stored, max_pages 2): `citadel edit docs --max-pages 100 --sync`. A new Source or --include patterns would cover the top out-of-scope group. --include patterns replace the path prefix, so list that too.
 ```
 
-- `missed`: the Source's scope would store it, but the vault does not have it. `out of scope`: same host and port (equal when both use their own scheme's default port, or both name the same other port), but the path prefix or a pattern keeps it out. `external`: another host or port.
+- `missed`: the Source's scope would store it, but no page is stored under this URL. `out of scope`: same host and port (equal when both use their own scheme's default port, or both name the same other port), but the path prefix or a pattern keeps it out. `external`: another host or port.
+- A URL can stay `missed` because:
+  - the page budget (`--max-pages`) ran out; Markdown twins, redirects and duplicates use it too, so it can run out before that many pages are stored;
+  - its path is deeper than `--max-depth` allows, or `robots.txt` disallows it;
+  - the crawl never finds it: links are followed from HTML pages, not from Markdown ones, and not to some file endings, such as `.txt`, `.yaml`, `.xml` or `.csv` (`sitemap.xml` or `llms.txt` can list such a URL);
+  - it redirects: only the destination is stored, and nothing when that leaves the Source or fails. No Sync or budget clears this;
+  - it is the Markdown twin a page declares at another address (`rel="alternate"`): its text is stored under the page's URL. No Sync or budget clears this;
+  - it was read from a relative link and does not exist (below), or no Sync has run since the link or your settings changed.
+
+  A URL whose fetch failed or returned an error status is not `missed`: it is stored as an error page.
 - `--include` patterns replace the Source's path prefix: list the prefix too, or the next complete Sync marks the Pages outside them stale (`--prune` deletes them).
 - A run during a Sync is not one snapshot; run it again when the Sync has ended.
 - `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.

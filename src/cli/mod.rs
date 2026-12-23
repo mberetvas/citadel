@@ -174,7 +174,7 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Report what web Sources' active pages link to and the vault lacks. Reads only.
+    /// Report links of web Sources' active pages to URLs no page is stored under. Reads only.
     Gaps {
         /// Web Source name (every web Source when omitted).
         name: Option<String>,
@@ -1941,8 +1941,10 @@ mod tests {
                 "out_of_scope": [{"prefix": "/api/", "urls": 1, "linked_from": 1}],
                 "external": [{"host": "gh.io", "urls": 1, "linked_from": 1}],
                 "totals": {"missed": 2, "out_of_scope": 1, "external": 1},
-                "hint": "Run `citadel sync docs`; max depth or robots.txt may keep these \
-                         pages out, and a URL read from a relative link may not exist. A new Source or --include patterns would cover the top \
+                "hint": "Run `citadel sync docs`. If some stay missed, check the page budget \
+                         (twins, redirects and duplicates use it too; `citadel edit docs \
+                         --max-pages 200 --sync` raises it), max depth, robots.txt, redirects \
+                         and relative links. A new Source or --include patterns would cover the top \
                          out-of-scope group. --include patterns replace the path prefix, so list \
                          that too.",
             }]})
