@@ -15,14 +15,29 @@ use crate::ingest::{fts_phrases, read_vault, sha256_hex};
 /// Most ranked matches looked at for one pack.
 const MAX_CANDIDATES: usize = 200;
 
-/// Most words of search terms, counted as runs of letters and digits, much as FTS5 does.
-/// FTS5 works through them inside one step, where the read deadline cannot stop it, and
-/// a manifest may hold millions.
-const MAX_TERM_WORDS: usize = 64;
+/// Most words of search terms, as the index's tokenizer splits them. FTS5 works through
+/// them inside one step, where the read deadline cannot stop it, and a manifest may hold
+/// millions.
+const MAX_TERM_WORDS: i64 = 64;
 
-/// Most bytes of search terms. It bounds what the word count does not: the length of a
-/// word, and private-use characters, which FTS5 indexes though they are no letters.
+/// Most bytes of search terms. It bounds what the word count does not, the length of one
+/// word, and the text that is tokenized to count them.
 const MAX_TERM_BYTES: usize = 4096;
+
+/// The tokenizer of `sections_fts` in `schema.sql`.
+const TOKENIZER: &str = "porter unicode61";
+
+/// How many words FTS5 reads in `terms`. It is asked itself, since no rule on `char`
+/// agrees with its tables.
+fn count_tokens(terms: &str) -> Result<i64> {
+    let scratch = Connection::open_in_memory()?;
+    scratch.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE terms USING fts5(text, tokenize='{TOKENIZER}');
+         CREATE VIRTUAL TABLE tokens USING fts5vocab(terms, 'instance');"
+    ))?;
+    scratch.execute("INSERT INTO terms VALUES (?1)", [terms])?;
+    Ok(scratch.query_row("SELECT COUNT(*) FROM tokens", [], |row| row.get(0))?)
+}
 
 /// Sections with text, of active Pages, matching every term, best first, while they fit
 /// `max_words`.
@@ -40,20 +55,15 @@ pub fn select_sections(
             "the search terms are empty".to_string(),
         ));
     }
-    let words = terms.split(|c: char| !c.is_alphanumeric());
-    if words
-        .filter(|w| !w.is_empty())
-        .nth(MAX_TERM_WORDS)
-        .is_some()
-    {
-        return Err(VaultError::Validation(format!(
-            "the search terms are too long: at most {MAX_TERM_WORDS} words"
-        )));
-    }
     if terms.len() > MAX_TERM_BYTES {
         return Err(VaultError::Validation(format!(
             "the search terms are too long: at most {} KiB",
             MAX_TERM_BYTES / 1024
+        )));
+    }
+    if count_tokens(&terms)? > MAX_TERM_WORDS {
+        return Err(VaultError::Validation(format!(
+            "the search terms are too long: at most {MAX_TERM_WORDS} words"
         )));
     }
     if max_words == 0 {
@@ -280,6 +290,66 @@ mod tests {
         for long in [format!("{most}word"), "a.".repeat(65), "a-".repeat(65)] {
             let err = pick(&vault, &long, &[], 100).expect_err("65").to_string();
             assert!(err.contains("at most 64 words"), "{err}");
+        }
+    }
+
+    /// `is_alphanumeric` is true of these; FTS5 splits on them.
+    #[test]
+    fn words_are_what_the_index_tokenizer_splits_off() {
+        let vault = Vault::new();
+        vault.source("docs", &[("a.md", "# A\n\nzebra\n")]);
+        for long in ["a\u{24b6}".repeat(1000) + "zebra", "a\u{93e}".repeat(65)] {
+            let err = pick(&vault, &long, &[], 100).expect_err("long").to_string();
+            assert!(err.contains("at most 64 words"), "{err}");
+        }
+        // Terms of ordinary length in any script are searched for, not refused.
+        for terms in [
+            "डेटा मॉडल को क्रमिक रूप से अद्यतन करना",
+            "การปรับปรุงข้อมูลแบบเพิ่มส่วน",
+            "modèle incrémental mis à jour élève naïve",
+            "增量模型 数据更新 インクリメンタル 모델",
+        ] {
+            let err = pick(&vault, terms, &[], 100)
+                .expect_err("no match")
+                .to_string();
+            assert!(err.contains("no Section"), "{terms}: {err}");
+        }
+    }
+
+    /// Every character once between two letters, against the index the vault searches.
+    #[test]
+    fn the_word_count_is_the_index_tokenizers_for_every_character() {
+        let index = Connection::open_in_memory().expect("db");
+        index
+            .execute_batch(include_str!("../db/schema.sql"))
+            .expect("schema");
+        index
+            .execute_batch("CREATE VIRTUAL TABLE tokens USING fts5vocab(sections_fts, 'instance')")
+            .expect("vocab");
+        let all: Vec<char> = ('\u{1}'..=char::MAX).collect();
+        for chunk in all.chunks(256) {
+            let text: String = chunk.iter().map(|c| format!("a{c}a ")).collect();
+            index
+                .execute(
+                    "INSERT INTO sections_fts(sections_fts) VALUES ('delete-all')",
+                    [],
+                )
+                .expect("clear");
+            index
+                .execute(
+                    "INSERT INTO sections_fts(rowid, heading_path, content_md) VALUES (1, '', ?1)",
+                    [&text],
+                )
+                .expect("index");
+            let indexed: i64 = index
+                .query_row("SELECT COUNT(*) FROM tokens", [], |row| row.get(0))
+                .expect("count");
+            assert_eq!(
+                count_tokens(&text).expect("tokens"),
+                indexed,
+                "from U+{:04X}",
+                u32::from(chunk[0])
+            );
         }
     }
 

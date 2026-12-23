@@ -1,5 +1,3 @@
-pub use crate::escape;
-
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +8,7 @@ pub use crate::skill::SkillTarget;
 
 use crate::config::VaultConfig;
 use crate::db::{execute_readonly_query, QueryResult};
+use crate::escape::format_terminal_escaped;
 use crate::ingest::safety::{DocInput, DocKind, MAX_RAW_HTML_BYTES};
 use crate::ingest::{
     self, parse_duration_secs, sanitize_document, SafetyLevel, SafetyReport, SourceDetail,
@@ -20,7 +19,6 @@ use crate::sources::{
     AddSourceParams, MutationPolicy, Removal, SourceLifecycle, SourceSyncResult, SyncOutcome,
     UpdateOutcome, UpdateSourceParams,
 };
-use escape::format_terminal_escaped;
 
 /// Local knowledge vault & MCP server for documentation sites and Markdown folders.
 #[derive(Debug, Parser)]
