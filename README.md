@@ -296,6 +296,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel inspect <FILE\|-> [--as html\|md] [--safety-level L]` | Dry-run the sanitizer on a local file or stdin (default level `high`) and print each snippet a rule would strip. Writes and fetches nothing. |
 | `citadel list [--json] [--totals]` | List configured sources, page counts, health status, safety level (`SAFETY`), pages with stripped content (`STRIPS`), and the storage size of each source (`SIZE` column, an estimate in B/KB/MB/GB), with a total line under the table: `Sources: 412.0 MB · database file: 530.4 MB`. `--json` adds `size_bytes` per source; `--totals` prints only the total line (`--totals --json`: `sources_bytes`, `database_file_bytes`). |
 | `citadel show <NAME> [--json]` | Inspect source details, safety level (pages pending re-sanitization, pages with strips), size breakdown (page text, sections, search index, last changes), recent sync runs, and stale/error pages. |
+| `citadel impact [PATH] [--since D] [--exclude GLOB]... [--check] [--json]` | List the files under `PATH` (default `.`) that cite a documentation page which is gone, failing or changed (see [Doc impact](#doc-impact)). |
 | `citadel sync [NAME \| --all] [--prune]` | Manually sync one or all sources (optionally pruning stale pages). |
 | `citadel rm <NAME> [--yes]` | Remove a source and cascade-delete its indexed pages. |
 | `citadel query "<SQL>" [--limit N] [--format table\|json\|csv]` | Run a read-only SQLite/FTS5 query against the vault (default 50 rows, max 200). |
@@ -309,6 +310,21 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux). |
 
 All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the vault data directory.
+
+### Doc impact
+
+`citadel impact` reads the `http(s)://` URLs in your files and looks each one up among the vault's stored pages. It reports pages that are `gone` (stale), `failing` (last fetch failed) or `changed` (a change recorded within `--since`, default `30d`), with the `file:line` places that cite them. It only reads: nothing is fetched, so run `citadel sync` first for fresh results. With `--check` it exits 1 when a page is affected, for example in a scheduled CI job that keeps its vault between runs (a new vault has no history, so nothing is `changed` there):
+
+```bash
+citadel sync --all
+citadel impact . --since 7d --check
+```
+
+Limits:
+
+- `--since` is one window for the whole run; it does not know when each file was written.
+- `.gitignore` is not read. Hidden directories (except `.github`), `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__`, symlinks, binary files and files over 1 MiB are skipped; add more with `--exclude` (`*` also matches `/`).
+- Line counts of a diff cut at 64 KB are too low and are shown as `12+`.
 
 ### Update checks
 

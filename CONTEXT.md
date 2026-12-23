@@ -104,3 +104,7 @@ _Avoid_: duplicate URL
 
 **Error page**:
 A Page whose latest fetch or parse failed, including a body that was cut off (truncated). It keeps its last good content.
+
+**Doc impact**:
+The local files that cite a Page which is Stale, an Error page or recently changed.
+_Avoid_: link check, broken links

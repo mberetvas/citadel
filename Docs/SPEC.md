@@ -139,6 +139,9 @@ src/
       html.rs        # (`lol_html`) and Stage B Markdown pass (`pulldown-cmark`)
       markdown.rs
       stamp.rs       # `SafetyStamp`: a Page's applied levels vs its Source (pending, replayable)
+  impact/            # `citadel impact`: which local files cite Pages that changed, failed or vanished
+    mod.rs           # URL-to-Page matching, verdicts and the report (reads through `ingest::read`)
+    scan.rs          # The file walk and URL extraction
   cli/
     mod.rs           # clap commands and their output
     escape.rs        # Terminal escaping of remote text (controls, ESC, covert Unicode)
@@ -554,6 +557,9 @@ citadel
   inspect <file|-> [--as html|md] [--safety-level <level>]  # dry run, no vault (default high)
   list [--json] [--totals]        # sources table with SIZE column and a total line; --totals: total line only
   show <name> [--json]            # source details, size breakdown, sync history, stale/error pages
+  impact [<path>] [--since <duration>] [--exclude <glob>...] [--check] [--json]
+                                  # files citing Pages that are gone, failing or changed
+                                  # (default: ".", 30d); --check exits 1 if any
   sync [<name>] [--all] [--prune] # manual sync; --all reports every source, exits 1 if any failed
   rm <name> [--yes]               # remove source and cascade stored pages
                                   # add/sync refuse Private origins (loopback, RFC1918,
@@ -587,6 +593,15 @@ citadel
 - `edit` lowering a level prints that stripped text returns only with a Sync; on a Source whose Sync claim is held, an `edit` with `--safety-level`, `--render-js`, `--include`/`--clear-include` or `--sync` fails and changes nothing; an `edit` of only other fields still applies.
 - A `render_js` Source in a build without the `chrome` feature warns that stylesheet-hidden content cannot be detected.
 - `citadel update` reminds the user to refresh installed skills (`citadel skill install --global --force`, or `citadel skill install --force` in a project with its own copy) and names `citadel doctor`, which lists outdated copies.
+
+### Doc impact (`citadel impact`)
+`src/impact/` joins the URLs cited in local files with the stored Pages, offline: it reads through `ingest::read` and never writes, fetches or runs `git`. A missing vault is not created.
+
+- **Scan:** `PATH` (a file or a directory) is walked in sorted order. Skipped: symlinks, hidden directories except `.github`, `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__`, `--exclude` matches (relative path; `*` matches `/`), files over 1 MiB and files with a NUL byte in their first 8 KiB; `.gitignore` is not read. A `PATH` named explicitly is scanned whatever it is called. An unreadable file or directory is a warning; a missing `PATH` is an error.
+- **URLs:** `http(s)://` up to whitespace, a control character, a quote, a backtick or one of `<>\{}|^`, cut at the first `)` or `]` it did not open, without trailing `.,;:!?*_`.
+- **Matching:** the fragment, the difference between `http` and `https`, and a trailing `/`, `/index.html`, `/index.htm` or `/index` are ignored. A URL with a query falls back to the Page without one. A Page stored by several Sources counts once per Source; equal URIs within one Source are copies of one document, and the active one speaks for them.
+- **Verdict:** `gone` (Stale page), `failing` (Error page), `changed` (active, with a change recorded within `--since`; a Page's first content is not a change), else `current`. Line counts come from the stored diff: `diff_truncated` marks a diff cut at 64 KB, and they are `null` when the diff was omitted because the safety policy tightened.
+- **Output:** the affected Pages by verdict, URI and Source with their `file:line` citations, then the counts; `--json` prints `{pages, summary, warnings}`. `--check` exits 1 when any Page is affected.
 
 ### Source Storage Size (`list`, `show`)
 How much storage each Source takes, read through `ingest::read` and `src/ingest/size.rs` (read-only, one aggregate query per part grouped by Source; `v_sources` and the MCP contracts do not change). Design: [source-storage-size-spec](./NewFeatures/source-storage-size-spec.md).
