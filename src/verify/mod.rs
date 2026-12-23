@@ -1757,10 +1757,31 @@ mod tests {
                 "is the system drive",
                 true,
             ),
-            // A tag may stand behind a list marker and a tab.
             (
-                "<ul>\n-\t<p>The **port** is always fixed</p>\n</ul>",
-                "The port is always fixed",
+                "<p><code>C:\\</code> is **the** system drive</p>",
+                "`C:\\` is the system drive",
+                true,
+            ),
+            (
+                "<div><pre>a <i>b</i> **c** d</pre></div>",
+                "`a b **c** d`",
+                true,
+            ),
+            (
+                "<div><code>a <code> **b** c</code></div>",
+                "`a **b** c`",
+                true,
+            ),
+            // Its closing tag may only stand before it.
+            (
+                "<div></code> <code> the **port** is fixed</div>",
+                "the port is fixed",
+                true,
+            ),
+            // What never ends starts no block that is left unread, also in a list.
+            (
+                "<ul>\n-\t<!-- the **port** is fixed\n</ul>",
+                "the port is fixed",
                 true,
             ),
             // Autolinks are links.
@@ -1808,6 +1829,17 @@ mod tests {
             ("<Tab>\n~~~~\nmake\n\n~~~\nrm <path> now please\n~~~~\n</Tab>", "`rm <path> now please`", true),
             // A tag over several lines is one tag, whatever its lines start with.
             ("<div>\n<Card\n  title=\"x\"\n>The **port** is fixed</Card>\n</div>", "The port is fixed", true),
+            (
+                "<div>\nThe port <Tip\n  title=\"x\"\n>is **fixed**</Tip> today\n</div>",
+                "The port is fixed today",
+                true,
+            ),
+            // A line break is no end of a paragraph.
+            (
+                "<table><tr><td>**The port<br>is fixed**</td></tr></table>",
+                "The port is fixed",
+                true,
+            ),
             // A comment is hidden whole, lists and blank lines in it included.
             ("<div>\n<!-- to do:\n- say the port is fixed\n-->\n</div>", "say the port is fixed", false),
             ("<!-- to do:\n\n- say the port is fixed\n\n# for now\n-->", "say the port is fixed", false),
