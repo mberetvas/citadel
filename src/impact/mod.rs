@@ -924,6 +924,16 @@ mod tests {
     }
 
     #[test]
+    fn local_pages_are_passed_over_not_read_as_the_end() {
+        let f = Fixture::new();
+        // A relative path sorts before every URL.
+        f.page(1, "a.md", "active");
+        f.page(1, "https://ex.com/a", "stale");
+        f.cite("a.md", "https://ex.com/a");
+        assert_eq!(f.run().summary.gone, 1);
+    }
+
+    #[test]
     fn a_window_of_zero_is_refused() {
         let f = Fixture::new();
         let err = impact(&f.config, f.repo.path(), 0, &[]).expect_err("zero");
