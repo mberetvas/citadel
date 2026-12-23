@@ -16,6 +16,7 @@ use crate::ingest::{
     self, parse_duration_secs, sanitize_document, SafetyLevel, SafetyReport, SourceDetail,
     SourceSummary, SyncSummary,
 };
+use crate::plural;
 use crate::setup::agents::{AgentKind, McpTransport, SetupComponents, SetupScope};
 use crate::sources::{
     AddSourceParams, MutationPolicy, Removal, SourceLifecycle, SourceSyncResult, SyncOutcome,
@@ -1001,14 +1002,6 @@ fn write_sync_summary<W: Write>(out: &mut W, sum: &SyncSummary) -> std::io::Resu
         writeln!(out, "Warning: {}", format_terminal_escaped(warning))?;
     }
     Ok(())
-}
-
-pub(crate) fn plural(count: usize) -> &'static str {
-    if count == 1 {
-        ""
-    } else {
-        "s"
-    }
 }
 
 /// "1 page with strips" / "3 pages with strips".

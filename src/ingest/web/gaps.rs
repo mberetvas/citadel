@@ -9,13 +9,13 @@ use serde::Serialize;
 use url::Url;
 
 use super::{markdown_twin_urls, trim_index, web_origin_and_scope, WebScope};
-use crate::cli::plural;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::normalize::split_yaml_frontmatter;
 use crate::ingest::{
     all_sources, find_source_by_name, read_vault, stored_count, SourceKind, SourceRecord,
 };
+use crate::plural;
 use crate::sources::MAX_ALLOWED_PAGES;
 
 /// The host an older version of the converter resolved relative links against.
