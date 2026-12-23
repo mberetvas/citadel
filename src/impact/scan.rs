@@ -227,9 +227,34 @@ fn extract_urls(line: &str) -> Vec<&str> {
         if line[end..].starts_with('{') {
             continue;
         }
-        urls.push(line[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']));
+        let (before, url) = (&line[..start], &line[start..end]);
+        // `<…>` delimits a URL exactly (RFC 3986, appendix C).
+        let delimited = before.ends_with('<') && line[end..].starts_with('>');
+        urls.push(if delimited {
+            url
+        } else {
+            trim_punctuation(url, before)
+        });
     }
     urls
+}
+
+/// `url` without the punctuation of the sentence or the emphasis around it. A URL is not
+/// expected to end in `*`; a trailing `_` may well be part of one (`__main__`), so it is
+/// emphasis only as far as one stands `before` the URL.
+fn trim_punctuation<'a>(mut url: &'a str, before: &str) -> &'a str {
+    let marks = &before[before.trim_end_matches(['*', '_']).len()..];
+    let mut underscores = marks.matches('_').count();
+    loop {
+        url = url.trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
+        match url.strip_suffix('_') {
+            Some(shorter) if underscores > 0 => {
+                url = shorter;
+                underscores -= 1;
+            }
+            _ => return url,
+        }
+    }
 }
 
 /// Delimiters, and the typographic marks prose puts around a link: a cited URL ends at
@@ -303,7 +328,7 @@ mod tests {
 
     #[test]
     fn trailing_punctuation_is_not_part_of_a_url() {
-        for tail in [".", ",", ";", ":", "!", "?", "*", "_", "?!.;"] {
+        for tail in [".", ",", ";", ":", "!", "?", "*", "**", "?!.;"] {
             assert_eq!(
                 extract_urls(&format!("https://ex.com/a{tail} b")),
                 ["https://ex.com/a"],
@@ -313,6 +338,45 @@ mod tests {
         // Brackets are counted apart from parentheses.
         assert_eq!(extract_urls("https://ex.com/a(]b)"), ["https://ex.com/a("]);
         assert_eq!(extract_urls("https://ex.com/a[)b]"), ["https://ex.com/a["]);
+    }
+
+    #[test]
+    fn an_underscore_ends_a_url_only_when_it_closes_one_before_it() {
+        let main = "https://ex.com/__main__";
+        for (line, url) in [
+            (main.to_string(), main),
+            (format!("see {main}."), main),
+            (format!("_{main}_"), main),
+            (format!("__{main}__"), main),
+            (format!("**{main}**"), main),
+            (format!("_**{main}**_."), main),
+            (format!("**_{main}_**"), main),
+            // No more than stand before it.
+            ("_https://ex.com/a__".to_string(), "https://ex.com/a_"),
+            ("x_ https://ex.com/a_".to_string(), "https://ex.com/a_"),
+            // Emphasis around a longer phrase: `*` still ends the URL, `_` cannot.
+            ("**see https://ex.com/a**".to_string(), "https://ex.com/a"),
+            ("_see https://ex.com/a_".to_string(), "https://ex.com/a_"),
+        ] {
+            assert_eq!(extract_urls(&line), [url], "{line}");
+        }
+    }
+
+    #[test]
+    fn angle_brackets_delimit_a_url_exactly() {
+        for tail in [".", ",", ";", ":", "!", "?", "*", "_"] {
+            let url = format!("https://ex.com/a{tail}");
+            assert_eq!(extract_urls(&format!("<{url}>")), [url.as_str()]);
+        }
+        assert_eq!(extract_urls("_<https://ex.com/a_>_"), ["https://ex.com/a_"]);
+        // Both brackets have to be there.
+        for line in [
+            "<https://ex.com/a. x>",
+            "<p>https://ex.com/a.</p>",
+            "https://ex.com/a.>",
+        ] {
+            assert_eq!(extract_urls(line), ["https://ex.com/a"], "{line}");
+        }
     }
 
     #[test]

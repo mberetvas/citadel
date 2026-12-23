@@ -114,36 +114,14 @@ impl UrlKey {
         })
     }
 
-    /// The addresses a Page this URL cites may be stored at, best first: the URL itself,
-    /// without its query, then the page a Markdown address belongs to and every Markdown
-    /// form of that page. A Sync stores a twin at the HTML page's URL.
-    fn candidates(&self) -> Vec<Self> {
-        let plain = Self {
-            query: None,
+    /// This key for the document rather than one of its spellings.
+    fn document(&self) -> Self {
+        Self {
+            path: document_path(&self.path).to_vec(),
             ..self.clone()
-        };
-        // A key path never ends in an index name, so what is left names the page.
-        // Of the endings that fit, the longest leaves the shortest rest.
-        let page = MARKDOWN_FORMS
-            .iter()
-            .filter_map(|form| plain.path.strip_suffix(form.as_bytes()))
-            .min_by_key(|page| page.len())
-            .unwrap_or(&plain.path);
-        let forms = [""].iter().chain(&MARKDOWN_FORMS).map(|form| Self {
-            path: [page, form.as_bytes()].concat(),
-            ..plain.clone()
-        });
-        // Without a query the first two are the same address, which is harmless.
-        [self.clone(), plain.clone()]
-            .into_iter()
-            .chain(forms)
-            .collect()
+        }
     }
 }
-
-/// What a page's path ends with in the addresses of its Markdown forms, in the order they
-/// are looked up.
-const MARKDOWN_FORMS: [&str; 4] = [".md", "/index.md", "/index.html.md", "/index.htm.md"];
 
 /// A path or query as the bytes it stands for, so that two spellings compare equal. An
 /// escape of a byte in `reserved` stays an escape, with upper-case digits: written out,
@@ -195,11 +173,25 @@ fn without_slashes(mut path: &[u8]) -> &[u8] {
     path
 }
 
+/// `path` without its trailing `/`s, index names and `.md`, until none is left: a Sync
+/// stores a Markdown twin at its HTML page's URL, so every such spelling is one document.
+fn document_path(mut path: &[u8]) -> &[u8] {
+    loop {
+        path = without_index(path);
+        let Some(shorter) = path.strip_suffix(b".md") else {
+            return path;
+        };
+        path = shorter;
+    }
+}
+
 /// One stored Page that a cited URL can match.
 struct StoredPage {
     id: i64,
     source: String,
     uri: String,
+    /// The path of the URI's [`UrlKey`].
+    spelling: Vec<u8>,
     verdict: Verdict,
     changed_at: Option<String>,
 }
@@ -265,26 +257,36 @@ fn match_pages(
     after_index();
     let mut hits: BTreeMap<i64, (&StoredPage, BTreeSet<Citation>)> = BTreeMap::new();
     for (key, citations) in cited {
-        let candidates = key.candidates();
-        let Some(found) = candidates.iter().find_map(|at| index.get(at)) else {
+        // The document with the cited query, then, for a URL with one, without it.
+        let exact = key.document();
+        let plain = exact.query.is_some().then(|| UrlKey {
+            query: None,
+            ..exact.clone()
+        });
+        let groups: Vec<_> = [Some(exact), plain]
+            .into_iter()
+            .flatten()
+            .filter_map(|document| index.get(&document))
+            .collect();
+        let Some(matched) = groups.first() else {
             summary.not_in_vault += 1;
             continue;
         };
-        for (source, page) in found {
-            // A Stale Page may be a copy a Sync merged into another: then the document is
-            // still there.
-            let page = match page.verdict {
-                Verdict::Gone => candidates
-                    .iter()
-                    .filter_map(|at| index.get(at)?.get(source))
-                    .find(|live| live.verdict != Verdict::Gone)
-                    .unwrap_or(page),
-                _ => page,
-            };
-            hits.entry(page.id)
-                .or_insert_with(|| (page, BTreeSet::new()))
-                .1
-                .extend(citations.iter().cloned());
+        for source in matched.keys() {
+            let best = groups
+                .iter()
+                .enumerate()
+                .flat_map(|(group, sources)| {
+                    let pages = sources.get(source).into_iter().flatten();
+                    pages.map(move |page| (group, page))
+                })
+                .min_by_key(|&(group, page)| rank(page, group, &key.path));
+            if let Some((_, page)) = best {
+                hits.entry(page.id)
+                    .or_insert_with(|| (page, BTreeSet::new()))
+                    .1
+                    .extend(citations.iter().cloned());
+            }
         }
     }
 
@@ -326,13 +328,11 @@ fn match_pages(
     Ok(affected)
 }
 
-/// The vault's Pages by URL, one per Source: URIs of one Source that compare equal are
-/// copies of one document (a Sync marks a merged URL alias Stale), so the active one
-/// speaks for it, a changed one first, then an Error page, then a Stale one.
+/// The vault's Pages by document, then by Source, each in URI order.
 fn index_pages(
     conn: &Connection,
     since_secs: i64,
-) -> Result<HashMap<UrlKey, BTreeMap<i64, StoredPage>>> {
+) -> Result<HashMap<UrlKey, BTreeMap<i64, Vec<StoredPage>>>> {
     // A revision of an empty previous hash is the first content of a Page whose first
     // fetch failed, not a change.
     let mut stmt = conn.prepare(
@@ -345,7 +345,7 @@ fn index_pages(
          ORDER BY p.uri",
     )?;
     let mut rows = stmt.query(params![since_secs])?;
-    let mut index: HashMap<UrlKey, BTreeMap<i64, StoredPage>> = HashMap::new();
+    let mut index: HashMap<UrlKey, BTreeMap<i64, Vec<StoredPage>>> = HashMap::new();
     while let Some(row) = rows.next()? {
         let uri: String = row.get(3)?;
         let Some(key) = UrlKey::parse(&uri) else {
@@ -362,29 +362,35 @@ fn index_pages(
             id: row.get(0)?,
             source: row.get(2)?,
             uri,
+            spelling: key.path.clone(),
             verdict,
             changed_at: row.get(5)?,
         };
-        let by_source = index.entry(key).or_default();
-        let source_id = row.get(1)?;
-        if by_source
-            .get(&source_id)
-            .is_none_or(|held| preference(page.verdict) < preference(held.verdict))
-        {
-            by_source.insert(source_id, page);
-        }
+        let by_source = index.entry(key.document()).or_default();
+        by_source.entry(row.get(1)?).or_default().push(page);
     }
     Ok(index)
 }
 
-/// Which of one Source's copies of a document to report: the lowest.
-fn preference(verdict: Verdict) -> u8 {
-    match verdict {
+/// Which of one Source's Pages of a document to report: the lowest, then the first. A Sync
+/// marks a copy it merged Stale, so any live Page speaks before a Stale one; then one with
+/// the cited query (`group` 0), the cited spelling, the page before a Markdown address, and
+/// a changed Page before an unchanged one and an Error page.
+fn rank(page: &StoredPage, group: usize, cited: &[u8]) -> (bool, usize, u8, u8) {
+    let spelling = if page.spelling == cited {
+        0
+    } else if !page.spelling.ends_with(b".md") {
+        1
+    } else {
+        2
+    };
+    let state = match page.verdict {
         Verdict::Changed => 0,
         Verdict::Current => 1,
         Verdict::Failing => 2,
         Verdict::Gone => 3,
-    }
+    };
+    (page.verdict == Verdict::Gone, group, spelling, state)
 }
 
 /// Lines added and removed by a stored unified diff: those inside its hunks, less a line
@@ -686,42 +692,47 @@ mod tests {
         }
     }
 
+    /// `base` with every run of up to three of the endings that do not change the document.
+    fn spellings(base: &str) -> Vec<String> {
+        let endings = ["/", "/index", "/index.html", "/index.htm", ".md"];
+        let mut all = vec![base.to_string()];
+        let mut last = all.clone();
+        for _ in 0..3 {
+            last = last
+                .iter()
+                .flat_map(|path| endings.map(|ending| format!("{path}{ending}")))
+                .collect();
+            all.extend(last.clone());
+        }
+        all
+    }
+
     #[test]
-    fn every_address_of_a_document_finds_every_other() {
-        let endings = [
-            "/c",
-            "/c/",
-            "/c/index",
-            "/c/index.html",
-            "/c/index.htm",
-            "/c.md",
-            "/c/index.md",
-            "/c/index.html.md",
-            "/c/index.htm.md",
-        ];
-        for cited in endings {
-            for stored in endings {
-                // The only Page stored: it is found. Beside a Stale Page at the cited
-                // address, the live one speaks for the document.
-                for beside_stale in [false, true] {
-                    let f = Fixture::new();
-                    if beside_stale && cited != stored {
-                        f.page(1, &format!("https://ex.com{cited}"), "stale");
-                        f.page(1, &format!("https://ex.com{stored}"), "active");
-                    } else {
-                        f.page(1, &format!("https://ex.com{stored}"), "stale");
-                    }
-                    f.cite("a.md", &format!("https://ex.com{cited}"));
-                    let s = f.run().summary;
-                    let live = usize::from(beside_stale && cited != stored);
-                    assert_eq!(
-                        (s.not_in_vault, s.gone, s.current),
-                        (0, 1 - live, live),
-                        "cited {cited}, stored {stored}, beside a stale one: {beside_stale}"
-                    );
-                }
+    fn every_spelling_of_a_document_finds_every_other() {
+        for base in ["/", "/c", "/docs/c"] {
+            let all = spellings(base);
+            let cited: String = all
+                .iter()
+                .map(|path| format!("https://ex.com{path}\n"))
+                .collect();
+            for stored in &all {
+                let f = Fixture::new();
+                f.page(1, &format!("https://ex.com{stored}"), "stale");
+                f.cite("a.md", &cited);
+                let report = f.run();
+                assert_eq!(report.summary.not_in_vault, 0, "stored {stored}");
+                assert_eq!(report.summary.gone, 1, "stored {stored}");
+                assert_eq!(report.pages[0].cited_at.len(), all.len(), "{stored}");
             }
         }
+        // The bases stay documents of their own.
+        let f = Fixture::new();
+        f.page(1, "https://ex.com/c", "stale");
+        f.cite(
+            "a.md",
+            "https://ex.com/ https://ex.com/docs/c https://ex.com/cmd",
+        );
+        assert_eq!(f.run().summary.not_in_vault, 3);
     }
 
     #[test]
@@ -732,12 +743,14 @@ mod tests {
             ("/a?v=1", ["/a.md", "/a"], "/a"),
             ("/a.md", ["/a", "/a.md"], "/a.md"),
             ("/a", ["/a/index.md", "/a.md"], "/a.md"),
-            ("/a", ["/a/index.html.md", "/a/index.md"], "/a/index.md"),
+            // Between Markdown addresses, neither the cited one: the lowest URI.
             (
                 "/a",
-                ["/a/index.htm.md", "/a/index.html.md"],
+                ["/a/index.md", "/a/index.html.md"],
                 "/a/index.html.md",
             ),
+            // The cited spelling before the page.
+            ("/a/index.md", ["/a", "/a/index.md"], "/a/index.md"),
             // Without its query before the page of a Markdown address.
             ("/a.md?v=1", ["/a", "/a.md"], "/a.md"),
             // The page before its other Markdown forms.
