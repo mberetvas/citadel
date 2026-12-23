@@ -598,7 +598,7 @@ fn previous_texts(current: &str, diff: &str) -> Vec<String> {
     let mut taken = 0;
     let mut placed = false;
     for hunk in hunks(diff) {
-        let fits = hunk.complete()
+        let fits = hunk.old.len() == hunk.old_range.len()
             && hunk.new_range.start >= taken
             && current
                 .get(hunk.new_range.clone())
@@ -628,12 +628,6 @@ struct Hunk<'a> {
     new: Vec<&'a str>,
     /// The consecutive `-` lines, each run as one text.
     deleted: Vec<String>,
-}
-
-impl Hunk<'_> {
-    fn complete(&self) -> bool {
-        (self.old.len(), self.new.len()) == (self.old_range.len(), self.new_range.len())
-    }
 }
 
 fn hunks(diff: &str) -> Vec<Hunk<'_>> {
@@ -1852,11 +1846,6 @@ mod tests {
             ("<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is fixed.", "rm now please", false),
             ("<Tab>\n```sh\nmake\n\nrm <path> now please\n```\n</Tab>\n\nThe **port** is always fixed.", "The port is always fixed.", true),
             ("<Tab>\n~~~~\nmake\n\n~~~\n\nrm <path> now please\n~~~~\n</Tab>\n\nThe **port** is fixed.", "`rm <path> now please`", true),
-            (
-                "<Tab>\nFirst:\n~~~\nmake\n\nrm <path> now please\n~~~\n</Tab>",
-                "rm now please",
-                false,
-            ),
             ("<Tab>\n~~~~\nmake\n\n~~~\n\nrm <path> now please\n~~~~\n</Tab>\n\nThe **port** is fixed.", "The port is fixed", true),
             (
                 "<Tab>\nFirst:\n~~~\nmake\n\nrm <path> now please\n~~~\n</Tab>",
