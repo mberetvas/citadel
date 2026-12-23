@@ -338,6 +338,8 @@ pub struct SourceGaps {
     pub name: String,
     /// Stored Pages of every status.
     pub pages: u64,
+    /// Active Pages whose links were read. None read means nothing was checked.
+    pub active_pages: u64,
     pub max_pages: u32,
     /// Why the Source could not be checked.
     pub error: Option<String>,
@@ -438,7 +440,13 @@ fn host_label(url: &Url) -> String {
 }
 
 /// One Source's gaps, each list cut to `limit`.
-fn source_gaps(source: &SourceRecord, pages: u64, tally: Tally, limit: usize) -> SourceGaps {
+fn source_gaps(
+    source: &SourceRecord,
+    pages: u64,
+    active_pages: u64,
+    tally: Tally,
+    limit: usize,
+) -> SourceGaps {
     let gaps: Vec<&Gap> = tally.0.values().collect();
     let of_kind = |kind| -> Vec<&Gap> { gaps.iter().copied().filter(|g| g.kind == kind).collect() };
     let missed_gaps = of_kind(GapKind::Missed);
@@ -474,7 +482,8 @@ fn source_gaps(source: &SourceRecord, pages: u64, tally: Tally, limit: usize) ->
     });
 
     SourceGaps {
-        hint: hint(source, pages, &totals, top_is_excluded),
+        hint: hint(source, pages, active_pages, &totals, top_is_excluded),
+        active_pages,
         out_of_scope_groups: prefixes.len(),
         external_groups: hosts.len(),
         missed,
@@ -506,6 +515,7 @@ fn unchecked(source: &SourceRecord, pages: u64) -> SourceGaps {
     SourceGaps {
         name: source.name.clone(),
         pages,
+        active_pages: 0,
         max_pages: source.max_pages,
         error: None,
         missed: Vec::new(),
@@ -522,6 +532,7 @@ fn unchecked(source: &SourceRecord, pages: u64) -> SourceGaps {
 fn hint(
     source: &SourceRecord,
     pages: u64,
+    active_pages: u64,
     totals: &GapTotals,
     top_is_excluded: bool,
 ) -> Option<String> {
@@ -535,6 +546,10 @@ fn hint(
             format!("citadel {verb} {name}{options}")
         }
     };
+    // Nothing was read: only a Sync can give this Source links to check.
+    if active_pages == 0 {
+        return Some(format!("Run `{}`.", command("sync", "")));
+    }
     if totals.missed > 0 {
         // The vault does not record whether a crawl used up its budget, which counts pages
         // received, not Pages stored: neither remark can state it.
@@ -554,8 +569,8 @@ fn hint(
             };
             format!(
                 "Run `{}`. If some stay missed, check the page budget (twins, redirects and \
-                 duplicates use it too; {raise}), max depth, robots.txt, redirects and relative \
-                 links.",
+                 duplicates use it too; {raise}), max depth, robots.txt, redirects, duplicates and \
+                 relative links.",
                 command("sync", "")
             )
         } else {
@@ -757,6 +772,7 @@ fn check_source(
         }
     };
     let mut uncovered = BTreeSet::new();
+    let mut active_pages = 0;
     for_each_batch(
         |after| {
             read_vault(
@@ -768,6 +784,7 @@ fn check_source(
         |page| page.id,
         // Parsed outside the timed read; the text is dropped with the batch.
         |batch| {
+            active_pages += batch.len() as u64;
             for page in &batch {
                 let links = page_links(&page.uri, &page.markdown);
                 collect_uncovered(&scope, stored, page.id, links, &mut uncovered);
@@ -779,7 +796,7 @@ fn check_source(
     let now = stored_keys(config, Some(source.id), URI_BATCH)?;
     let tally = Tally::of(&scope, &now, uncovered);
     let pages = page_count(config, source.id)?;
-    Ok(source_gaps(source, pages, tally, limit))
+    Ok(source_gaps(source, pages, active_pages, tally, limit))
 }
 
 #[cfg(test)]
@@ -954,7 +971,7 @@ mod tests {
             collect_uncovered(&scope, &stored, *id, links, &mut uncovered);
         }
         let tally = Tally::of(&scope, &stored, uncovered);
-        source_gaps(source, stored_pages, tally, limit)
+        source_gaps(source, stored_pages, pages.len() as u64, tally, limit)
     }
 
     #[test]
@@ -1058,12 +1075,12 @@ mod tests {
             hint,
             "Run `citadel sync docs`. If some stay missed, check the page budget (twins, \
              redirects and duplicates use it too; `citadel edit docs --max-pages 600 --sync` \
-             raises it), max depth, robots.txt, redirects and relative links."
+             raises it), max depth, robots.txt, redirects, duplicates and relative links."
         );
         assert_hint_commands_parse(&hint);
         assert!(!hint.contains("--include"), "{hint}");
 
-        let none = report(&web_source(500, &[], &[]), &[], 3, &[], 10);
+        let none = report(&web_source(500, &[], &[]), &[], 3, &[(1, "No links.")], 10);
         assert_eq!(none.hint, None);
     }
 
@@ -1631,6 +1648,15 @@ mod tests {
         let gaps = report(&plain, &[], 1, &[(1, "[x](x)")], 10);
         assert_eq!(gaps.totals.missed, 1);
         assert_eq!(gaps.missed[0].url, "https://ex.com/docs/x");
+        // The query rule holds for every reading.
+        let gaps = report(
+            &plain,
+            &["https://ex.com/docs/p/x"],
+            1,
+            &[(1, "[x](x?tab=1)")],
+            10,
+        );
+        assert_eq!(gaps.totals.missed, 0);
         // A rooted link, or one with a host, means one thing.
         for md in [
             "[x](/docs/x)",
@@ -1651,7 +1677,7 @@ mod tests {
         let links = page_links("https://ex.com/docs/deep/page", "[o](other)");
         collect_uncovered(&scope, &stored, 1, links, &mut uncovered);
         let tally = Tally::of(&scope, &stored, uncovered);
-        let gaps = source_gaps(&web_source(500, &[], &[]), 1, tally, 10);
+        let gaps = source_gaps(&web_source(500, &[], &[]), 1, 1, tally, 10);
         assert_eq!(gaps.missed[0].url, "https://ex.com/docs/deep/other");
         let hint = gaps.hint.expect("hint");
         assert!(hint.contains("relative links"), "{hint}");
@@ -1922,6 +1948,7 @@ mod tests {
         collect_uncovered(&scope_of(&plain), &stored, 1, links, &mut uncovered);
         let gaps = source_gaps(
             &plain,
+            1,
             1,
             Tally::of(&scope_of(&plain), &stored, uncovered),
             10,

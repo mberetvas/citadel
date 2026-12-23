@@ -176,6 +176,7 @@ pub enum Commands {
     },
 
     /// Report links of web Sources' active pages to URLs no page is stored under. Reads only.
+    /// A Source without active pages is reported as not checked.
     Gaps {
         /// Web Source name (every web Source when omitted).
         name: Option<String>,
@@ -1318,9 +1319,14 @@ fn write_gaps<W: Write>(out: &mut W, report: &GapReport) -> std::io::Result<()> 
         if index > 0 {
             writeln!(out)?;
         }
+        let read = if source.error.is_none() && source.active_pages != source.pages {
+            format!(", {} read", source.active_pages)
+        } else {
+            String::new()
+        };
         writeln!(
             out,
-            "{}: {} stored (max_pages {})",
+            "{}: {} stored{read} (max_pages {})",
             source.name,
             counted(usize::try_from(source.pages).unwrap_or(usize::MAX), "page"),
             source.max_pages
@@ -1369,7 +1375,11 @@ fn write_gaps<W: Write>(out: &mut W, report: &GapReport) -> std::io::Result<()> 
             let left = source.external_groups - source.external.len();
             write_left_out(out, left)?;
         }
-        if source.missed.is_empty() && source.out_of_scope.is_empty() && source.external.is_empty()
+        if source.active_pages == 0 {
+            writeln!(out, "  no active pages to check")?;
+        } else if source.missed.is_empty()
+            && source.out_of_scope.is_empty()
+            && source.external.is_empty()
         {
             writeln!(out, "  no gaps")?;
         }
@@ -1925,6 +1935,7 @@ mod tests {
             serde_json::json!({"sources": [{
                 "name": "docs",
                 "pages": 1,
+                "active_pages": 1,
                 "max_pages": 100,
                 "error": null,
                 "missed": [
@@ -1936,8 +1947,8 @@ mod tests {
                 "totals": {"missed": 2, "out_of_scope": 1, "external": 1},
                 "hint": "Run `citadel sync docs`. If some stay missed, check the page budget \
                          (twins, redirects and duplicates use it too; `citadel edit docs \
-                         --max-pages 200 --sync` raises it), max depth, robots.txt, redirects \
-                         and relative links. A new Source or --include patterns would cover the top \
+                         --max-pages 200 --sync` raises it), max depth, robots.txt, redirects, \
+                         duplicates and relative links. A new Source or --include patterns would cover the top \
                          out-of-scope group. --include patterns replace the path prefix, so list \
                          that too.",
             }]})
@@ -1983,6 +1994,7 @@ mod tests {
             sources: vec![SourceGaps {
                 name: "docs".into(),
                 pages: 2,
+                active_pages: 2,
                 max_pages: 5,
                 error: None,
                 missed: vec![MissedUrl {
@@ -2057,6 +2069,64 @@ mod tests {
         let mut report = gap_report("a", 1);
         report.sources[0].pages = 0;
         assert!(gap_text(&report).starts_with("docs: 0 pages stored"));
+    }
+
+    #[test]
+    fn gaps_says_when_a_source_has_no_active_page_to_check() {
+        // (statuses of the stored Pages, header, active Pages, checked)
+        let cases: [(&[&str], &str, u64, bool); 4] = [
+            (&[], "docs: 0 pages stored (max_pages 500)", 0, false),
+            (
+                &["error", "error"],
+                "docs: 2 pages stored, 0 read (max_pages 500)",
+                0,
+                false,
+            ),
+            (
+                &["stale"],
+                "docs: 1 page stored, 0 read (max_pages 500)",
+                0,
+                false,
+            ),
+            (
+                &["active", "stale", "error"],
+                "docs: 3 pages stored, 1 read (max_pages 500)",
+                1,
+                true,
+            ),
+        ];
+        for (statuses, header, active, checked) in cases {
+            let vault = tempdir().expect("tempdir");
+            let conn = crate::db::open_rw_db(&vault.path().join("vault.db")).expect("db");
+            conn.execute_batch(
+                "INSERT INTO sources (name, kind, origin) VALUES ('docs', 'web', 'https://ex.com/docs')",
+            )
+            .expect("source");
+            for (n, status) in statuses.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO pages (source_id, uri, content_md, content_hash, status)
+                     VALUES (1, ?1, '', 'h', ?2)",
+                    [&format!("https://ex.com/docs/{n}"), *status],
+                )
+                .expect("page");
+            }
+            let text = run_args(vault.path(), &["gaps"]).expect("gaps");
+            assert!(text.starts_with(&format!("{header}\n")), "{text}");
+            let unchecked = "  no active pages to check\n  hint: Run `citadel sync docs`.\n";
+            assert_eq!(text.contains(unchecked), !checked, "{text}");
+            assert_eq!(text.contains("no gaps"), checked, "{text}");
+            let json = run_args(vault.path(), &["gaps", "--json"]).expect("json");
+            let json: serde_json::Value = serde_json::from_str(&json).expect("json");
+            let source = &json["sources"][0];
+            assert_eq!(source["active_pages"], active, "{source}");
+            assert_eq!(source["pages"], statuses.len(), "{source}");
+            let hint = if checked {
+                serde_json::Value::Null
+            } else {
+                "Run `citadel sync docs`.".into()
+            };
+            assert_eq!(source["hint"], hint, "{source}");
+        }
     }
 
     #[test]
