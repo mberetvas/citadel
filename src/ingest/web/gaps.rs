@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use rusqlite::Connection;
 use serde::Serialize;
 use url::Url;
@@ -19,7 +19,8 @@ use crate::sources::MAX_ALLOWED_PAGES;
 const PLACEHOLDER_HOST: &str = "example.net";
 
 /// The http(s) URLs a Page's Markdown links to, without fragments or credentials.
-/// pulldown-cmark reads no link inside code, and an image is not a link.
+/// pulldown-cmark reads no link inside code. An image is not a link, and its alt text is
+/// plain text (CommonMark), so nothing in it is one either.
 fn page_links(page_uri: &str, markdown: &str) -> Vec<Url> {
     let Ok(page) = Url::parse(page_uri) else {
         return Vec::new();
@@ -28,13 +29,23 @@ fn page_links(page_uri: &str, markdown: &str) -> Vec<Url> {
     // takes any pair of `---` lines, and the links between them with it.
     let body = split_yaml_frontmatter(markdown).map_or(markdown, |fm| &markdown[fm.body_start..]);
     let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
+    // How many images the parser is inside: alt text may hold images of its own.
+    let mut images = 0_usize;
     Parser::new_ext(body, options)
         .filter_map(|event| match event {
+            Event::Start(Tag::Image { .. }) => {
+                images += 1;
+                None
+            }
+            Event::End(TagEnd::Image) => {
+                images -= 1;
+                None
+            }
             Event::Start(Tag::Link {
                 link_type,
                 dest_url,
                 ..
-            }) if link_type != LinkType::Email => page.join(&dest_url).ok(),
+            }) if images == 0 && link_type != LinkType::Email => page.join(&dest_url).ok(),
             _ => None,
         })
         .filter(|url| matches!(url.scheme(), "http" | "https"))
@@ -51,7 +62,9 @@ fn page_links(page_uri: &str, markdown: &str) -> Vec<Url> {
 }
 
 /// The key under which URLs count as one Page: the host, port, path as [`page_path`] names
-/// it, and query. No scheme (`http` is `https`), credentials, fragment or empty query.
+/// it, and query. No scheme, credentials, fragment or empty query. So `http` equals `https`
+/// when the ports are equal: both use their own scheme's default port, or both name the same
+/// other port.
 fn coverage_key(url: &Url) -> String {
     let host = host_label(url);
     let path = page_path(url);
@@ -123,8 +136,9 @@ fn classify(scope: &WebScope, link: &Url) -> Option<(GapKind, Url)> {
         return None;
     }
     let mut url = link.clone();
-    // `http` and `https` name one Page, so a link with the Origin's port (both the default,
-    // or the same number) is judged under the Origin's scheme.
+    // `http` and `https` name one Page when the ports are equal: both use their own scheme's
+    // default port, or both name the same other port. Such a link is judged under the
+    // Origin's scheme.
     if url.port() == scope.origin.port() {
         // Cannot fail: `url` refuses a scheme change only between `http`-like (special)
         // schemes and others, or to `file`, and both of these are `http` or `https`.
@@ -296,7 +310,7 @@ fn first_segment(url: &Url) -> String {
     }
 }
 
-/// The host, with the port when it is not the scheme's default (so 80 and 443 read alike).
+/// The host, with the port when it is not the scheme's default.
 fn host_label(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default();
     match url.port() {
@@ -679,6 +693,8 @@ mod tests {
         for other in [
             "https://ex.com/a/b?v=1",
             "https://ex.com:8443/a/b",
+            // 443 is not `http`'s default port.
+            "http://ex.com:443/a/b",
             "https://other.com/a/b",
             "https://ex.com/a/bindex",
         ] {
@@ -1174,6 +1190,16 @@ mod tests {
             assert_eq!(gaps.totals.missed, 1, "{md}");
             assert_eq!(gaps.missed[0].url, "https://ex.com/docs/a%2Fb", "{md}");
         }
+    }
+
+    #[test]
+    fn alt_text_holds_no_links_but_links_around_and_after_images_count() {
+        let md = "![alt [in](/inalt) <https://x.io/auto>](/i.png) [after](/after)\n\n\
+                  ![o ![n](/n.png) [deep](/deep)](/o.png)\n\n[![i](/i.png)](/wraps)";
+        assert_eq!(
+            links("https://ex.com/", md),
+            ["https://ex.com/after", "https://ex.com/wraps"]
+        );
     }
 
     #[test]
