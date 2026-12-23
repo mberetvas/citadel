@@ -337,7 +337,8 @@ docs: 2 pages stored (max_pages 2)
   A URL whose fetch failed or returned an error status is not `missed`: it is stored as an error page.
 - Links are stored percent-decoded, so a missing URL is shown decoded and may differ from the address on the site.
 - For the same reason a real gap can be hidden: `/docs/h` counts as stored when only `/docs/h%23z` is.
-- Converting a page changes a few unusual URLs beyond recovery (an unbalanced parenthesis, a double space, a backslash, an invisible or control character, `&#x27;` and the like), so such a link can be reported under a URL that does not exist, or not at all.
+- A link whose URL or text has unusual characters can be changed or lost when a page is converted to Markdown; its page may then be reported although stored, or a gap not reported (for example an unbalanced parenthesis in the URL, an unbalanced `]` in the link text, or `%2F` in a page-relative link).
+- The commands a hint prints carry no `--data-dir`: add yours if you gave one.
 - `--include` patterns replace the Source's path prefix: list the prefix too, or the next complete Sync marks the Pages outside them stale (`--prune` deletes them).
 - A run during a Sync is not one snapshot; run it again when the Sync has ended.
 - `--limit` (default 10) caps each list per Source. Only web Sources are checked; nothing is fetched or changed.
