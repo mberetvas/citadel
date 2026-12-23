@@ -5,7 +5,7 @@ pub mod supervision;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,8 @@ use crate::clock::current_unix_secs;
 use crate::config::VaultConfig;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
-use crate::ingest::{self, local::canonicalize_local_dir, SourceKind, SourceRecord, SyncSummary};
+use crate::ingest::local::{canonicalize_local_dir, is_indexed_path, linked_targets};
+use crate::ingest::{self, SourceKind, SourceRecord, SyncSummary};
 use crate::sources::{with_background_replay, SourceLifecycle, SyncOutcome};
 
 use info::{DaemonInfo, DaemonInfoGuard};
@@ -592,64 +593,57 @@ fn refresh_watched_local_sources(
     }
 }
 
+/// The Sources whose Pages the changed paths can belong to: Markdown below the root as the
+/// walk sees it, by its own name or behind a symlink the walk follows.
 fn match_affected_sources(
     events: &[notify_debouncer_mini::DebouncedEvent],
     watched_roots: &HashMap<PathBuf, SourceRecord>,
 ) -> Vec<i64> {
-    let mut affected: HashSet<i64> = HashSet::new();
-
-    for event in events {
-        let candidate = canonicalize_event_path(&event.path);
-        for (root, source) in watched_roots {
-            let rel = match candidate.strip_prefix(root) {
-                Ok(rel) => rel,
-                Err(_) => match event.path.strip_prefix(root) {
-                    Ok(rel) => rel,
-                    Err(_) => continue,
-                },
-            };
-
-            if is_ignored_relative_path(rel) || !is_markdown_path(rel) {
-                continue;
-            }
-
-            affected.insert(source.id);
-        }
-    }
-
-    let mut ids: Vec<i64> = affected.into_iter().collect();
+    let changed: HashSet<PathBuf> = events
+        .iter()
+        .flat_map(|event| real_paths(&event.path))
+        .collect();
+    let mut ids: Vec<i64> = watched_roots
+        .iter()
+        .filter(|(root, _)| {
+            let below_root: Vec<&PathBuf> = changed
+                .iter()
+                .filter(|path| path.starts_with(root))
+                .collect();
+            // The links are only looked up for a change that nothing simpler explains.
+            below_root.iter().any(|path| is_indexed_below(path, root))
+                || !below_root.is_empty() && {
+                    let targets = linked_targets(root);
+                    below_root.iter().any(|path| {
+                        targets.iter().any(|target| {
+                            is_indexed_below(path, target) || *path == target && !path.is_dir()
+                        })
+                    })
+                }
+        })
+        .map(|(_, source)| source.id)
+        .collect();
     ids.sort_unstable();
     ids
 }
 
-fn canonicalize_event_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        if let Ok(canon_parent) = fs::canonicalize(parent) {
-            return canon_parent.join(name);
-        }
-    }
-    path.to_path_buf()
+fn is_indexed_below(path: &Path, dir: &Path) -> bool {
+    path.strip_prefix(dir).is_ok_and(is_indexed_path)
 }
 
-fn is_ignored_relative_path(rel: &Path) -> bool {
-    for component in rel.components() {
-        if let Component::Normal(part) = component {
-            let s = part.to_string_lossy();
-            if s.starts_with('.') || s == "node_modules" {
-                return true;
-            }
-        }
+/// Where a changed `path` really is: with every symlink resolved, and, since a change can be
+/// to a link itself, with only those of its folder resolved. A path that is gone stays as
+/// reported as far as nothing of it is left.
+fn real_paths(path: &Path) -> Vec<PathBuf> {
+    let itself = match (path.parent().map(fs::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    };
+    let mut paths: Vec<PathBuf> = fs::canonicalize(path).into_iter().collect();
+    if !paths.contains(&itself) {
+        paths.push(itself);
     }
-    false
-}
-
-fn is_markdown_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+    paths
 }
 
 #[cfg(test)]
@@ -657,6 +651,7 @@ mod tests {
     use super::*;
     use crate::db::open_rw_db;
     use crate::error::VaultError;
+    use crate::ingest::SafetyLevel;
     use crate::sources::{AddSourceParams, SourceLifecycle};
     use std::process::Command;
     use tempfile::tempdir;
@@ -820,6 +815,157 @@ mod tests {
             revision_count, 1,
             "page_revisions should record the change diff"
         );
+    }
+
+    /// A folder whose Markdown is reached through symlinks: `docs` to a hidden folder, `a.md`
+    /// to a file with another ending, and `out` and `out.md` to a folder outside.
+    #[cfg(unix)]
+    fn linked_folder(outside: &Path) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().expect("docs tempdir");
+        let root = fs::canonicalize(dir.path()).expect("canonical root");
+        fs::create_dir_all(root.join(".store/docs/.git")).expect("store");
+        fs::write(root.join(".store/docs/guide.md"), "# Guide\n\nFirst.\n").expect("guide");
+        fs::write(root.join(".store/loose.md"), "# Loose\n").expect("loose");
+        fs::write(root.join("notes.txt"), "# Notes\n\nFirst.\n").expect("notes");
+        fs::write(outside.join("secret.md"), "# Secret\n").expect("secret");
+        symlink(root.join(".store/docs"), root.join("docs")).expect("docs link");
+        symlink(root.join("notes.txt"), root.join("a.md")).expect("file link");
+        symlink(outside, root.join("out")).expect("outside folder link");
+        symlink(outside.join("secret.md"), root.join("out.md")).expect("outside file link");
+        (dir, root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_behind_a_symlink_inside_the_root_affects_its_source() {
+        let outside = tempdir().expect("outside tempdir");
+        let outside = fs::canonicalize(outside.path()).expect("canonical outside");
+        let (_dir, root) = linked_folder(&outside);
+        let source = SourceRecord {
+            id: 7,
+            name: "linked".to_string(),
+            kind: SourceKind::Local,
+            origin: root.to_string_lossy().into_owned(),
+            tags: Vec::new(),
+            include_patterns: Vec::new(),
+            exclude_patterns: Vec::new(),
+            max_pages: 0,
+            max_depth: 0,
+            render_js: false,
+            refresh_interval_secs: 0,
+            status: "ok".to_string(),
+            last_synced_at: None,
+            last_error: None,
+            created_at: String::new(),
+            safety_level: SafetyLevel::Low,
+        };
+        let watched = HashMap::from([(root.clone(), source)]);
+        let affected = |path: PathBuf| {
+            let event = notify_debouncer_mini::DebouncedEvent {
+                path,
+                kind: notify_debouncer_mini::DebouncedEventKind::Any,
+            };
+            !match_affected_sources(&[event], &watched).is_empty()
+        };
+        // FSEvents names the real path, inotify the way it came to it.
+        for path in [
+            ".store/docs/guide.md",
+            "docs/guide.md",
+            ".store/docs/deleted.md",
+            "notes.txt",
+            "a.md",
+        ] {
+            assert!(affected(root.join(path)), "{path}");
+        }
+        for path in [
+            ".store/loose.md",
+            ".store/docs/image.png",
+            ".store/docs/.git/x.md",
+            "other.txt",
+            "out/secret.md",
+        ] {
+            assert!(!affected(root.join(path)), "{path}");
+        }
+        assert!(!affected(outside.join("secret.md")));
+        // The link itself, which a Sync judges.
+        assert!(affected(root.join("out.md")));
+
+        // A link whose target is gone: its Page is no longer current.
+        fs::remove_file(root.join("notes.txt")).expect("remove notes");
+        fs::remove_dir_all(root.join(".store/docs")).expect("remove docs");
+        assert!(affected(root.join("notes.txt")));
+        assert!(affected(root.join(".store/docs/guide.md")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_watcher_reindexes_an_edit_behind_a_symlink() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let (_dir, root) = linked_folder(outside.path());
+        let config = VaultConfig::new(vault_dir.path());
+        SourceLifecycle::new(config.clone())
+            .add(
+                AddSourceParams {
+                    origin: root.to_string_lossy().into_owned(),
+                    name: Some("linked".to_string()),
+                    ..Default::default()
+                },
+                true,
+                crate::sources::MutationPolicy::TrustedHuman,
+            )
+            .await
+            .expect("add");
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        let content = |uri: &str| -> String {
+            conn.query_row(
+                "SELECT content_md FROM pages WHERE uri = ?1",
+                [uri],
+                |row| row.get(0),
+            )
+            .expect(uri)
+        };
+        assert!(content("docs/guide.md").contains("First."));
+        assert!(content("a.md").contains("First."));
+
+        let cancel = CancellationToken::new();
+        let watcher = tokio::spawn(run_watcher_with_debounce(
+            config.clone(),
+            Duration::from_millis(150),
+            cancel.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let mut missed = Vec::new();
+        for (real, uri) in [
+            (".store/docs/guide.md", "docs/guide.md"),
+            ("notes.txt", "a.md"),
+        ] {
+            fs::write(root.join(real), "# Edited\n\nSecond.\n").expect("edit");
+            let mut seen = false;
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                seen = content(uri).contains("Second.");
+                if seen {
+                    break;
+                }
+            }
+            if !seen {
+                missed.push(uri);
+            }
+        }
+        cancel.cancel();
+        watcher.await.expect("join").expect("watcher shutdown");
+        assert!(missed.is_empty(), "not re-indexed: {missed:?}");
+        let secrets: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pages WHERE uri LIKE 'out%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(secrets, 0, "a link that leaves the root is never followed");
     }
 
     /// The pid of a process that has already exited.
