@@ -2,7 +2,7 @@
 //! rebuilt from the stored diff, with its current content. A rule of thumb, so the word
 //! everywhere is "likely".
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
 use pulldown_cmark::{Event, Options, Parser, Tag as MdTag, TagEnd};
@@ -115,13 +115,14 @@ pub(crate) fn analyze(diff: &str, current: &str) -> Analysis {
         }
         None => {
             for line in tagged(Tag::Removed) {
-                for span in code_spans(line) {
-                    collect_names(span, true, &mut old_names);
-                }
+                let alone = Document::alone(line);
                 old_headings.extend(atx_heading(line));
-                removed_plain.push(plain_alone(line));
+                removed_plain.push(alone.plain.join(" "));
+                old_names.extend(alone.names);
             }
-            added.extend(tagged(Tag::Added).map(|line| (line, plain_alone(line))));
+            added.extend(
+                tagged(Tag::Added).map(|line| (line, Document::alone(line).plain.join(" "))),
+            );
             if truncated {
                 DiffState::Truncated
             } else {
@@ -224,7 +225,56 @@ fn hunks(diff: &str) -> Vec<Hunk<'_>> {
         };
         hunk.lines.push((tag, &line[1..]));
     }
+    for hunk in &mut hunks {
+        hunk.lines = settle(&hunk.lines);
+    }
     hunks
+}
+
+/// Turn a removed line that its block adds again at the same place into context. Stored
+/// content has no final newline, so appending a line rewrites the old last one.
+fn settle<'a>(lines: &[(Tag, &'a str)]) -> Vec<(Tag, &'a str)> {
+    let mut settled = Vec::with_capacity(lines.len());
+    for block in lines.chunk_by(|a, b| (a.0 == Tag::Context) == (b.0 == Tag::Context)) {
+        let side = |tag: Tag| -> Vec<&'a str> {
+            block
+                .iter()
+                .filter(|(t, _)| *t == tag)
+                .map(|(_, line)| *line)
+                .collect()
+        };
+        let (removed, added) = (side(Tag::Removed), side(Tag::Added));
+        if removed.is_empty() || added.is_empty() {
+            settled.extend_from_slice(block);
+            continue;
+        }
+        let same = |pair: &(&&str, &&str)| pair.0 == pair.1;
+        let head = removed.iter().zip(&added).take_while(same).count();
+        let tail = removed[head..]
+            .iter()
+            .rev()
+            .zip(added[head..].iter().rev())
+            .take_while(same)
+            .count();
+        let tagged = |tag: Tag| move |&line: &&'a str| (tag, line);
+        settled.extend(removed[..head].iter().map(tagged(Tag::Context)));
+        settled.extend(
+            removed[head..removed.len() - tail]
+                .iter()
+                .map(tagged(Tag::Removed)),
+        );
+        settled.extend(
+            added[head..added.len() - tail]
+                .iter()
+                .map(tagged(Tag::Added)),
+        );
+        settled.extend(
+            removed[removed.len() - tail..]
+                .iter()
+                .map(tagged(Tag::Context)),
+        );
+    }
+    settled
 }
 
 /// The zero-based new-side line of a `-a,b +c,d @@` header. An empty range names the
@@ -323,7 +373,8 @@ impl Document {
         let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
         let mut heading: Option<String> = None;
         let mut block: Option<String> = None;
-        let mut in_tag = false;
+        // An HTML block and its first line: a tag or comment may span its lines.
+        let mut html: Option<(usize, String)> = None;
         for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
             let range = range.start + body_start..range.end + body_start;
             let line = line_starts.partition_point(|&start| start <= range.start) - 1;
@@ -358,18 +409,18 @@ impl Document {
                     }
                     doc.add_plain(line, text);
                 }
-                // Tags are markup, not text; a tag may span lines, so it stays open.
-                Event::Html(html) => {
-                    let shown: String = html
-                        .chars()
-                        .filter(|&c| {
-                            let markup = in_tag || c == '<';
-                            in_tag = markup && c != '>';
-                            !markup || c == '\n'
-                        })
-                        .collect();
-                    doc.add_plain(line, &shown);
+                Event::Start(MdTag::HtmlBlock) => html = Some((line, String::new())),
+                Event::Html(raw) => {
+                    if let Some((_, buf)) = html.as_mut() {
+                        buf.push_str(raw);
+                    }
                 }
+                Event::End(TagEnd::HtmlBlock) => {
+                    if let Some((first, buf)) = html.take() {
+                        doc.add_plain(first, &strip_markup(&buf));
+                    }
+                }
+                Event::InlineHtml(raw) => doc.add_plain(line, &strip_markup(raw)),
                 _ => {}
             }
             if let Some(buf) = heading.as_mut() {
@@ -386,6 +437,12 @@ impl Document {
                 plain.push_str(part);
             }
         }
+    }
+
+    /// One line read on its own, for a diff that cannot be applied. Its indentation is
+    /// dropped, or a list line would read as a code block.
+    fn alone(line: &str) -> Self {
+        Self::parse(line.trim_start())
     }
 
     fn mark(&mut self, range: Range<usize>, len: usize) {
@@ -426,36 +483,119 @@ impl Document {
     }
 }
 
-/// The plain text of one line read on its own, for a diff that cannot be applied.
-fn plain_alone(line: &str) -> String {
-    Document::parse(line).plain.join(" ")
+/// Elements that end a line or a cell, so the words around them are separate ones.
+const SEPARATING: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "br",
+    "caption",
+    "dd",
+    "details",
+    "dialog",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "li",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+];
+
+/// The text of raw HTML: comments and tags removed, their line breaks kept, and a space
+/// where a tag separates words. What is not closed is text. One pass.
+fn strip_markup(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let comment = rest.strip_prefix("<!--");
+        let markup = match comment {
+            Some(inside) => inside
+                .find("-->")
+                .map(|end| "<!--".len() + end + "-->".len())
+                .ok_or(rest.len()),
+            None => tag_len(rest),
+        };
+        match markup {
+            Ok(len) => {
+                if comment.is_none() && separates(&rest[..len]) {
+                    out.push(' ');
+                }
+                out.extend(rest[..len].matches('\n'));
+                rest = &rest[len..];
+            }
+            Err(text) => {
+                out.push_str(&rest[..text]);
+                rest = &rest[text..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
-/// The contents of the inline code spans of one line.
-fn code_spans(line: &str) -> Vec<&str> {
-    let mut runs = Vec::new();
-    let mut chars = line.char_indices().peekable();
-    while let Some((start, ch)) = chars.next() {
-        if ch != '`' {
-            continue;
-        }
-        let mut len = 1;
-        while chars.next_if(|(_, c)| *c == '`').is_some() {
-            len += 1;
-        }
-        runs.push((start, len));
+/// The length of the tag `html` starts with, or else how much of it is text.
+fn tag_len(html: &str) -> std::result::Result<usize, usize> {
+    let opens = |c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!');
+    if !html[1..].starts_with(opens) {
+        return Err(1);
     }
+    let mut quote = None;
+    let mut after_equals = false;
+    for (at, ch) in html.char_indices().skip(1) {
+        match (quote, ch) {
+            (Some(open), _) => {
+                if ch == open {
+                    quote = None;
+                }
+            }
+            (None, '>') => return Ok(at + 1),
+            (None, '<') => return Err(at),
+            (None, '"' | '\'') if after_equals => quote = Some(ch),
+            _ => {}
+        }
+        if !ch.is_whitespace() {
+            after_equals = ch == '=';
+        }
+    }
+    Err(html.len())
+}
 
-    let mut spans = Vec::new();
-    let mut next = 0;
-    while let Some(&(start, len)) = runs.get(next) {
-        next += 1;
-        if let Some(close) = runs[next..].iter().position(|(_, l)| *l == len) {
-            spans.push(&line[start + len..runs[next + close].0]);
-            next += close + 1;
-        }
-    }
-    spans
+fn separates(tag: &str) -> bool {
+    let name: String = tag
+        .trim_start_matches(['<', '/'])
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    SEPARATING.contains(&name.to_ascii_lowercase().as_str())
 }
 
 fn is_name_char(ch: char) -> bool {
@@ -504,85 +644,118 @@ fn collect_names(code: &str, whole_span: bool, found: &mut BTreeSet<String>) {
     }
 }
 
-/// A state of the Aho-Corasick automaton over the candidates.
-#[derive(Default)]
+/// A state of the Aho-Corasick automaton over the candidates' bytes. Kept small: a Page
+/// can name very many of them. A state's children lie side by side, sorted by byte.
 struct State {
-    next: HashMap<char, usize>,
-    fail: usize,
-    /// The candidate that ends here, and its length in characters.
-    ends: Option<(usize, usize)>,
+    first: u32,
+    count: u16,
+    /// The byte that leads here from the parent.
+    byte: u8,
+    fail: u32,
+    /// The candidate that ends here, or [`NONE`].
+    ends: u32,
     /// The nearest state down the `fail` chain where a candidate ends; 0 for none.
-    shorter: usize,
+    shorter: u32,
+}
+
+const NONE: u32 = u32::MAX;
+
+/// The states of the automaton, the root first, then level by level.
+fn automaton(candidates: &[String]) -> Vec<State> {
+    let state = |byte, ends| State {
+        first: 0,
+        count: 0,
+        byte,
+        fail: 0,
+        ends,
+        shorter: 0,
+    };
+    let mut states = vec![state(0, NONE)];
+    // For each state, the candidates that pass through it and its depth.
+    let mut under = vec![(0, candidates.len(), 0)];
+    let mut at = 0;
+    while at < states.len() {
+        let (mut low, high, depth) = under[at];
+        // The one that ends here sorts before those that go on.
+        if low < high && candidates[low].len() == depth {
+            low += 1;
+        }
+        states[at].first = states.len() as u32;
+        while low < high {
+            let byte = candidates[low].as_bytes()[depth];
+            let end = low + candidates[low..high].partition_point(|c| c.as_bytes()[depth] == byte);
+            let ends = if candidates[low].len() == depth + 1 {
+                low as u32
+            } else {
+                NONE
+            };
+            states.push(state(byte, ends));
+            under.push((low, end, depth + 1));
+            states[at].count += 1;
+            low = end;
+        }
+        at += 1;
+    }
+
+    // In level order, so a state's `fail` target is complete before the state is.
+    for at in 0..states.len() {
+        for next in children(&states[at]) {
+            let fail = if at == 0 {
+                0
+            } else {
+                step(&states, states[at].fail as usize, states[next].byte)
+            };
+            states[next].fail = fail as u32;
+            states[next].shorter = if states[fail].ends == NONE {
+                states[fail].shorter
+            } else {
+                fail as u32
+            };
+        }
+    }
+    states
+}
+
+fn children(state: &State) -> Range<usize> {
+    let first = state.first as usize;
+    first..first + usize::from(state.count)
+}
+
+/// The state after reading `byte` in state `at`.
+fn step(states: &[State], mut at: usize, byte: u8) -> usize {
+    loop {
+        let edges = children(&states[at]);
+        if let Ok(found) = states[edges.clone()].binary_search_by_key(&byte, |s| s.byte) {
+            return edges.start + found;
+        }
+        if at == 0 {
+            return 0;
+        }
+        at = states[at].fail as usize;
+    }
 }
 
 /// The candidates `text` does not name. One pass over the text, whatever their number.
 fn unnamed(candidates: BTreeSet<String>, text: &str) -> BTreeSet<String> {
     let candidates: Vec<String> = candidates.into_iter().collect();
-    let mut states = vec![State::default()];
-    for (index, name) in candidates.iter().enumerate() {
-        let mut at = 0;
-        for ch in name.chars() {
-            at = match states[at].next.get(&ch) {
-                Some(&next) => next,
-                None => {
-                    let next = states.len();
-                    states.push(State::default());
-                    states[at].next.insert(ch, next);
-                    next
-                }
-            };
-        }
-        states[at].ends = Some((index, name.chars().count()));
-    }
-
-    // Breadth first, so a state's `fail` target is complete before the state is.
-    let mut queue: VecDeque<usize> = states[0].next.values().copied().collect();
-    while let Some(at) = queue.pop_front() {
-        let edges: Vec<(char, usize)> = states[at].next.iter().map(|(&c, &n)| (c, n)).collect();
-        for (ch, next) in edges {
-            let mut back = states[at].fail;
-            while back != 0 && !states[back].next.contains_key(&ch) {
-                back = states[back].fail;
-            }
-            let fail = states[back]
-                .next
-                .get(&ch)
-                .copied()
-                .filter(|&f| f != next)
-                .unwrap_or(0);
-            states[next].fail = fail;
-            states[next].shorter = if states[fail].ends.is_some() {
-                fail
-            } else {
-                states[fail].shorter
-            };
-            queue.push_back(next);
-        }
-    }
-
-    let chars: Vec<char> = text.chars().collect();
+    let states = automaton(&candidates);
     let mut named = vec![false; candidates.len()];
     let mut at = 0;
-    for (i, ch) in chars.iter().enumerate() {
-        while at != 0 && !states[at].next.contains_key(ch) {
-            at = states[at].fail;
-        }
-        at = states[at].next.get(ch).copied().unwrap_or(0);
-        if !may_end(&chars, i + 1) {
+    for (i, byte) in text.bytes().enumerate() {
+        at = step(&states, at, byte);
+        let end = i + 1;
+        // Inside a character no candidate ends.
+        if !text.is_char_boundary(end) || !may_end(&text[end..]) {
             continue;
         }
         let mut hit = at;
         while hit != 0 {
-            if let Some((index, len)) = states[hit].ends {
-                named[index] |= may_start(&chars, i + 1 - len);
+            let index = states[hit].ends;
+            if index != NONE {
+                let index = index as usize;
+                named[index] |= may_start(&text[..end - candidates[index].len()]);
             }
-            // Drop candidates already found from the chain, so it stays short.
-            let mut shorter = states[hit].shorter;
-            while shorter != 0 && states[shorter].ends.is_some_and(|(index, _)| named[index]) {
-                shorter = states[shorter].shorter;
-            }
-            states[hit].shorter = shorter;
-            hit = shorter;
+            hit = states[hit].shorter as usize;
         }
     }
     candidates
@@ -596,22 +769,46 @@ fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-/// Whether a name may start at `at`: no word character before it, and no `x-`, `x.` or
-/// `x:` that makes it the tail of a longer name.
-fn may_start(chars: &[char], at: usize) -> bool {
-    match chars[..at] {
-        [] => true,
-        [.., word, '-' | '.' | ':'] => !word.is_alphanumeric(),
-        [.., before] => !is_word(before),
+/// Han, kana, Hangul and Thai: written without spaces, so a letter next to a name is
+/// another word and not part of it.
+fn is_unspaced(ch: char) -> bool {
+    matches!(ch,
+        '\u{0E00}'..='\u{0E7F}'
+        | '\u{1100}'..='\u{11FF}'
+        | '\u{3040}'..='\u{30FF}'
+        | '\u{3130}'..='\u{318F}'
+        | '\u{3400}'..='\u{4DBF}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{AC00}'..='\u{D7AF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF66}'..='\u{FF9F}'
+        | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// A letter or digit that makes one name with what it touches.
+fn joins(ch: char) -> bool {
+    ch.is_alphanumeric() && !is_unspaced(ch)
+}
+
+/// Whether a name may start after `before`: no letter, digit or `_` there, and no `x-`
+/// that makes it the tail of a longer flag or word.
+fn may_start(before: &str) -> bool {
+    let mut back = before.chars().rev();
+    match back.next() {
+        Some('-') => !back.next().is_some_and(joins),
+        Some(ch) => !joins(ch) && ch != '_',
+        None => true,
     }
 }
 
-/// Whether a name may end before `at`, by the mirror of [`may_start`].
-fn may_end(chars: &[char], at: usize) -> bool {
-    match chars[at..] {
-        [] => true,
-        ['-' | '.' | ':', word, ..] => !word.is_alphanumeric(),
-        [after, ..] => !is_word(after),
+/// Whether a name may end before `after`: no letter, digit or `_` there, and no `-x`,
+/// `.x` or `:x` that continues it.
+fn may_end(after: &str) -> bool {
+    let mut ahead = after.chars();
+    match ahead.next() {
+        Some('-' | '.' | ':') => !ahead.next().is_some_and(joins),
+        Some(ch) => !joins(ch) && ch != '_',
+        None => true,
     }
 }
 
@@ -631,7 +828,11 @@ fn heading_key(text: &str) -> String {
 
 /// The deprecation phrases a line holds as whole words.
 fn phrases_in(line: &str) -> impl Iterator<Item = &'static str> {
-    let line = line.to_lowercase();
+    let line = line
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
     DEPRECATION_PHRASES.into_iter().filter(move |phrase| {
         line.match_indices(phrase).any(|(at, _)| {
             !line[..at].ends_with(is_word) && !line[at + phrase.len()..].starts_with(is_word)
@@ -680,7 +881,7 @@ mod tests {
     #[test]
     fn a_plain_name_is_still_there_inside_a_dotted_or_escaped_use() {
         let old = "Set `max_pages`.\n";
-        assert_eq!(code(old, "Set config.max_pages now.\n"), ["max_pages"]);
+        assert_eq!(code(old, "Set config.max_pages now.\n"), NONE);
         assert_eq!(code(old, "Set conf/max_pages now.\n"), Vec::<String>::new());
         assert_eq!(code(old, "Set max\\_pages now.\n"), Vec::<String>::new());
         assert_eq!(code(old, "Set max_pages_total now.\n"), ["max_pages"]);
@@ -899,15 +1100,11 @@ mod tests {
         ] {
             assert_eq!(code(old, new), ["--full-refresh"], "{new}");
         }
-        for new in [
-            "--full-refresh my.conf.toml\n",
-            "--full-refresh a-conf.toml\n",
-        ] {
-            assert_eq!(code(old, new), ["conf.toml"], "{new}");
-        }
+        assert_eq!(code(old, "--full-refresh a-conf.toml\n"), ["conf.toml"]);
+        assert_eq!(code(old, "--full-refresh my.conf.toml\n"), NONE);
         assert_eq!(code(old, "--full-refresh. conf.toml: -\n"), NONE);
-        // A longer name is not either of its parts.
-        assert_eq!(code("`a.bb` `bb.c`\n", "x a.bb.c x\n"), ["a.bb", "bb.c"]);
+        // A longer name is not its own head.
+        assert_eq!(code("`a.bb` `bb.c`\n", "x a.bb.c x\n"), ["a.bb"]);
         // A candidate that ends another one is found along with it.
         assert_eq!(code("`ab/cde` `cde`\n", "ab/cde\n"), NONE);
     }
@@ -1026,5 +1223,90 @@ mod tests {
         for new in ["`conf\\_key`\n", "```\nconf\\_key\n```\n"] {
             assert_eq!(code("`conf_key`\n", new), ["conf_key"], "{new:?}");
         }
+    }
+
+    #[test]
+    fn a_dot_or_colon_before_a_name_keeps_it_named() {
+        let old = "`max_pages` `full-refresh`\n";
+        for new in [
+            "config.max_pages full-refresh\n",
+            "std::max_pages full-refresh\n",
+        ] {
+            assert_eq!(code(old, new), NONE, "{new}");
+        }
+        assert_eq!(code(old, "max_pages --no-full-refresh\n"), ["full-refresh"]);
+        assert_eq!(code(old, "max_pages --full-refresh\n"), NONE);
+    }
+
+    #[test]
+    fn letters_of_unspaced_scripts_do_not_join_a_name() {
+        // Thai, Hangul jamo, kana, compatibility jamo, Han (four blocks), Hangul
+        // syllables and half-width kana.
+        for ch in "\u{0E01}\u{1100}\u{3042}\u{30AB}\u{3131}\u{3400}\u{4F7F}\u{AC00}\u{F900}\u{FF76}\u{20000}".chars() {
+            let new = format!("{ch}max_pages{ch} x-{ch}\n");
+            assert_eq!(code("`max_pages`\n", &new), NONE, "{ch:?}");
+            assert_eq!(code("`a_b`\n", &format!("a_b.{ch}\n")), NONE, "{ch:?}");
+        }
+        assert_eq!(code("`max_pages`\n", "émax_pages\n"), ["max_pages"]);
+    }
+
+    #[test]
+    fn block_tags_separate_words_and_inline_tags_join_them() {
+        for new in [
+            "Old name<br>Deprecated since 2.0\n",
+            "<table><tr><td>x_y</td><td>deprecated</td></tr></table>\n",
+            "a<BR/>deprecated\n",
+            "</p>deprecated<p>\n",
+            "no <b>longer</b> supported\n",
+            "<div>no <em>longer</em>  supported</div>\n",
+            "if a < 5 this is deprecated\n",
+            "<div>\nif a < 5 this is deprecated\n</div>\n",
+            "<div>\n<a x=1 deprecated\n</div>\n",
+            "<div>\n<!-- deprecated\n</div>\n",
+        ] {
+            assert_eq!(deprecations("x\n", new).len(), 1, "{new:?}");
+        }
+        for new in [
+            "<div>\n<!-- a -> b deprecated -->\n</div>\n",
+            "text <!-- a > deprecated --> here\n",
+            "<div title=\"a > deprecated\">ok</div>\n",
+            "<div title='<b> deprecated'>ok</div>\n",
+            "<!DOCTYPE deprecated>\n",
+            "<div>sun<b></b>setting</div>\n",
+            "<div>\n<a x=\"unclosed\n</div>\n\n<div>deprecated_x</div>\n",
+        ] {
+            assert_eq!(deprecations("x\n", new), NONE, "{new:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_added_back_unchanged_is_no_change() {
+        let old = "a\nOld API is deprecated.";
+        let out = analyze(old, "a\nOld API is deprecated.\nNew one is deprecated too.");
+        assert_eq!((out.lines_added, out.lines_removed), (1, 0));
+        assert_eq!(
+            evidence(&out, SignalKind::Deprecation),
+            ["New one is deprecated too."]
+        );
+        let out = analyze("a\nkeep\ngone", "a\nkeep");
+        assert_eq!((out.lines_added, out.lines_removed), (0, 1));
+        // The same at the end of a changed block.
+        let diff = "@@ -1,2 +1,2 @@\n-old\n-same\n+new\n+same\n";
+        let out = super::analyze(diff, "new\nsame");
+        assert_eq!((out.lines_added, out.lines_removed), (1, 1));
+        assert_eq!(out.diff, DiffState::Complete);
+    }
+
+    #[test]
+    fn a_cut_diff_reads_code_spans_as_markdown_does() {
+        let diff = unified_diff(
+            "\\`not_code\\`\n<!-- `in_comment` -->\n  - `in_item`\n    `indented`\n    bare_code\n",
+            "x\n",
+        );
+        let out = super::analyze(&diff, "Other.\n");
+        assert_eq!(
+            evidence(&out, SignalKind::RemovedCode),
+            ["in_item", "indented"]
+        );
     }
 }

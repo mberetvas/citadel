@@ -3,13 +3,11 @@
 
 mod signals;
 
-use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
-use crate::cli::escape::format_terminal_escaped;
 use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::ingest::{find_source_by_name, read_vault};
@@ -70,79 +68,6 @@ pub struct Summary {
 pub struct Report {
     pub changes: Vec<Change>,
     pub summary: Summary,
-}
-
-impl Report {
-    /// The report as text; every remote string is escaped for the terminal.
-    pub fn render_text<W: Write>(&self, out: &mut W) -> std::io::Result<()> {
-        let esc = format_terminal_escaped;
-        for change in &self.changes {
-            writeln!(
-                out,
-                "{}  {}  {}",
-                change.rank.label(),
-                esc(&change.source),
-                esc(&change.uri)
-            )?;
-            writeln!(
-                out,
-                "  {} (changed {}, +{}/-{})",
-                esc(&change.title),
-                esc(&change.changed_at),
-                change.lines_added,
-                change.lines_removed
-            )?;
-            for signal in &change.signals {
-                let items: Vec<String> = signal.evidence.iter().map(|e| esc(e)).collect();
-                let (label, join) = match signal.kind {
-                    SignalKind::RemovedCode => ("removed code", ", "),
-                    SignalKind::RemovedHeading => ("removed heading", " | "),
-                    SignalKind::Deprecation => ("deprecation", " | "),
-                };
-                write!(out, "  {label}: {}", items.join(join))?;
-                let more = signal.total - signal.evidence.len();
-                if more > 0 {
-                    write!(out, " (+{more} more)")?;
-                }
-                writeln!(out)?;
-            }
-            let gap = match change.diff {
-                DiffState::Complete => None,
-                DiffState::Truncated => Some("diff cut at 64 KB"),
-                DiffState::Omitted => Some("diff omitted by a safety policy change"),
-                DiffState::Unmatched => Some("diff does not match the stored page"),
-            };
-            if let Some(gap) = gap {
-                writeln!(out, "  {gap}, may miss signals")?;
-            }
-        }
-        let Summary {
-            likely_breaking,
-            routine,
-            incomplete,
-            omitted,
-        } = self.summary;
-        writeln!(out, "{likely_breaking} likely breaking, {routine} routine")?;
-        if incomplete > 0 {
-            writeln!(
-                out,
-                "{incomplete} with an incomplete diff, may miss signals"
-            )?;
-        }
-        if omitted > 0 {
-            writeln!(out, "{omitted} left out by --limit")?;
-        }
-        Ok(())
-    }
-}
-
-impl Rank {
-    fn label(self) -> &'static str {
-        match self {
-            Self::LikelyBreaking => "likely breaking",
-            Self::Routine => "routine",
-        }
-    }
 }
 
 /// The ranked changes of the vault. Reads only; a missing vault has none.
@@ -474,20 +399,6 @@ mod tests {
             ..all()
         });
         assert_eq!(uris(&breaking), ["a.md"]);
-        let mut out = Vec::new();
-        breaking.render_text(&mut out).unwrap();
-        assert!(String::from_utf8(out)
-            .unwrap()
-            .ends_with("1 left out by --limit\n"));
-        assert_eq!(
-            breaking.summary,
-            Summary {
-                likely_breaking: 2,
-                routine: 1,
-                incomplete: 0,
-                omitted: 1
-            }
-        );
     }
 
     #[tokio::test]
@@ -561,7 +472,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cut_diff_is_marked_in_the_report_and_its_text() {
+    async fn a_cut_diff_is_marked_in_the_report() {
         let vault = Vault::new();
         let old = "one line of text\n".repeat(5000);
         vault.source("docs", &[("big.md", &old, "short\n")]).await;
@@ -569,17 +480,6 @@ mod tests {
         let report = report(&vault.config, &all()).unwrap();
 
         assert_eq!(report.changes[0].diff, DiffState::Truncated);
-        let mut out = Vec::new();
-        report.render_text(&mut out).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(
-            text.contains("  diff cut at 64 KB, may miss signals\n"),
-            "{text}"
-        );
-        assert!(
-            text.ends_with("1 with an incomplete diff, may miss signals\n"),
-            "{text}"
-        );
     }
 
     #[tokio::test]
@@ -600,11 +500,6 @@ mod tests {
         assert_eq!(report.summary.routine, 1);
         let states: Vec<_> = report.changes.iter().map(|c| c.diff).collect();
         assert_eq!(states, [DiffState::Unmatched, DiffState::Omitted]);
-        let mut out = Vec::new();
-        report.render_text(&mut out).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("  diff omitted by a safety policy change, may miss signals\n"));
-        assert!(text.contains("  diff does not match the stored page, may miss signals\n"));
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["changes"][0]["diff"], "unmatched");
         assert_eq!(json["changes"][1]["diff"], "omitted");

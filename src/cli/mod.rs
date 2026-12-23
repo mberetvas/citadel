@@ -1,3 +1,4 @@
+mod changes;
 pub mod escape;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -659,12 +660,7 @@ fn dispatch_command<W: Write>(
                 limit: usize::try_from(limit)?,
             };
             let report = crate::changes::report(&config, &query)?;
-            if json {
-                serde_json::to_writer_pretty(&mut *out, &report)?;
-                writeln!(out)?;
-            } else {
-                report.render_text(out)?;
-            }
+            changes::write_report(&report, json, out)?;
             Ok(())
         }
         Commands::Sync { name, all, prune } => {
