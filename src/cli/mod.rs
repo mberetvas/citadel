@@ -2283,7 +2283,7 @@ mod changes_cli_tests {
         assert_eq!(change["uri"], "a.md");
         assert_eq!(change["page_status"], "active");
         assert_eq!(change["rank"], "likely_breaking");
-        assert_eq!(change["diff_truncated"], false);
+        assert_eq!(change["diff"], "complete");
         assert_eq!(change["lines_added"], 1);
         assert_eq!(change["lines_removed"], 1);
         assert!(change["changed_at"].is_string() && change["title"].is_string());
@@ -2293,8 +2293,14 @@ mod changes_cli_tests {
         assert_eq!(change["signals"][1]["kind"], "deprecation");
         assert_eq!(
             value["summary"],
-            serde_json::json!({"likely_breaking": 1, "routine": 0, "omitted": 0})
+            serde_json::json!({"likely_breaking": 1, "routine": 0, "incomplete": 0, "omitted": 0})
         );
+    }
+
+    #[test]
+    fn changes_prints_fifty_unless_told_otherwise() {
+        let cli = Cli::try_parse_from(["citadel", "changes"]).expect("parse");
+        assert!(matches!(cli.command, Commands::Changes { limit: 50, .. }));
     }
 
     #[test]

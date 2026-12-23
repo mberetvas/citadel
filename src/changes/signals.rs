@@ -1,14 +1,17 @@
-//! Breaking signals: what a Page's stored diff and current content say about a change.
-//! A rule of thumb, so the word everywhere is "likely".
+//! Breaking signals: what a Page's last change says, comparing its previous version,
+//! rebuilt from the stored diff, with its current content. A rule of thumb, so the word
+//! everywhere is "likely".
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 
-use pulldown_cmark::{Event, Parser, Tag as MdTag, TagEnd};
+use pulldown_cmark::{Event, Options, Parser, Tag as MdTag, TagEnd};
 use serde::Serialize;
 
 use crate::ingest::normalize::{
     append_heading_text, split_yaml_frontmatter, DIFF_TRUNCATION_SUFFIX,
 };
+use crate::ingest::persist::DIFF_OMITTED;
 
 pub(crate) const DEPRECATION_PHRASES: [&str; 14] = [
     "deprecated",
@@ -42,11 +45,25 @@ pub struct Signal {
     pub evidence: Vec<String>,
 }
 
+/// What the signals were read from; anything but `Complete` can hide some.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffState {
+    #[default]
+    Complete,
+    /// Cut at 64 KB.
+    Truncated,
+    /// Replaced when a tighter safety policy changed the content.
+    Omitted,
+    /// It does not fit the current content.
+    Unmatched,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Analysis {
     pub lines_added: usize,
     pub lines_removed: usize,
-    pub diff_truncated: bool,
+    pub diff: DiffState,
     pub signals: Vec<Signal>,
 }
 
@@ -56,103 +73,106 @@ const MAX_EVIDENCE_CHARS: usize = 120;
 
 /// Read one stored diff against the current content of its Page.
 pub(crate) fn analyze(diff: &str, current: &str) -> Analysis {
-    let (body, diff_truncated) = complete_lines(diff);
-    let current_lines: Vec<&str> = current.lines().collect();
-    let fences_before = fence_states(&current_lines);
+    if diff == DIFF_OMITTED {
+        return Analysis {
+            diff: DiffState::Omitted,
+            ..Analysis::default()
+        };
+    }
+    let (body, truncated) = complete_lines(diff);
+    let hunks = hunks(body);
+    let lines: Vec<&str> = current.split_terminator('\n').collect();
+    let versions = (!truncated && (diff.is_empty() || !hunks.is_empty()))
+        .then(|| Versions::rebuild(&lines, &hunks))
+        .flatten();
 
-    let mut analysis = Analysis {
-        diff_truncated,
-        ..Analysis::default()
-    };
-    let mut removed_names = BTreeSet::new();
-    let mut removed_headings = Vec::new();
-    let mut removed_lines = Vec::new();
-    let mut added_lines = Vec::new();
-
-    for hunk in hunks(body) {
-        // The old side of a hunk is its context and removed lines. Fence state is only
-        // judged when one of them is a fence line; where the hunk starts is then read
-        // from the current content, whose text before the hunk is the same.
-        let shows_fence = hunk
-            .lines
+    let tagged = |tag: Tag| {
+        hunks
             .iter()
-            .any(|(tag, line)| *tag != Tag::Added && is_fence_line(line));
-        let start = fences_before.get(hunk.new_start).copied().flatten();
-        let mut fence = start.filter(|_| shows_fence);
-        // A `#` comment deep in a code block is no heading, though no fence line shows it.
-        let hidden_in_code = !shows_fence && start.is_some();
-        for (tag, line) in hunk.lines {
-            match tag {
-                Tag::Added => {
-                    analysis.lines_added += 1;
-                    added_lines.push(line);
+            .flat_map(|hunk| &hunk.lines)
+            .filter(move |(t, _)| *t == tag)
+            .map(|(_, line)| *line)
+    };
+    let new = Document::parse(current);
+    let mut old_names = BTreeSet::new();
+    let mut old_headings = Vec::new();
+    let mut removed_plain = Vec::new();
+    // Each added line as stored, and as plain text.
+    let mut added = Vec::new();
+    let state = match versions {
+        Some(versions) => {
+            let old = Document::parse(&versions.old);
+            removed_plain.extend(versions.removed.iter().map(|&i| old.plain_line(i)));
+            added.extend(
+                versions
+                    .added
+                    .iter()
+                    .map(|&i| (lines[i], new.plain_line(i))),
+            );
+            old_names = old.names;
+            old_headings = old.headings;
+            DiffState::Complete
+        }
+        None => {
+            for line in tagged(Tag::Removed) {
+                for span in code_spans(line) {
+                    collect_names(span, true, &mut old_names);
                 }
-                Tag::Context => {
-                    step_fence(&mut fence, line);
-                }
-                Tag::Removed => {
-                    analysis.lines_removed += 1;
-                    removed_lines.push(line);
-                    if step_fence(&mut fence, line) {
-                        continue;
-                    }
-                    if shows_fence && fence.is_some() {
-                        collect_names(line, false, &mut removed_names);
-                    } else {
-                        for span in code_spans(line) {
-                            collect_names(span, true, &mut removed_names);
-                        }
-                        if !hidden_in_code {
-                            removed_headings.extend(atx_heading(line));
-                        }
-                    }
-                }
+                old_headings.extend(atx_heading(line));
+                removed_plain.push(plain_alone(line));
+            }
+            added.extend(tagged(Tag::Added).map(|line| (line, plain_alone(line))));
+            if truncated {
+                DiffState::Truncated
+            } else {
+                DiffState::Unmatched
             }
         }
-    }
+    };
 
-    let present = PresentNames::of(current);
-    let code: BTreeSet<String> = removed_names
-        .into_iter()
-        .filter(|name| !present.contains(name))
-        .collect();
+    let code = unnamed(old_names, &new.naming_text(current));
 
-    let current_headings: HashSet<String> = heading_texts(current)
-        .iter()
-        .map(|h| heading_key(h))
-        .collect();
-    let headings: BTreeSet<String> = removed_headings
+    let current_headings: HashSet<String> = new.headings.iter().map(|h| heading_key(h)).collect();
+    let headings: BTreeSet<String> = old_headings
         .into_iter()
         .filter(|h| !current_headings.contains(&heading_key(h)))
         .collect();
 
-    let old_phrases: HashSet<&str> = removed_lines.iter().flat_map(|l| phrases_in(l)).collect();
-    let deprecations: BTreeSet<String> = added_lines
+    let old_phrases: HashSet<&str> = removed_plain.iter().flat_map(|l| phrases_in(l)).collect();
+    let deprecations: BTreeSet<String> = added
         .iter()
-        .filter(|line| phrases_in(line).any(|p| !old_phrases.contains(p)))
-        .map(|line| line.trim().to_string())
+        .filter(|(_, plain)| phrases_in(plain).any(|p| !old_phrases.contains(p)))
+        .map(|(line, _)| line.trim().to_string())
         .collect();
 
-    analysis.signals = [
-        (SignalKind::RemovedCode, code),
-        (SignalKind::RemovedHeading, headings),
-        (SignalKind::Deprecation, deprecations),
-    ]
-    .into_iter()
-    .filter_map(|(kind, found)| signal(kind, found))
-    .collect();
-    analysis
+    Analysis {
+        lines_added: tagged(Tag::Added).count(),
+        lines_removed: tagged(Tag::Removed).count(),
+        diff: state,
+        signals: [
+            (SignalKind::RemovedCode, code),
+            (SignalKind::RemovedHeading, headings),
+            (SignalKind::Deprecation, deprecations),
+        ]
+        .into_iter()
+        .filter_map(|(kind, found)| signal(kind, found))
+        .collect(),
+    }
 }
 
 fn signal(kind: SignalKind, found: BTreeSet<String>) -> Option<Signal> {
-    let cut: BTreeSet<String> = found
+    let total = found.len();
+    // Cutting sorted strings keeps them sorted, so equal cuts are neighbours.
+    let mut evidence: Vec<String> = found
         .iter()
         .map(|item| item.chars().take(MAX_EVIDENCE_CHARS).collect())
         .collect();
-    (!cut.is_empty()).then(|| Signal {
+    evidence.dedup();
+    evidence.truncate(MAX_EVIDENCE);
+    (total > 0).then_some(Signal {
         kind,
-        total: cut.len(),
-        evidence: cut.into_iter().take(MAX_EVIDENCE).collect(),
+        total,
+        evidence,
     })
 }
 
@@ -185,7 +205,7 @@ struct Hunk<'a> {
 /// after it a line's first character is its tag, so `---x` is the removed line `--x`.
 fn hunks(diff: &str) -> Vec<Hunk<'_>> {
     let mut hunks: Vec<Hunk<'_>> = Vec::new();
-    for line in diff.lines() {
+    for line in diff.split_terminator('\n') {
         if let Some(header) = line.strip_prefix("@@ ") {
             hunks.push(Hunk {
                 new_start: new_start(header),
@@ -222,47 +242,184 @@ fn new_start(header: &str) -> usize {
     }
 }
 
-/// An open code fence: its character and length.
-type Fence = Option<(char, usize)>;
-
-/// The fence character, run length and rest of a line that starts with ``` or ~~~.
-fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
-    let line = line.trim_start();
-    let ch = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
-    let len = line.chars().take_while(|c| *c == ch).count();
-    let rest = &line[len..];
-    // ```` ```x``` ```` on one line is a code span, not a fence.
-    (len >= 3 && !(ch == '`' && rest.contains('`'))).then_some((ch, len, rest))
+/// The previous version of a Page and which lines the change touched.
+struct Versions {
+    old: String,
+    /// Line indices in `old`.
+    removed: Vec<usize>,
+    /// Line indices in the current content.
+    added: Vec<usize>,
 }
 
-fn is_fence_line(line: &str) -> bool {
-    fence_marker(line).is_some()
-}
-
-/// Apply one line to the fence state; true when the line opened or closed a fence.
-fn step_fence(open: &mut Fence, line: &str) -> bool {
-    let Some((ch, len, rest)) = fence_marker(line) else {
-        return false;
-    };
-    match *open {
-        None => *open = Some((ch, len)),
-        Some((open_ch, open_len)) if ch == open_ch && len >= open_len && rest.trim().is_empty() => {
-            *open = None;
+impl Versions {
+    /// Apply `hunks` in reverse to the current lines; `None` when a context or added
+    /// line is not the current one.
+    fn rebuild(current: &[&str], hunks: &[Hunk<'_>]) -> Option<Self> {
+        let mut old: Vec<&str> = Vec::new();
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        let mut at = 0;
+        for hunk in hunks {
+            old.extend_from_slice(current.get(at..hunk.new_start)?);
+            at = hunk.new_start;
+            for &(tag, line) in &hunk.lines {
+                if tag == Tag::Removed {
+                    removed.push(old.len());
+                    old.push(line);
+                    continue;
+                }
+                if current.get(at) != Some(&line) {
+                    return None;
+                }
+                if tag == Tag::Added {
+                    added.push(at);
+                } else {
+                    old.push(line);
+                }
+                at += 1;
+            }
         }
-        Some(_) => return false,
+        old.extend_from_slice(current.get(at..)?);
+        Some(Self {
+            old: old.join("\n"),
+            removed,
+            added,
+        })
     }
-    true
 }
 
-/// The fence state before each line, and after the last one.
-fn fence_states(lines: &[&str]) -> Vec<Fence> {
-    let mut open = None;
-    let mut states = vec![open];
-    for line in lines {
-        step_fence(&mut open, line);
-        states.push(open);
+/// One version of a Page, read as a whole Markdown document.
+#[derive(Default)]
+struct Document {
+    /// Plain text of every heading.
+    headings: Vec<String>,
+    /// Candidates from code spans and code blocks.
+    names: BTreeSet<String>,
+    /// Plain text by source line.
+    plain: Vec<String>,
+    /// Byte ranges of code, where every character is literal.
+    code: Vec<Range<usize>>,
+    /// Byte ranges of emphasis delimiters.
+    marks: Vec<Range<usize>>,
+}
+
+impl Document {
+    fn parse(content: &str) -> Self {
+        let body_start = split_yaml_frontmatter(content).map_or(0, |fm| fm.body_start);
+        let body = &content[body_start..];
+        let line_starts: Vec<usize> = std::iter::once(0)
+            .chain(content.match_indices('\n').map(|(at, _)| at + 1))
+            .collect();
+        let mut doc = Self {
+            plain: vec![String::new(); line_starts.len()],
+            ..Self::default()
+        };
+        // Frontmatter is not Markdown: its plain text is its lines.
+        for (line, raw) in doc.plain.iter_mut().zip(content[..body_start].lines()) {
+            line.push_str(raw);
+        }
+
+        let options = Options::ENABLE_TABLES
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES;
+        let mut heading: Option<String> = None;
+        let mut block: Option<String> = None;
+        for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
+            let range = range.start + body_start..range.end + body_start;
+            let line = line_starts.partition_point(|&start| start <= range.start) - 1;
+            match &event {
+                Event::Start(MdTag::Heading { .. }) => heading = Some(String::new()),
+                Event::End(TagEnd::Heading(_)) => {
+                    if let Some(text) = heading.take().filter(|t| !t.trim().is_empty()) {
+                        doc.headings.push(text.trim().to_string());
+                    }
+                }
+                Event::Start(MdTag::CodeBlock(_)) => {
+                    doc.code.push(range);
+                    block = Some(String::new());
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    if let Some(text) = block.take() {
+                        collect_names(&text, false, &mut doc.names);
+                    }
+                }
+                Event::Start(MdTag::Emphasis) => doc.mark(range, 1),
+                Event::Start(MdTag::Strong) => doc.mark(range, 2),
+                Event::Start(MdTag::Strikethrough) => {
+                    let len = content[range.clone()]
+                        .bytes()
+                        .take_while(|&b| b == b'~')
+                        .count();
+                    doc.mark(range, len);
+                }
+                // Cells would otherwise run into one word.
+                Event::Start(MdTag::TableCell) => doc.plain[line].push(' '),
+                Event::Code(text) => {
+                    doc.code.push(range);
+                    collect_names(text, true, &mut doc.names);
+                    doc.plain[line].push_str(text);
+                }
+                Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                    if let Some(buf) = block.as_mut() {
+                        buf.push_str(text);
+                    }
+                    for (offset, part) in text.split('\n').enumerate() {
+                        if let Some(plain) = doc.plain.get_mut(line + offset) {
+                            plain.push_str(part);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(buf) = heading.as_mut() {
+                append_heading_text(buf, &event);
+            }
+        }
+        doc
     }
-    states
+
+    fn mark(&mut self, range: Range<usize>, len: usize) {
+        self.marks.push(range.start..range.start + len);
+        self.marks.push(range.end - len..range.end);
+    }
+
+    fn plain_line(&self, index: usize) -> String {
+        self.plain.get(index).cloned().unwrap_or_default()
+    }
+
+    /// The content a name is looked for in: outside code, without backslash escapes and
+    /// emphasis delimiters.
+    fn naming_text(&self, content: &str) -> String {
+        let mut literal = vec![false; content.len()];
+        for range in &self.code {
+            literal[range.clone()].fill(true);
+        }
+        let mut dropped = vec![false; content.len()];
+        for range in &self.marks {
+            dropped[range.clone()].fill(true);
+        }
+        let mut out = String::with_capacity(content.len());
+        let mut chars = content.char_indices().peekable();
+        while let Some((at, ch)) = chars.next() {
+            if dropped[at] {
+                continue;
+            }
+            if ch == '\\' && !literal[at] {
+                if let Some((_, next)) = chars.next_if(|(_, c)| c.is_ascii_punctuation()) {
+                    out.push(next);
+                    continue;
+                }
+            }
+            out.push(ch);
+        }
+        out
+    }
+}
+
+/// The plain text of one line read on its own, for a diff that cannot be applied.
+fn plain_alone(line: &str) -> String {
+    Document::parse(line).plain.join(" ")
 }
 
 /// The contents of the inline code spans of one line.
@@ -296,6 +453,9 @@ fn is_name_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '$')
 }
 
+/// Sentence punctuation that ends a name.
+const TRAILING: [char; 4] = ['.', ':', '-', '/'];
+
 /// Each name in `text` with the text after it, sentence punctuation trimmed off.
 fn names(text: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut rest = text;
@@ -305,15 +465,22 @@ fn names(text: &str) -> impl Iterator<Item = (&str, &str)> {
         let end = from.find(|c| !is_name_char(c)).unwrap_or(from.len());
         let (run, after) = from.split_at(end);
         rest = after;
-        let name = run.trim_end_matches(['.', ':', '-', '/']);
+        let name = run.trim_end_matches(TRAILING);
         if !name.is_empty() {
             return Some((name, after));
         }
     })
 }
 
-/// Add the candidates of a code span or a fenced code line to `found`.
+/// Add the candidates of a code span or a code block to `found`.
 fn collect_names(code: &str, whole_span: bool, found: &mut BTreeSet<String>) {
+    // What the span holds, as a name: asked once, not once per name in it.
+    let span = whole_span.then(|| {
+        let span = code.trim();
+        span.strip_suffix("()")
+            .unwrap_or(span)
+            .trim_end_matches(TRAILING)
+    });
     for (name, after) in names(code) {
         if name.chars().count() < 3 || !name.chars().any(char::is_alphabetic) {
             continue;
@@ -322,79 +489,130 @@ fn collect_names(code: &str, whole_span: bool, found: &mut BTreeSet<String>) {
             || name.chars().any(|c| c.is_numeric())
             || name.chars().skip(1).any(char::is_uppercase)
             || after.starts_with('(');
-        let is_span = whole_span && {
-            let span = code.trim();
-            span.strip_suffix("()").unwrap_or(span) == name
-        };
-        if identifier_like || is_span {
+        if identifier_like || span == Some(name) {
             found.insert(name.to_string());
         }
     }
 }
 
-/// The names the current content still has.
-struct PresentNames {
-    /// Runs of letters, digits and `_`.
-    words: HashSet<String>,
-    /// Whole names, joiners included.
-    compounds: HashSet<String>,
+/// A state of the Aho-Corasick automaton over the candidates.
+#[derive(Default)]
+struct State {
+    next: HashMap<char, usize>,
+    fail: usize,
+    /// The candidate that ends here, and its length in characters.
+    ends: Option<(usize, usize)>,
+    /// The nearest state down the `fail` chain where a candidate ends; 0 for none.
+    shorter: usize,
 }
 
-impl PresentNames {
-    fn of(content: &str) -> Self {
-        // HTML conversion escapes `_` and friends in prose.
-        let content = content.replace('\\', "");
-        Self {
-            words: content
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .flat_map(|word| [word, word.trim_matches('_')])
-                .map(str::to_string)
-                .collect(),
-            compounds: names(&content).map(|(name, _)| name.to_string()).collect(),
+/// The candidates `text` does not name. One pass over the text, whatever their number.
+fn unnamed(candidates: BTreeSet<String>, text: &str) -> BTreeSet<String> {
+    let candidates: Vec<String> = candidates.into_iter().collect();
+    let mut states = vec![State::default()];
+    for (index, name) in candidates.iter().enumerate() {
+        let mut at = 0;
+        for ch in name.chars() {
+            at = match states[at].next.get(&ch) {
+                Some(&next) => next,
+                None => {
+                    let next = states.len();
+                    states.push(State::default());
+                    states[at].next.insert(ch, next);
+                    next
+                }
+            };
+        }
+        states[at].ends = Some((index, name.chars().count()));
+    }
+
+    // Breadth first, so a state's `fail` target is complete before the state is.
+    let mut queue: VecDeque<usize> = states[0].next.values().copied().collect();
+    while let Some(at) = queue.pop_front() {
+        let edges: Vec<(char, usize)> = states[at].next.iter().map(|(&c, &n)| (c, n)).collect();
+        for (ch, next) in edges {
+            let mut back = states[at].fail;
+            while back != 0 && !states[back].next.contains_key(&ch) {
+                back = states[back].fail;
+            }
+            let fail = states[back]
+                .next
+                .get(&ch)
+                .copied()
+                .filter(|&f| f != next)
+                .unwrap_or(0);
+            states[next].fail = fail;
+            states[next].shorter = if states[fail].ends.is_some() {
+                fail
+            } else {
+                states[fail].shorter
+            };
+            queue.push_back(next);
         }
     }
 
-    fn contains(&self, name: &str) -> bool {
-        if name.contains(['-', '.', ':', '/', '$']) {
-            self.compounds.contains(name)
-        } else {
-            self.words.contains(name)
+    let chars: Vec<char> = text.chars().collect();
+    let mut named = vec![false; candidates.len()];
+    let mut at = 0;
+    for (i, ch) in chars.iter().enumerate() {
+        while at != 0 && !states[at].next.contains_key(ch) {
+            at = states[at].fail;
         }
+        at = states[at].next.get(ch).copied().unwrap_or(0);
+        if !may_end(&chars, i + 1) {
+            continue;
+        }
+        let mut hit = at;
+        while hit != 0 {
+            if let Some((index, len)) = states[hit].ends {
+                named[index] |= may_start(&chars, i + 1 - len);
+            }
+            // Drop candidates already found from the chain, so it stays short.
+            let mut shorter = states[hit].shorter;
+            while shorter != 0 && states[shorter].ends.is_some_and(|(index, _)| named[index]) {
+                shorter = states[shorter].shorter;
+            }
+            states[hit].shorter = shorter;
+            hit = shorter;
+        }
+    }
+    candidates
+        .into_iter()
+        .zip(named)
+        .filter_map(|(name, named)| (!named).then_some(name))
+        .collect()
+}
+
+fn is_word(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Whether a name may start at `at`: no word character before it, and no `x-`, `x.` or
+/// `x:` that makes it the tail of a longer name.
+fn may_start(chars: &[char], at: usize) -> bool {
+    match chars[..at] {
+        [] => true,
+        [.., word, '-' | '.' | ':'] => !word.is_alphanumeric(),
+        [.., before] => !is_word(before),
     }
 }
 
-/// The text of an ATX heading line, Markdown stripped.
+/// Whether a name may end before `at`, by the mirror of [`may_start`].
+fn may_end(chars: &[char], at: usize) -> bool {
+    match chars[at..] {
+        [] => true,
+        ['-' | '.' | ':', word, ..] => !word.is_alphanumeric(),
+        [after, ..] => !is_word(after),
+    }
+}
+
+/// The text of an ATX heading line indented at most 3 spaces, Markdown stripped.
 fn atx_heading(line: &str) -> Option<String> {
-    let line = line.trim_start();
-    let level = line.chars().take_while(|c| *c == '#').count();
-    let rest = &line[level..];
-    if !(1..=6).contains(&level) || !rest.starts_with([' ', '\t']) {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 || !trimmed.starts_with('#') {
         return None;
     }
-    heading_texts(line).into_iter().next()
-}
-
-/// The text of every heading in a Markdown document.
-fn heading_texts(md: &str) -> Vec<String> {
-    let body = split_yaml_frontmatter(md).map_or(md, |fm| &md[fm.body_start..]);
-    let mut headings = Vec::new();
-    let mut current: Option<String> = None;
-    for event in Parser::new(body) {
-        match &event {
-            Event::Start(MdTag::Heading { .. }) => current = Some(String::new()),
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some(text) = current.take().filter(|t| !t.trim().is_empty()) {
-                    headings.push(text.trim().to_string());
-                }
-            }
-            _ => {
-                if let Some(buf) = current.as_mut() {
-                    append_heading_text(buf, &event);
-                }
-            }
-        }
-    }
-    headings
+    Document::parse(trimmed).headings.into_iter().next()
 }
 
 /// What two headings must share to be the same one.
@@ -405,10 +623,9 @@ fn heading_key(text: &str) -> String {
 /// The deprecation phrases a line holds as whole words.
 fn phrases_in(line: &str) -> impl Iterator<Item = &'static str> {
     let line = line.to_lowercase();
-    let word = |c: char| c.is_alphanumeric() || c == '_';
     DEPRECATION_PHRASES.into_iter().filter(move |phrase| {
         line.match_indices(phrase).any(|(at, _)| {
-            !line[..at].ends_with(word) && !line[at + phrase.len()..].starts_with(word)
+            !line[..at].ends_with(is_word) && !line[at + phrase.len()..].starts_with(is_word)
         })
     })
 }
@@ -454,10 +671,8 @@ mod tests {
     #[test]
     fn a_plain_name_is_still_there_inside_a_dotted_or_escaped_use() {
         let old = "Set `max_pages`.\n";
-        assert_eq!(
-            code(old, "Set config.max_pages now.\n"),
-            Vec::<String>::new()
-        );
+        assert_eq!(code(old, "Set config.max_pages now.\n"), ["max_pages"]);
+        assert_eq!(code(old, "Set conf/max_pages now.\n"), Vec::<String>::new());
         assert_eq!(code(old, "Set max\\_pages now.\n"), Vec::<String>::new());
         assert_eq!(code(old, "Set max_pages_total now.\n"), ["max_pages"]);
     }
@@ -495,20 +710,11 @@ mod tests {
     }
 
     #[test]
-    fn a_line_inside_a_visible_fence_is_code_and_one_without_a_fence_is_not() {
+    fn prose_next_to_a_fence_is_not_code() {
         let old = "```bash\ncitadel sync --prune\n```\n";
         assert_eq!(code(old, "```bash\ncitadel sync\n```\n"), ["--prune"]);
-        // Only the closing fence is in the hunk.
-        let old = "```\none\ntwo\nthree\nfour\nold_name\n```\n";
-        let new = "```\none\ntwo\nthree\nfour\n```\n";
-        assert_eq!(code(old, new), ["old_name"]);
-        // Only the closing fence is in the hunk, then prose: the prose is not code.
         let old = "```\nx\n```\nsee old_name here\n";
         assert_eq!(code(old, "```\nx\n```\nsee here\n"), Vec::<String>::new());
-        // No fence line in the hunk: only code spans count.
-        let old = "```\n1\n2\n3\n4\nold_name\n5\n6\n7\n8\n```\n";
-        let new = "```\n1\n2\n3\n4\n5\n6\n7\n8\n```\n";
-        assert_eq!(code(old, new), Vec::<String>::new());
     }
 
     #[test]
@@ -595,11 +801,172 @@ mod tests {
         let new = "Use `--full-refresh-mode` here, friend.\n";
         let diff = unified_diff(&old, new);
         let out = super::analyze(&diff, new);
-        assert!(out.diff_truncated);
+        assert_eq!(out.diff, DiffState::Truncated);
         assert_eq!(
             evidence(&out, SignalKind::RemovedCode),
             Vec::<String>::new()
         );
-        assert!(!analyze("a\n", "b\n").diff_truncated);
+        assert_eq!(analyze("a\n", "b\n").diff, DiffState::Complete);
+    }
+
+    const NONE: Vec<String> = Vec::new();
+
+    #[test]
+    fn a_backslash_is_an_escape_only_before_punctuation_outside_code() {
+        let old = "Set `max_pages` and `out_dir`.\n";
+        let new = "```sh\nprintf \"max_pages\\n\"\n```\n\nC:\\base\\out_dir\n";
+        assert_eq!(code(old, new), NONE);
+        assert_eq!(code("Set `max_pages`.\n", "Set max\\_pages.\n"), NONE);
+    }
+
+    #[test]
+    fn underscores_count_but_emphasis_marks_do_not() {
+        assert_eq!(
+            code("Set `max_pages`.\n", "Set `_max_pages`.\n"),
+            ["max_pages"]
+        );
+        assert_eq!(code("Set `max_pages`.\n", "Set _max_pages_ now.\n"), NONE);
+        assert_eq!(code("Set `max_pages`.\n", "Set __max_pages__ now.\n"), NONE);
+    }
+
+    #[test]
+    fn fences_are_judged_on_the_previous_version() {
+        let old = "Intro.\n\n```\nrun old_name\n```\n\nA.\n";
+        let new = "Intro.\n\n````\nrun old_name\n````\n\nA.\n";
+        assert_eq!(code(old, new), NONE);
+        let new = "Intro.\n\nrun nothing\n\nA.\n";
+        assert_eq!(code(old, new), ["old_name"]);
+        let old = "```\n1\n2\n3\n4\nold_name\n5\n6\n7\n8\n```\n";
+        let new = "```\n1\n2\n3\n4\n5\n6\n7\n8\n```\n";
+        assert_eq!(code(old, new), ["old_name"]);
+    }
+
+    #[test]
+    fn code_blocks_of_every_shape_hold_candidates() {
+        for old in [
+            "~~~\nuse old_name\n~~~\n",
+            "> ```\n> use old_name\n> ```\n",
+            "- item\n\n  ```\n  use old_name\n  ```\n",
+            "Text.\n\n    use old_name\n",
+        ] {
+            assert_eq!(code(old, "Gone.\n"), ["old_name"], "{old:?}");
+        }
+    }
+
+    #[test]
+    fn a_deprecation_is_read_from_the_plain_text() {
+        let found = deprecations("x\n", "_Deprecated since 2.0_\n");
+        assert_eq!(found, ["_Deprecated since 2.0_"]);
+        assert_eq!(deprecations("x\n", "The deprecated_field.\n"), NONE);
+        assert_eq!(deprecations("x\n", "See [here](/docs/deprecated).\n"), NONE);
+        assert_eq!(deprecations("x\n", "no **longer** supported\n").len(), 1);
+        assert_eq!(deprecations("x\n", "---\nnote: deprecated\n---\n").len(), 1);
+        assert_eq!(deprecations("_deprecated_\n", "Deprecated.\n"), NONE);
+    }
+
+    #[test]
+    fn headings_are_compared_as_plain_text_of_the_whole_document() {
+        let old = "## The [sync][1] guide\n\n[1]: https://x.example\n";
+        let new = "### The [sync][1] guide\n\n[1]: https://x.example\n";
+        assert_eq!(headings(old, new), NONE);
+        assert_eq!(headings("Old title\n===\n\nx\n", "x\n"), ["Old title"]);
+        assert_eq!(
+            headings("Old title\n---\n\nx\n", "## Old title\n\nx\n"),
+            NONE
+        );
+        assert_eq!(headings("Text.\n\n    # comment\n", "Text.\n"), NONE);
+        assert_eq!(headings("---\n# comment\ntitle: a\n---\nx\n", "x\n"), NONE);
+    }
+
+    #[test]
+    fn a_name_is_still_there_by_its_boundaries() {
+        let old = "Use `--full-refresh` and `conf.toml`.\n";
+        let new = "Use --full-refresh/--no-full-refresh and ./conf.toml now.\n";
+        assert_eq!(code(old, new), NONE);
+        for new in [
+            "--full-refresh-all conf.toml\n",
+            "--full-refresh2 conf.toml\n",
+            "--full-refresh:x conf.toml\n",
+        ] {
+            assert_eq!(code(old, new), ["--full-refresh"], "{new}");
+        }
+        for new in [
+            "--full-refresh my.conf.toml\n",
+            "--full-refresh a-conf.toml\n",
+        ] {
+            assert_eq!(code(old, new), ["conf.toml"], "{new}");
+        }
+        assert_eq!(code(old, "--full-refresh. conf.toml: -\n"), NONE);
+        // A longer name is not either of its parts.
+        assert_eq!(code("`a.bb` `bb.c`\n", "x a.bb.c x\n"), ["a.bb", "bb.c"]);
+        // A candidate that ends another one is found along with it.
+        assert_eq!(code("`ab/cde` `cde`\n", "ab/cde\n"), NONE);
+    }
+
+    #[test]
+    fn a_whole_span_keeps_its_name_without_the_punctuation() {
+        assert_eq!(code("Add `verbose:` here.\n", "Add it.\n"), ["verbose"]);
+    }
+
+    #[test]
+    fn total_counts_distinct_items_before_the_cut() {
+        let long = "é".repeat(130);
+        let new = format!("{long} a deprecated\n{long} b deprecated\n");
+        let out = analyze("x\n", &new);
+        assert_eq!(out.signals[0].total, 2);
+        assert_eq!(out.signals[0].evidence.len(), 1);
+    }
+
+    #[test]
+    fn a_large_hostile_page_is_read_in_linear_time() {
+        let names: String = (0..2500).map(|i| format!("`a/a/a/a/n{i}`\n")).collect();
+        // Unchanged bulk: unpaired backticks and one very long run of names.
+        let bulk = format!(
+            "{}\n\n{}\n\n1\n2\n3\n4\n",
+            "a/".repeat(400_000),
+            "` ".repeat(50_000)
+        );
+        let started = std::time::Instant::now();
+        let out = analyze(&format!("{bulk}{names}"), &format!("{bulk}gone\n"));
+        let took = started.elapsed();
+        assert_eq!(out.diff, DiffState::Complete);
+        assert_eq!(out.signals[0].total, 2500);
+        assert!(took.as_secs() < 30, "{took:?}");
+    }
+
+    #[test]
+    fn a_diff_that_does_not_fit_or_was_omitted_says_so() {
+        let diff = unified_diff("Use `old_name`.\n\n# Old\n\n    # indented\n", "Gone.\n");
+        let out = super::analyze(&diff, "Rewritten since.\n");
+        assert_eq!(out.diff, DiffState::Unmatched);
+        assert_eq!(evidence(&out, SignalKind::RemovedCode), ["old_name"]);
+        assert_eq!(evidence(&out, SignalKind::RemovedHeading), ["Old"]);
+        assert_eq!((out.lines_added, out.lines_removed), (1, 5));
+        let garbage = super::analyze("not a diff", "x");
+        assert_eq!(garbage.diff, DiffState::Unmatched);
+        let omitted = super::analyze("[diff omitted: safety policy tightened]", "x");
+        assert_eq!(omitted.diff, DiffState::Omitted);
+        assert!(omitted.signals.is_empty());
+        // Context that does not fit is noticed, not only added lines.
+        let diff = unified_diff("a\nb\nold\n", "a\nb\nnew\n");
+        assert_eq!(
+            super::analyze(&diff, "a\nz\nnew\n").diff,
+            DiffState::Unmatched
+        );
+    }
+
+    #[test]
+    fn a_change_far_down_a_long_page_still_rebuilds() {
+        let page = |a: &str, b: &str| format!("{a}\n{}{b}\n", "text\n".repeat(20));
+        let old = page("`first_name`", "`last_name`");
+        let new = page("one", "two");
+        let out = analyze(&old, &new);
+        assert_eq!(out.diff, DiffState::Complete);
+        assert_eq!(
+            evidence(&out, SignalKind::RemovedCode),
+            ["first_name", "last_name"]
+        );
+        assert_eq!(analyze("`a_name`\n", "").diff, DiffState::Complete);
+        assert_eq!(analyze("", "new\n").diff, DiffState::Complete);
     }
 }

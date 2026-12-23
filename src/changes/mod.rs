@@ -15,9 +15,9 @@ use crate::error::{Result, VaultError};
 use crate::ingest::{find_source_by_name, read_vault};
 use signals::analyze;
 
-pub use signals::{Signal, SignalKind};
+pub use signals::{DiffState, Signal, SignalKind};
 
-/// Pages read per timed vault read.
+/// Revisions covered by one timed vault read.
 const BATCH: usize = 100;
 
 /// Which changes to report.
@@ -51,7 +51,7 @@ pub struct Change {
     pub rank: Rank,
     pub lines_added: usize,
     pub lines_removed: usize,
-    pub diff_truncated: bool,
+    pub diff: DiffState,
     pub signals: Vec<Signal>,
 }
 
@@ -60,6 +60,8 @@ pub struct Change {
 pub struct Summary {
     pub likely_breaking: usize,
     pub routine: usize,
+    /// Pages whose diff is not `complete`, so signals may be missed.
+    pub incomplete: usize,
     /// Changes the limit left out.
     pub omitted: usize,
 }
@@ -104,16 +106,29 @@ impl Report {
                 }
                 writeln!(out)?;
             }
-            if change.diff_truncated {
-                writeln!(out, "  diff cut at 64 KB, may miss signals")?;
+            let gap = match change.diff {
+                DiffState::Complete => None,
+                DiffState::Truncated => Some("diff cut at 64 KB"),
+                DiffState::Omitted => Some("diff omitted by a safety policy change"),
+                DiffState::Unmatched => Some("diff does not match the stored page"),
+            };
+            if let Some(gap) = gap {
+                writeln!(out, "  {gap}, may miss signals")?;
             }
         }
         let Summary {
             likely_breaking,
             routine,
+            incomplete,
             omitted,
         } = self.summary;
         writeln!(out, "{likely_breaking} likely breaking, {routine} routine")?;
+        if incomplete > 0 {
+            writeln!(
+                out,
+                "{incomplete} with an incomplete diff, may miss signals"
+            )?;
+        }
         if omitted > 0 {
             writeln!(out, "{omitted} left out by --limit")?;
         }
@@ -146,18 +161,15 @@ pub fn report(config: &VaultConfig, query: &ChangesQuery) -> Result<Report> {
 
     let mut report = Report::default();
     let mut after = 0;
-    loop {
-        let batch = read_vault(
-            config,
-            || Ok(Vec::new()),
-            |conn| load_batch(conn, after, since, names.as_deref(), BATCH),
-        )?;
-        let Some(last) = batch.last() else {
-            break;
-        };
-        after = last.page_id;
+    while let Some((batch, upto)) = read_vault(
+        config,
+        || Ok(None),
+        |conn| load_batch(conn, after, since, names.as_deref(), BATCH),
+    )? {
+        after = upto;
         for row in batch {
             let change = judge(row);
+            report.summary.incomplete += usize::from(change.diff != DiffState::Complete);
             match change.rank {
                 Rank::LikelyBreaking => report.summary.likely_breaking += 1,
                 Rank::Routine => report.summary.routine += 1,
@@ -188,7 +200,6 @@ fn rank_and_cut(changes: &mut Vec<Change>, limit: usize) -> usize {
 }
 
 struct Row {
-    page_id: i64,
     source: String,
     uri: String,
     title: String,
@@ -198,42 +209,54 @@ struct Row {
     content: String,
 }
 
-/// The next `size` changed Pages after `after`, by Page id.
+/// The changed Pages among the next `size` revisions after `after`, and the last of
+/// those revisions' Page id; `None` past the last one. The range bounds the read however
+/// few rows match: `changed_at` lies behind the diff, so testing it walks each diff.
 fn load_batch(
     conn: &Connection,
     after: i64,
     since: Option<i64>,
     names: Option<&str>,
     size: usize,
-) -> Result<Vec<Row>> {
+) -> Result<Option<(Vec<Row>, i64)>> {
+    let size = i64::try_from(size).unwrap_or(i64::MAX);
+    // The primary key alone: no row's payload is read.
+    let upto: Option<i64> = conn.query_row(
+        "SELECT MAX(page_id) FROM (
+             SELECT page_id FROM page_revisions WHERE page_id > ?1
+             ORDER BY page_id LIMIT ?2
+         )",
+        params![after, size],
+        |row| row.get(0),
+    )?;
+    let Some(upto) = upto else {
+        return Ok(None);
+    };
     let mut stmt = conn.prepare(
-        "SELECT r.page_id, s.name, p.uri, p.title, p.status, r.changed_at,
+        "SELECT s.name, p.uri, p.title, p.status, r.changed_at,
                 r.unified_diff, p.content_md
          FROM page_revisions r
          JOIN pages p ON p.id = r.page_id
          JOIN sources s ON s.id = p.source_id
-         WHERE r.page_id > ?1
+         WHERE r.page_id > ?1 AND r.page_id <= ?4
            AND (?2 IS NULL OR unixepoch(r.changed_at) >= ?2)
            AND (?3 IS NULL OR s.name IN (SELECT value FROM json_each(?3)))
-         ORDER BY r.page_id
-         LIMIT ?4",
+         ORDER BY r.page_id",
     )?;
-    let size = i64::try_from(size).unwrap_or(i64::MAX);
     let rows = stmt
-        .query_map(params![after, since, names, size], |row| {
+        .query_map(params![after, since, names, upto], |row| {
             Ok(Row {
-                page_id: row.get(0)?,
-                source: row.get(1)?,
-                uri: row.get(2)?,
-                title: row.get(3)?,
-                page_status: row.get(4)?,
-                changed_at: row.get(5)?,
-                diff: row.get(6)?,
-                content: row.get(7)?,
+                source: row.get(0)?,
+                uri: row.get(1)?,
+                title: row.get(2)?,
+                page_status: row.get(3)?,
+                changed_at: row.get(4)?,
+                diff: row.get(5)?,
+                content: row.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    Ok(Some((rows, upto)))
 }
 
 fn judge(row: Row) -> Change {
@@ -251,7 +274,7 @@ fn judge(row: Row) -> Change {
         changed_at: row.changed_at,
         lines_added: analysis.lines_added,
         lines_removed: analysis.lines_removed,
-        diff_truncated: analysis.diff_truncated,
+        diff: analysis.diff,
         signals: analysis.signals,
     }
 }
@@ -461,6 +484,7 @@ mod tests {
             Summary {
                 likely_breaking: 2,
                 routine: 1,
+                incomplete: 0,
                 omitted: 1
             }
         );
@@ -514,6 +538,7 @@ mod tests {
         let report = report(&vault.config, &all()).unwrap();
 
         assert_eq!(report.changes.len(), 3);
+        assert!(report.changes.iter().all(|c| c.diff == DiffState::Complete));
         let statuses: Vec<&str> = report
             .changes
             .iter()
@@ -523,10 +548,16 @@ mod tests {
         assert_eq!(fs::read(vault.config.db_path()).unwrap(), before);
 
         let conn = Connection::open(vault.config.db_path()).unwrap();
-        let first = load_batch(&conn, 0, None, None, 2).unwrap();
-        assert_eq!(first.len(), 2);
-        let rest = load_batch(&conn, first[1].page_id, None, None, 2).unwrap();
+        let batch = |after, since| load_batch(&conn, after, since, None, 2).unwrap();
+        let (rows, upto) = batch(0, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        let (rest, last) = batch(upto, None).unwrap();
         assert_eq!(rest.len(), 1);
+        assert!(batch(last, None).is_none());
+        // A filter that matches nothing still ends each read after `size` revisions.
+        let (rows, upto) = batch(0, Some(i64::MAX)).unwrap();
+        assert!(rows.is_empty());
+        assert!(upto < last);
     }
 
     #[tokio::test]
@@ -537,7 +568,7 @@ mod tests {
 
         let report = report(&vault.config, &all()).unwrap();
 
-        assert!(report.changes[0].diff_truncated);
+        assert_eq!(report.changes[0].diff, DiffState::Truncated);
         let mut out = Vec::new();
         report.render_text(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -545,6 +576,39 @@ mod tests {
             text.contains("  diff cut at 64 KB, may miss signals\n"),
             "{text}"
         );
+        assert!(
+            text.ends_with("1 with an incomplete diff, may miss signals\n"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_omitted_or_unmatched_diff_is_not_a_clean_routine_change() {
+        let vault = Vault::new();
+        vault
+            .source("docs", &[("a.md", FLAG, NO_FLAG), ("b.md", FLAG, NO_FLAG)])
+            .await;
+        vault.sql(
+            "UPDATE page_revisions SET unified_diff = '[diff omitted: safety policy tightened]'
+              WHERE page_id IN (SELECT id FROM pages WHERE uri = 'a.md');
+             UPDATE pages SET content_md = 'Replayed.' WHERE uri = 'b.md';",
+        );
+
+        let report = report(&vault.config, &all()).unwrap();
+
+        assert_eq!(report.summary.incomplete, 2);
+        assert_eq!(report.summary.routine, 1);
+        let states: Vec<_> = report.changes.iter().map(|c| c.diff).collect();
+        assert_eq!(states, [DiffState::Unmatched, DiffState::Omitted]);
+        let mut out = Vec::new();
+        report.render_text(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("  diff omitted by a safety policy change, may miss signals\n"));
+        assert!(text.contains("  diff does not match the stored page, may miss signals\n"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["changes"][0]["diff"], "unmatched");
+        assert_eq!(json["changes"][1]["diff"], "omitted");
+        assert_eq!(json["summary"]["incomplete"], 2);
     }
 
     #[tokio::test]
