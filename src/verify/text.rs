@@ -19,8 +19,8 @@ pub struct Quote {
     pub text: String,
     /// `text` with its tags set apart as words of their own: what is compared.
     pub words: String,
-    /// The Markdown they were written as, block-quote markers removed. A quote inside HTML
-    /// has none.
+    /// All of the text they were written as, less the quote's own `>` markers; `None` where
+    /// it cannot be taken whole.
     pub source: Option<String>,
 }
 
@@ -33,6 +33,8 @@ enum Piece<'a> {
     QuoteStart,
     QuoteEnd,
     Tag(HtmlTag<'a>),
+    /// The title of the link or image that starts here, as one word.
+    Title(String),
 }
 
 /// An HTML tag, or what only looks like one (`<Note>`, `Vec<String>`).
@@ -76,11 +78,13 @@ impl<'a> HtmlTag<'a> {
 
     /// The tag as one word: its white space held together by a character that is none.
     fn word(&self) -> String {
-        self.raw
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("\u{1}")
+        one_word(self.raw)
     }
+}
+
+fn one_word(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.join("\u{1}")
 }
 
 /// CommonMark's HTML-block names, `br` and `hgroup`.
@@ -133,7 +137,7 @@ const OPTIONS: Options = Options::ENABLE_TABLES
 
 /// The one reading of Markdown that quotes and Pages share, so that both lose the same
 /// syntax. Each piece comes with the bytes of `body` it was read from, which are empty for
-/// tags and for what an HTML block holds. `links` is given for the text of an HTML block:
+/// what an HTML block holds. `links` is given for the text of an HTML block:
 /// the link definitions of the document around it.
 fn walk(body: &str, links: Option<&RefDefs<'_>>, on: &mut dyn FnMut(Piece<'_>, Range<usize>)) {
     let mut defined = |link: BrokenLink<'_>| {
@@ -154,7 +158,7 @@ fn walk(body: &str, links: Option<&RefDefs<'_>>, on: &mut dyn FnMut(Piece<'_>, R
             Event::SoftBreak | Event::HardBreak => on(Piece::Prose("\n"), at),
             Event::InlineHtml(raw) => {
                 if let Some(tag) = HtmlTag::of(&raw) {
-                    on(Piece::Tag(tag), 0..0);
+                    on(Piece::Tag(tag), at);
                 }
             }
             // `without_html_blocks` leaves none; should one remain, it is not read again.
@@ -163,6 +167,11 @@ fn walk(body: &str, links: Option<&RefDefs<'_>>, on: &mut dyn FnMut(Piece<'_>, R
             Event::Rule => on(Piece::Boundary, at),
             Event::Start(Tag::BlockQuote(_)) => on(Piece::QuoteStart, at),
             Event::End(TagEnd::BlockQuote(_)) => on(Piece::QuoteEnd, at),
+            Event::Start(Tag::Link { title, .. } | Tag::Image { title, .. })
+                if !title.is_empty() =>
+            {
+                on(Piece::Title(one_word(&format!("\"{title}\""))), at);
+            }
             Event::Start(tag) if !is_inline(&tag.to_end()) => {
                 code_block |= matches!(tag, Tag::CodeBlock(_));
                 on(Piece::Boundary, at);
@@ -376,17 +385,7 @@ fn with_whole_fences(body: &str) -> String {
         .collect()
 }
 
-/// Add `range`, which ends last, to sorted ranges that are apart, taking in those inside it.
-fn nest<T>(ranges: &mut Vec<(Range<usize>, T)>, range: Range<usize>, value: T) {
-    while ranges
-        .last()
-        .is_some_and(|(inner, _)| inner.start >= range.start)
-    {
-        ranges.pop();
-    }
-    ranges.push((range, value));
-}
-
+/// Whether one of `ranges`, which are sorted and apart, holds `at`.
 fn within<T>(ranges: &[(Range<usize>, T)], at: usize) -> bool {
     let next = ranges.partition_point(|(range, _)| range.end <= at);
     ranges.get(next).is_some_and(|(range, _)| range.start <= at)
@@ -402,11 +401,11 @@ struct Answer {
     literal: Vec<(Range<usize>, ())>,
     /// The byte ranges of `text` that are tags, in order.
     tags: Vec<Range<usize>>,
-    /// Where each run of prose in `text` starts, and the source bytes it was read from.
-    sources: Vec<(usize, usize, Range<usize>)>,
+    /// Where each piece of `text` starts, and the source bytes it was read from.
+    sources: Vec<(usize, Range<usize>)>,
     /// Where a block, or a block quote, begins or ends: no quote mark pairs across.
     breaks: Vec<usize>,
-    /// The outermost closed block quotes, sorted and apart, each with its Markdown source.
+    /// The outermost closed block quotes, sorted and apart, each with its source bytes.
     quoted: Vec<(Range<usize>, Option<Range<usize>>)>,
 }
 
@@ -420,6 +419,24 @@ impl Answer {
         let start = self.text.len();
         self.text.push_str(text);
         self.code.push((start..self.text.len(), ()));
+    }
+
+    /// A tag stays in the quote as a word; a mark in its attributes is code.
+    fn push_tag(&mut self, word: &str) {
+        let start = self.text.len();
+        self.push_code(word);
+        self.tags.push(start..self.text.len());
+    }
+
+    /// Add the block quote at `range`, which ends last. It takes in those inside it; one that
+    /// it crosses becomes one with it, and has no source.
+    fn add_quote(&mut self, mut range: Range<usize>, mut source: Option<Range<usize>>) {
+        while let Some((other, _)) = self.quoted.pop_if(|(other, _)| other.end > range.start) {
+            if other.start < range.start {
+                (range.start, source) = (other.start, None);
+            }
+        }
+        self.quoted.push((range, source));
     }
 
     fn is_code(&self, at: usize) -> bool {
@@ -443,8 +460,52 @@ impl Answer {
     /// The source byte that the byte of `text` at `at` was read from.
     fn source_at(&self, at: usize) -> Option<usize> {
         let index = self.sources.partition_point(|(start, ..)| *start <= at);
-        let (start, length, source) = self.sources.get(index.checked_sub(1)?)?;
-        (at - start < *length).then(|| source.start + (at - start).min(source.len()))
+        let (start, source) = self.sources.get(index.checked_sub(1)?)?;
+        (at - start < source.len()).then(|| source.start + at - start)
+    }
+
+    /// The raw text of the block quote at `source` without its `>` markers and, when its text
+    /// ends at `end`, without the lines from there on; `None` when that cannot be told apart.
+    fn raw(&self, body: &str, source: Range<usize>, end: Option<usize>) -> Option<String> {
+        let mut stop = source.end;
+        if let Some(end) = end {
+            let end = self.text.len() - self.text[end..].trim_start().len();
+            let first = self.sources.partition_point(|(start, _)| *start < end);
+            let (start, next) = self.sources.get(first)?;
+            if *start != end {
+                return None;
+            }
+            stop = body[..next.start].rfind('\n')? + 1;
+            // Text on the line of the attribution would be lost.
+            let (_, before) = self.sources.get(first.checked_sub(1)?)?;
+            if before.end > stop {
+                return None;
+            }
+        }
+        // The columns before the first `>`: spaces and list markers, unless it is a footnote
+        // or has a tab. A later `>` within them is a marker, one behind them can be text.
+        let line = body[..source.start]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
+        let before = &body[line..source.start];
+        if before.contains(['[', '\t']) {
+            return None;
+        }
+        let mut raw = String::new();
+        for line in body.get(line..stop)?.lines() {
+            let text = if raw.is_empty() {
+                &line[before.len()..]
+            } else {
+                line.trim_start_matches(' ')
+            };
+            let marked = text.strip_prefix('>');
+            if marked.is_some() && line.len() - text.len() > before.len() {
+                return None;
+            }
+            raw.push_str(marked.unwrap_or(text));
+            raw.push('\n');
+        }
+        Some(raw)
     }
 
     /// The quote made of `text[span]`, unless it is empty.
@@ -493,46 +554,48 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
     let (mut markdown_quotes, mut html_quotes) = (Vec::new(), Vec::new());
     // The tags of literal elements, and where they stand in the text.
     let mut literal_tags: Vec<(String, usize)> = Vec::new();
-    walk(body, None, &mut |piece, at| match piece {
-        Piece::Prose(text) => {
-            if !at.is_empty() {
-                answer.sources.push((answer.text.len(), text.len(), at));
-            }
-            answer.text.push_str(text);
+    walk(body, None, &mut |piece, at| {
+        if !at.is_empty() && !matches!(piece, Piece::Boundary | Piece::QuoteStart | Piece::QuoteEnd)
+        {
+            answer.sources.push((answer.text.len(), at.clone()));
         }
-        Piece::Code(text) => answer.push_code(text),
-        Piece::Boundary => answer.line_break(),
-        Piece::QuoteStart => {
-            answer.line_break();
-            markdown_quotes.push((answer.text.len(), at));
-        }
-        Piece::QuoteEnd => {
-            if let Some((start, source)) = markdown_quotes.pop() {
-                nest(&mut answer.quoted, start..answer.text.len(), Some(source));
-            }
-        }
-        Piece::Tag(tag) => {
-            if tag.is_literal() {
-                literal_tags.push((tag.raw.to_string(), answer.text.len()));
-            }
-            if tag.name == "blockquote" {
+        match piece {
+            Piece::Prose(text) => answer.text.push_str(text),
+            Piece::Code(text) => answer.push_code(text),
+            Piece::Boundary => answer.line_break(),
+            Piece::QuoteStart => {
                 answer.line_break();
-                if tag.opens() {
-                    html_quotes.push(answer.text.len());
-                } else if tag.closes() {
-                    if let Some(start) = html_quotes.pop() {
-                        nest(&mut answer.quoted, start..answer.text.len(), None);
-                    }
+                markdown_quotes.push((answer.text.len(), at));
+            }
+            Piece::QuoteEnd => {
+                if let Some((start, source)) = markdown_quotes.pop() {
+                    answer.add_quote(start..answer.text.len(), Some(source));
                 }
-            } else if tag.name == "br" {
-                answer.text.push('\n');
-            } else if tag.is_block() {
-                answer.line_break();
-            } else {
-                // A tag stays in the quote as a word; a mark in its attributes is code.
-                let start = answer.text.len();
-                answer.push_code(&tag.word());
-                answer.tags.push(start..answer.text.len());
+            }
+            Piece::Tag(tag) => {
+                if tag.is_literal() {
+                    literal_tags.push((tag.raw.to_string(), answer.text.len()));
+                }
+                if tag.name == "blockquote" {
+                    answer.line_break();
+                    if tag.opens() {
+                        html_quotes.push(answer.text.len());
+                    } else if tag.closes() {
+                        if let Some(start) = html_quotes.pop() {
+                            answer.add_quote(start..answer.text.len(), None);
+                        }
+                    }
+                } else if tag.name == "br" {
+                    answer.text.push('\n');
+                } else if tag.is_block() {
+                    answer.line_break();
+                } else {
+                    answer.push_tag(&tag.word());
+                }
+            }
+            Piece::Title(title) => {
+                answer.push_tag(&title);
+                answer.text.push(' ');
             }
         }
     });
@@ -561,38 +624,20 @@ pub fn extract_quotes(markdown: &str) -> Vec<Quote> {
     }
     for (range, source) in &answer.quoted {
         let end = end_of_quote(&answer, range.clone());
-        let source = source.as_ref().and_then(|source| {
-            // The source ends with the line that the end of the quote was read from.
-            let last = answer.sources.partition_point(|(start, ..)| *start < end);
-            let (_, _, read) = answer.sources.get(last.checked_sub(1)?)?;
-            let line_end = body[read.end..].find('\n').map(|length| read.end + length);
-            body.get(source.start..line_end.unwrap_or(body.len()))
-        });
-        let quote = answer.quote(range.start..end, source.map(unquoted));
+        let source = source
+            .clone()
+            .and_then(|source| answer.raw(body, source, end));
+        let quote = answer.quote(range.start..end.unwrap_or(range.end), source);
         found.extend(quote.map(|quote| (range.start, quote)));
     }
     found.sort_by_key(|(at, _)| *at);
     found.into_iter().map(|(_, quote)| quote).collect()
 }
 
-/// A block quote's source without its `>` markers.
-fn unquoted(source: &str) -> String {
-    let lines: Vec<&str> = source
-        .lines()
-        .map(|mut line| {
-            while let Some(inner) = line.trim_start().strip_prefix('>') {
-                line = inner.strip_prefix(' ').unwrap_or(inner);
-            }
-            line
-        })
-        .collect();
-    lines.join("\n")
-}
-
-/// Where the block quote at `range` ends, less an attribution: the last line that has text
+/// Where the text of the block quote at `range` ends before an attribution, if it has one: the last line that has text
 /// besides closing tags, when it starts with a dash and a space, outside code and after any
 /// tags, and comes after other text.
-fn end_of_quote(answer: &Answer, range: Range<usize>) -> usize {
+fn end_of_quote(answer: &Answer, range: Range<usize>) -> Option<usize> {
     let trimmed = |end: usize| range.start + answer.text[range.start..end].trim_end().len();
     let closes = |tag: &Range<usize>| answer.text[tag.clone()].starts_with("</");
     let whole = trimmed(range.end);
@@ -623,7 +668,7 @@ fn end_of_quote(answer: &Answer, range: Range<usize>) -> usize {
         after.is_some_and(|rest| rest.starts_with(char::is_whitespace))
     });
     if !attributes || answer.is_code(dash) || !answer.has_text(range.start..line) {
-        return whole;
+        return None;
     }
 
     // An element that opens right before the line and closes after it goes with it.
@@ -636,7 +681,7 @@ fn end_of_quote(answer: &Answer, range: Range<usize>) -> usize {
         }
         end = trimmed(tag.start);
     }
-    end
+    Some(end)
 }
 
 /// The quotes of one block of prose.
@@ -681,8 +726,8 @@ fn pair_marks(body: &str, answer: &Answer, block: Range<usize>, found: &mut Vec<
 }
 
 /// `markdown`, a Page's text, without its syntax: link and image text kept, URLs dropped.
-/// With `tags`, each tag outside code stays as a word of its own; without, it goes, and
-/// only a block element leaves a gap. The frontmatter is stored text too, kept as written.
+/// A block-level tag leaves a gap. With `tags`, every other one, and each link title, stays
+/// as a word of its own; without, it goes. The frontmatter is stored text too, kept as written.
 pub fn plain_text(markdown: &str, tags: bool) -> String {
     let markdown = &*visible(markdown);
     let mut out = String::with_capacity(markdown.len());
@@ -700,13 +745,10 @@ pub fn plain_text(markdown: &str, tags: bool) -> String {
         &mut |piece, _| match piece {
             Piece::Prose(text) | Piece::Code(text) => out.push_str(text),
             Piece::Boundary | Piece::QuoteStart | Piece::QuoteEnd => out.push('\n'),
-            Piece::Tag(tag) if tags => {
-                out.push(' ');
-                out.push_str(&tag.word());
-                out.push(' ');
-            }
             Piece::Tag(tag) if tag.is_block() => out.push('\n'),
-            Piece::Tag(_) => {}
+            Piece::Tag(tag) if tags => out.push_str(&format!(" {} ", tag.word())),
+            Piece::Title(title) if tags => out.push_str(&format!(" {title} ")),
+            Piece::Tag(_) | Piece::Title(_) => {}
         },
     );
     out
@@ -1076,15 +1118,14 @@ mod tests {
             quotes("> <cite>\n> — Jane\n> </cite>"),
             ["<cite> — Jane </cite>"]
         );
-        // The Markdown source ends where the quote ends.
-        let source = |answer: &str| extract_quotes(answer).remove(0).source;
+        // The raw text ends where the quote ends.
         for answer in [
             "> the **words**\n> said `x`\n> <cite>\n> — Jane\n> </cite>\n>",
             "> the **words**\n> said `x`\n>\n> &mdash; Jane",
         ] {
             assert_eq!(
-                source(answer).as_deref(),
-                Some("the **words**\nsaid `x`"),
+                sources(answer),
+                [Some("the **words** said `x`".to_string())],
                 "{answer}"
             );
         }
@@ -1138,8 +1179,6 @@ mod tests {
         );
         let found = extract_quotes("<p>it says \"the words said here\"</p>");
         assert_eq!(found[0].source, None);
-        let found = extract_quotes("> the words said here\n> \u{2014} Jane\n>\n");
-        assert_eq!(found[0].source.as_deref(), Some("the words said here"));
     }
 
     fn plain(markdown: &str) -> String {
@@ -1245,5 +1284,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn sources(markdown: &str) -> Vec<Option<String>> {
+        let found = extract_quotes(markdown).into_iter();
+        found
+            .map(|quote| quote.source.map(|raw| normalize(&raw)))
+            .collect()
+    }
+
+    #[test]
+    fn the_raw_text_of_a_block_quote_is_all_of_it() {
+        for (quote, raw) in [
+            ("> 1. a\n> 2. `b c`", "1. a 2. `b c`"),
+            ("> a\n>\n> ```sh\n> b\n>\n> c\n> ```", "a ```sh b c ```"),
+            ("> a\n>\n> <p>b</p>", "a <p>b</p>"),
+            ("> [a](b \"c\")\nlazy", "[a](b \"c\") lazy"),
+            // Only its own markers go.
+            ("> ```\n> > 5 then go\n> ```", "``` > 5 then go ```"),
+            ("> a\n> > b\n> > > c", "a > b > > c"),
+            ("> `a\n> b`", "`a b`"),
+            ("- > a\n  > b\n\n  c", "a b"),
+            ("1. x\n\n    > a\n   > b\n    >c\nd", "a b c d"),
+            // An attribution goes with its lines.
+            ("> a `b`\n> — Jane", "a `b`"),
+            ("> a\n>\n> > b\n>\n> **— Jane**", "a > b"),
+            ("> a <b>b</b>\n> <cite>\n> — Jane\n> </cite>", "a <b>b</b>"),
+            ("> a\n>\n> <p>b</p>\n>\n> — [Jane](u \"t\")", "a <p>b</p>"),
+        ] {
+            assert_eq!(sources(quote), [Some(raw.to_string())], "{quote}");
+        }
+    }
+
+    #[test]
+    fn raw_text_that_cannot_be_taken_whole_is_not_taken() {
+        for quote in [
+            // The last `>` is text here: four columns are too many for a marker.
+            "> a\n     > b",
+            "[^note]: > a\n\n        > b\n\nx[^note]",
+            "-\t> a\n\t> b",
+            "> a <br>— Jane",
+            "> a\n>\n> <p>b<br>\n> — Jane</p>",
+            "<blockquote>a</blockquote>",
+            "> <blockquote>a\n\nb</blockquote>",
+        ] {
+            assert_eq!(sources(quote), [None], "{quote}");
+        }
+    }
+
+    #[test]
+    fn quotes_that_cross_are_one() {
+        for answer in [
+            "> <blockquote>real words\n\nmade up</blockquote>",
+            "<blockquote>\n\n> real words </blockquote> made up\n",
+            "<blockquote>\n\n> real\n\n> words </blockquote> made up\n",
+        ] {
+            assert_eq!(quotes(answer), ["real words made up"], "{answer}");
+        }
+    }
+
+    #[test]
+    fn quotes_are_reported_in_the_order_of_the_answer() {
+        assert_eq!(
+            quotes(
+                "\"one\"\n\n> two\n\n“three” \"four\"\n\n<blockquote>five</blockquote>\n\n\"six\""
+            ),
+            ["one", "two", "three", "four", "five", "six"]
+        );
+    }
+
+    #[test]
+    fn a_rule_ends_a_block_even_in_a_tight_list() {
+        assert_eq!(plain("- a\n  ***\n  b"), "a b");
+        assert!(quotes("- a \"b\n  ***\n  c\" d").is_empty());
+    }
+
+    #[test]
+    fn a_tag_is_reported_with_its_white_space_and_known_by_its_whole_name() {
+        assert_eq!(
+            quotes("\"a <b  id='x'\nlang=y> c\""),
+            ["a <b id='x' lang=y> c"]
+        );
+        assert_eq!(quotes("\"one<br>two\""), ["one two"]);
+        assert_eq!(plain("a<p-x>b"), "ab");
+        assert_eq!(plain("<div>a<code-block>**b**</code-block></div>"), "ab");
     }
 }

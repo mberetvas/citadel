@@ -86,27 +86,12 @@ pub fn verify(
     let scope = source_scope(config, sources)?;
     let mut report = Report::default();
     let mut quotes = Vec::new();
-    for Quote {
-        text,
-        words: tagged,
-        source,
-    } in extract_quotes(markdown)
-    {
-        let words = words_of(&tagged);
-        if words < min_words {
+    for quote in extract_quotes(markdown) {
+        let quote = Search::of(quote);
+        if quote.words.count() < min_words {
             report.summary.skipped += 1;
         } else {
-            quotes.push(Search {
-                words: Wanted::of(&tagged),
-                // A source that lost words would match too easily.
-                source_words: source
-                    .filter(|source| words_of(source) >= words)
-                    .map(|source| Wanted::of(&source)),
-                text,
-                active: None,
-                inactive: None,
-                removed: None,
-            });
+            quotes.push(quote);
         }
     }
     if !quotes.is_empty() {
@@ -313,10 +298,10 @@ impl<'a> Readings<'a> {
 /// A quote being looked for.
 struct Search {
     text: String,
-    /// The quote's words.
+    /// The quote's words as read.
     words: Wanted,
-    /// The quote's Markdown: syntax that needs the rest of its Page (a footnote mark, a
-    /// table row without its header) reads the same only as written.
+    /// Its words as written: syntax that needs the rest of its Page (a footnote mark, a
+    /// table row without its header) reads the same only there.
     source_words: Option<Wanted>,
     active: Option<Found>,
     inactive: Option<Found>,
@@ -324,16 +309,23 @@ struct Search {
 }
 
 impl Search {
-    /// Whether the quote, as read or as written, is in any reading of the stored text.
+    fn of(quote: Quote) -> Self {
+        Self {
+            words: Wanted::of(&quote.words),
+            source_words: quote.source.as_deref().map(Wanted::of),
+            text: quote.text,
+            active: None,
+            inactive: None,
+            removed: None,
+        }
+    }
+
+    /// Whether the stored text has the quote: as read, or as written.
     fn found_in(&self, stored: &Readings<'_>) -> bool {
-        [Some(&self.words), self.source_words.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|wanted| {
-                wanted.is_in(&stored.plain)
-                    || wanted.is_in(&stored.tagged)
-                    || wanted.is_in(&stored.written)
-            })
+        let raw = self.source_words.as_ref();
+        self.words.is_in(&stored.plain)
+            || self.words.is_in(&stored.tagged)
+            || raw.is_some_and(|raw| raw.is_in(&stored.written))
     }
 
     fn unstored(&self) -> bool {
@@ -416,6 +408,14 @@ impl Wanted {
         }
     }
 
+    /// How many words there are: those with a letter or a digit.
+    fn count(&self) -> usize {
+        let words = self.parts.iter().flatten();
+        words
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .count()
+    }
+
     /// Whether `page` has the parts, in order.
     fn is_in(&self, page: &[String]) -> bool {
         let mut from = 0;
@@ -439,16 +439,6 @@ fn trim_part(mut words: Vec<String>) -> Option<Vec<String>> {
     words.truncate(last + 1);
     words.drain(..first);
     Some(words)
-}
-
-/// How many words the quote holds: those with a letter or a digit.
-fn words_of(quote: &str) -> usize {
-    Wanted::of(quote)
-        .parts
-        .iter()
-        .flatten()
-        .filter(|word| word.chars().any(char::is_alphanumeric))
-        .count()
 }
 
 /// Sentence punctuation, quote marks and brackets: what a word may wear at the outer end of
@@ -1165,6 +1155,15 @@ mod tests {
         ]);
         let (batch, read) = read_batch(&config, PAGES_SQL, &[1, 2, 3]).expect("batch");
         assert_eq!((batch.len(), read), (2, 2));
+        // A change is read with the Page it belongs to, whose size counts, too.
+        let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
+        conn.execute_batch(
+            "INSERT INTO page_revisions (page_id, previous_hash, new_hash, unified_diff)
+             SELECT id, 'x', 'y', '-gone' FROM pages;",
+        )
+        .expect("seed revisions");
+        let (batch, read) = read_batch(&config, REVISIONS_SQL, &[1, 2, 3]).expect("batch");
+        assert_eq!((batch.len(), read), (2, 2));
         assert_eq!(
             one(&config, "only the third page says this"),
             Verdict::Verified
@@ -1408,16 +1407,15 @@ mod tests {
     }
 
     #[test]
-    fn a_source_that_lost_words_is_not_compared() {
-        // The answer's source is one word, its text four; the Page holds that word in code.
-        let (_dir, config) = vault(&[(
-            "alpha",
-            "u",
-            "active",
-            "```\none&#32;two&#32;three&#32;four\n```",
-        )]);
-        let report = check(&config, "\"one&#32;two&#32;three&#32;four\"");
-        assert_eq!(report.summary.missing, 1, "{report:?}");
+    fn unlike_words_are_found_only_when_both_are_written_alike() {
+        // To a reader the quote says `init`, and the Page says `__init__`.
+        let page = "Run `__init__` and `a&#32;b` to delete the file.";
+        assert_eq!(verdict_on(page, "\"Run __init__ and\""), Verdict::Missing);
+        assert_eq!(verdict_on(page, "\"and `a&#32;b` to\""), Verdict::Verified);
+        assert_eq!(
+            verdict_on("```\na&#32;b\n```", "> a&#32;b"),
+            Verdict::Verified
+        );
     }
 
     #[test]
@@ -1523,7 +1521,7 @@ mod tests {
             "Then rm <source> now please",
             "The port is always fixed.",
             "The daemon reads every Source once.",
-            "Run __init__ and rm <path> to delete",
+            "Run `__init__` and rm <path> to delete",
         ] {
             let report = check(&config, &format!("\"{present}\""));
             assert_eq!(report.summary.verified, 1, "{present}: {report:?}");
@@ -2420,7 +2418,7 @@ mod tests {
 
     #[test]
     fn only_words_with_a_letter_or_a_digit_count() {
-        assert_eq!(words_of("a + b = 5 \u{2014} ok | <b>"), 5);
+        assert_eq!(Wanted::of("a + b = 5 \u{2014} ok | <b>").count(), 5);
     }
 
     /// What the answer's only quote gets from a vault with this one Page.
@@ -2429,6 +2427,100 @@ mod tests {
         let report = verify(&config, answer, &[], 2).expect("verify");
         assert_eq!(report.quotes.len(), 1, "{answer}: {report:?}");
         report.quotes[0].verdict
+    }
+
+    #[test]
+    fn no_block_of_a_quote_goes_unchecked() {
+        let steps = "1. Open the app\n2. Click on save\n3. Wait a bit\n4. ";
+        let text = "[Open](https://e.example/ \"one two three\") the app now.\n\n";
+        for (start, there, invented) in [
+            (steps, "`halt now`", "`reboot now`"),
+            (
+                steps,
+                "\n   ```sh\n   halt now\n   ```",
+                "\n   ```sh\n   rm -rf /\n   ```",
+            ),
+            (
+                text,
+                "| a | b |\n|---|---|\n| `x` | `y` |",
+                "| a | b |\n|---|---|\n| `x` | `z` |",
+            ),
+            (text, "<p>it is there</p>", "<p>it is not there</p>"),
+            (text, "***\n\n    halt now", "***\n\n    reboot now"),
+        ] {
+            let page = format!("{start}{there}\n\nThe end.\n");
+            for (end, verdict) in [(there, Verdict::Verified), (invented, Verdict::Missing)] {
+                let answer: String = format!("{start}{end}")
+                    .lines()
+                    .map(|line| format!("> {line}\n"))
+                    .collect();
+                assert_eq!(verdict_on(&page, &answer), verdict, "{answer}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_quote_with_tags_is_found_as_written_and_as_read() {
+        let port = "The port[^1] is <kbd>fixed</kbd> for all users.";
+        let press = "Press <kbd>Ctrl</kbd> twice<br>to stop it now.";
+        let page = format!("{port}\n\n{press}\n\n[^1]: a note\n");
+        for answer in [
+            format!("> {port}"),
+            format!("> {press}"),
+            format!("\"{port}\""),
+            format!("\"{press}\""),
+            format!("<blockquote>{press}</blockquote>"),
+            format!("<blockquote><p>{press}</p></blockquote>"),
+        ] {
+            assert_eq!(verdict_on(&page, &answer), Verdict::Verified, "{answer}");
+            let changed = answer.replace("kbd", "b");
+            assert_eq!(verdict_on(&page, &changed), Verdict::Missing, "{changed}");
+        }
+    }
+
+    #[test]
+    fn raw_text_is_compared_with_raw_text_only() {
+        // The raw text of the first quote is what the code of the Page says; its words are
+        // not. The second quote says as code what the Page has as syntax.
+        let page = "```\na [b c](d) e\n```\n\nUse **the** old port.";
+        assert_eq!(verdict_on(page, "> *a* [b c](d) e"), Verdict::Missing);
+        assert_eq!(
+            verdict_on(page, "> `Use **the** old port.`"),
+            Verdict::Missing
+        );
+    }
+
+    #[test]
+    fn a_title_is_a_word_that_a_quote_may_leave_out() {
+        let page = "Read [the guide](https://e.example/ \"Second edition\") first.";
+        for (quote, verdict) in [
+            ("Read the guide first.", Verdict::Verified),
+            ("Read [the guide](u) first.", Verdict::Verified),
+            (
+                "Read [the guide](u \"Second edition\") first.",
+                Verdict::Verified,
+            ),
+            (
+                "Read [the guide](u \"Third edition\") first.",
+                Verdict::Missing,
+            ),
+            (
+                "Read ![the guide](u \"Third edition\") first.",
+                Verdict::Missing,
+            ),
+        ] {
+            assert_eq!(verdict_on(page, &format!("> {quote}")), verdict, "{quote}");
+        }
+        let report = verify(
+            &vault(&[]).1,
+            "> Read [the guide](u \"Third edition\") first.",
+            &[],
+            1,
+        );
+        assert_eq!(
+            report.expect("verify").quotes[0].text,
+            "Read \"Third edition\" the guide first."
+        );
     }
 
     #[test]
@@ -2450,5 +2542,113 @@ mod tests {
             verdict_on(clean, &format!("\u{feff}> {clean}")),
             Verdict::Verified
         );
+    }
+
+    /// Whole Pages of random blocks, quoted as they are and with one word changed.
+    #[test]
+    fn a_quote_of_any_blocks_is_found_whole_and_in_no_other_form() {
+        // Each `@` is a word that no other place has.
+        const BLOCKS: [&str; 21] = [
+            "@ @ **@** @ @",
+            "1. @ @\n2. `@ @`\n3. @",
+            "- @\n  - @ @\n\n    @",
+            "```sh\n@ @\n\n@ @\n```",
+            "~~~\n> @ @\n@\n~~~",
+            "    @ @\n    @",
+            "| @ | @ |\n|---|---|\n| `@` | @ @ |",
+            "<p>@ @ <b>@</b></p>",
+            "<div>\n@ @\n\n**@** @\n</div>",
+            "<details><summary>@</summary>\n\n@ @\n\n</details>",
+            "<Note>\n- ```sh\n  @ @\n\n  @\n  ```\n</Note>",
+            "[@ @](https://e.example/ \"@ @\") @",
+            "![@ @](https://e.example/i.png '@ @')",
+            "[@ @][rID]\n\n[rID]: https://e.example/ \"@ @\"",
+            "@ @[^ID] @ @",
+            "@ @[^nID] @\n\n[^nID]: @ @",
+            "Press <kbd>@</kbd> @<br>@ @",
+            "# @ @",
+            "> @ @\n> @\n>\n> > @",
+            "@ @\\\n@ `@ <@> @`\n@",
+            "@\n\n***",
+        ];
+        let mut roll = dice(83);
+        let found = |page: &str, text: &str| {
+            let answer: String = text.lines().map(|line| format!("> {line}\n")).collect();
+            let mut quotes = extract_quotes(&answer);
+            assert_eq!(quotes.len(), 1, "{answer}");
+            Search::of(quotes.remove(0)).found_in(&Readings::of(page))
+        };
+        for id in 0..2_000 {
+            let blocks: Vec<&str> = (0..2 + roll(4))
+                .map(|_| BLOCKS[roll(BLOCKS.len())])
+                .collect();
+            let blocks: Vec<String> = blocks
+                .iter()
+                .enumerate()
+                .map(|(at, block)| block.replace("ID", &format!("{id}n{at}")))
+                .collect();
+            let template = blocks.join("\n\n");
+            let slots = template.matches('@').count();
+            let fill = |change: Option<(usize, usize)>| {
+                let mut parts = template.split('@');
+                let mut out = parts.next().unwrap_or_default().to_string();
+                for (slot, part) in parts.enumerate() {
+                    out += &match change {
+                        Some((at, 0)) if at == slot => "changed".to_string(),
+                        Some((at, 1)) if at == slot => format!("w{id}x{slot} added"),
+                        Some((at, _)) if at == slot => String::new(),
+                        _ => format!("w{id}x{slot}"),
+                    };
+                    out += part;
+                }
+                out
+            };
+            let page = fill(None);
+            assert!(found(&page, &page), "{page}");
+            // One word of the last block, and one of any.
+            let last = blocks.last().map_or(0, |block| block.matches('@').count());
+            for slot in [slots - 1 - roll(last), roll(slots)] {
+                // Without its first or last word a quote is still a true one.
+                let inside = slot > 0 && slot < slots - last;
+                let kind = roll(if inside { 3 } else { 2 });
+                let changed = fill(Some((slot, kind)));
+                assert!(!found(&page, &changed), "{changed}\n\n{page}");
+            }
+        }
+    }
+
+    /// Markdown without sense, so that no kind of block or marker was forgotten.
+    #[test]
+    fn whatever_is_quoted_as_it_stands_is_found() {
+        #[rustfmt::skip]
+        const TOKENS: [&str; 26] = [
+            "a ", "b ", "c", "`", "```\n", "~~~\n", "> ", ">", "- ", "1. ", "<b>", "</b>",
+            "<br>", "<div>\n", "</div>\n", "\n", "\n", "\n\n", "    ", "| ", "\n|---|---|\n",
+            "[x](u \"t\") ", "[^1]", "\\", "**", "\n***\n",
+        ];
+        let mut roll = dice(29);
+        let mut checked = 0;
+        for _ in 0..10_000 {
+            let page: String = (0..2 + roll(16))
+                .map(|_| TOKENS[roll(TOKENS.len())])
+                .collect();
+            for (first, other) in [("> ", "> "), ("- > ", "  > ")] {
+                let lines: Vec<String> = page
+                    .lines()
+                    .map(|line| format!("{other}{line}\n"))
+                    .collect();
+                let answer = format!("{first}{}", &lines.concat()[other.len()..]);
+                for quote in extract_quotes(&answer) {
+                    let raw = quote.source.as_deref().map(normalize);
+                    assert_eq!(raw, Some(normalize(&page)), "{answer}");
+                    let quote = Search::of(quote);
+                    if quote.words.count() > 0 {
+                        assert!(quote.found_in(&Readings::of(&page)), "{answer}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
     }
 }
