@@ -532,6 +532,20 @@ fn the_database_is_never_overwritten_wherever_it_lives() {
         );
         assert!(err.contains("is the vault database"), "{target}: {err}");
     }
+    // A hard link to a file SQLite keeps is that file under another name.
+    for suffix in ["-wal", "-shm"] {
+        let kept = elsewhere.join(format!("data.sqlite{suffix}"));
+        std::fs::write(&kept, "").expect("seed");
+        let link = vault.dir.path().join(format!("hard{suffix}"));
+        std::fs::hard_link(&kept, &link).expect("link");
+        let target = link.to_string_lossy().into_owned();
+        let err = fails(
+            &vault,
+            &["pack", "build", "merge", "--output", &target, "--force"],
+        );
+        assert!(err.contains("is the vault database"), "{target}: {err}");
+        std::fs::remove_file(&kept).expect("clean up");
+    }
     assert_eq!(db_hash(&vault), before);
     // Other names beside it, and the same name elsewhere, are ordinary files.
     for ordinary in [
