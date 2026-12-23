@@ -98,6 +98,7 @@ ORDER BY s.page_id, s.ordinal
 ## Citation Rules
 
 - Always cite the `source` slug, `uri`, and `heading_path` for retrieved facts.
+- When an answer quotes docs and you can run a shell, pipe it to `citadel verify -` before you send it; fix or drop any quote that is not `verified`.
 - Note `last_changed_at` when recency or version drift matters.
 - Explicitly call out if a retrieved page has `status = 'stale'` or `'error'` (last good content is retained rather than silently deleted).
 - If a source is missing or outdated, report the gap and offer `manage` (`add` or `sync`); call it once the user confirms, rather than guessing.

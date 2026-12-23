@@ -1,22 +1,36 @@
+pub mod changes;
 pub mod cli;
 pub mod config;
 pub mod daemon;
 pub mod db;
 pub mod doctor;
 pub mod error;
+pub mod escape;
 pub(crate) mod fsutil;
+pub mod impact;
 pub mod ingest;
 pub mod mcp;
+pub mod pack;
 pub mod serve;
 pub mod setup;
 pub mod skill;
 pub mod sources;
 pub mod ui;
 pub mod update;
+pub mod verify;
 
 use std::io::IsTerminal;
 
 use tracing_subscriber::EnvFilter;
+
+/// The plural ending of a noun counted `count` times.
+pub(crate) fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
 
 /// Initialize structured tracing strictly on `stderr` so `stdout` remains clean for MCP `stdio`.
 pub fn init_tracing() {

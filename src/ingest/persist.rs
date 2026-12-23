@@ -161,7 +161,7 @@ fn rule_counts_json(report: &SafetyReport) -> Result<Option<String>> {
 }
 
 /// What replaces a stored diff that would show content the current policy strips.
-const DIFF_OMITTED: &str = "[diff omitted: safety policy tightened]";
+pub(crate) const DIFF_OMITTED: &str = "[diff omitted: safety policy tightened]";
 
 fn sql_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)

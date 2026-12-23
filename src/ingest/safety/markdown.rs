@@ -31,12 +31,12 @@ const VOID_TAGS: [&str; 14] = [
     "track", "wbr",
 ];
 
-fn parser_options() -> Options {
-    Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-}
+/// The Markdown read here and by `citadel changes`: GFM's tables, strikethrough and task
+/// lists, and footnotes, without which a footnote's text reads as a link's address.
+pub(crate) const PARSER_OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_FOOTNOTES);
 
 /// Apply the policy's Markdown rules to `md`, never touching code.
 pub fn sanitize_markdown_body(
@@ -106,7 +106,7 @@ fn line_is_disallowed(line: &str, policy: &SafetyPolicy) -> bool {
         return true;
     }
 
-    let parser = Parser::new_ext(line.trim_start(), parser_options()).into_offset_iter();
+    let parser = Parser::new_ext(line.trim_start(), PARSER_OPTIONS).into_offset_iter();
     let bad_definition = policy.defang_dangerous_uris
         && parser
             .reference_definitions()
@@ -166,7 +166,7 @@ struct Edit {
 }
 
 fn sanitize_body(body: &str, policy: &SafetyPolicy, report: &mut SafetyReport) -> String {
-    let parser = Parser::new_ext(body, parser_options()).into_offset_iter();
+    let parser = Parser::new_ext(body, PARSER_OPTIONS).into_offset_iter();
     let definitions: Vec<(Range<usize>, String, bool)> = parser
         .reference_definitions()
         .iter()
