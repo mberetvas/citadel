@@ -150,20 +150,16 @@ src/
   impact/            # `citadel impact`: which local files cite Pages that changed, failed or vanished
     mod.rs           # URL-to-Page matching, verdicts and the report (reads through `ingest::read`)
     scan.rs          # The file walk and URL extraction
-  cli/
-    mod.rs           # clap commands and their output
-    impact.rs        # Text and JSON output of `citadel impact`
   changes/
     mod.rs           # `citadel changes`: batched vault read and ranking
     signals.rs       # Breaking signals from a stored diff and the current Page content
-  cli/
-    mod.rs           # clap commands and their output
-    changes.rs       # Text and JSON output of `citadel changes`
   verify/
     mod.rs           # `citadel verify`: batched Page reads and quote verdicts
     text.rs          # Quote extraction and Markdown-to-plain-text normalization
   cli/
     mod.rs           # clap commands and their output
+    changes.rs       # Text and JSON output of `citadel changes`
+    impact.rs        # Text and JSON output of `citadel impact`
     verify.rs        # The text report of `citadel verify`
   mcp/
     mod.rs           # stdio JSON-RPC server + `query` and `manage` tool handlers
