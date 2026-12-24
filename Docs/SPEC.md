@@ -135,12 +135,14 @@ src/
                      # by status and search), Sources by name/id/all/due-for-refresh. Owns
                      # the column lists, row mappers and the missing-vault rule.
     persist.rs       # Writes a Sync's page outcomes (`SyncPages`): pages, sections, diffs, stale
-    web.rs           # Web-crawl driver: spider + spider_transformations integration
+    web.rs           # Web-crawl driver: spider integration
     web/connect.rs   # The HTTP clients of a web Sync, built for its `OriginRoute`: connect-time
                      # address check and redirect policies
     web/gaps.rs      # `citadel gaps`: links of active Pages that the vault has no Page for, classified
                      # by the Source's `WebScope`; reads through `read.rs`, never fetches
     local.rs         # Folder-walk driver: Local Markdown walker + frontmatter stripping
+    html_to_markdown.rs # A web page's HTML as Markdown, and its title: page chrome removed together
+                     # with Stage A, then a landmark, Readability or the whole page converted
     normalize.rs     # Noise stripping, SHA-256 hashing
     stored_diff.rs   # The diff kept of a Page's last change: `unified_diff` writes it, `StoredDiff`
                      # reads it for `changes`, `verify` and `impact`
@@ -354,7 +356,7 @@ Every SQL statement executed through MCP passes **four layers of defense**:
    - **Page budget:** `max_pages` counts every page spider admits, including pages that redirect out of the Source and are not stored.
    - **Requests with no `fetch` log line:** Citadel's discovery requests, redirect hops and `robots.txt`. spider's own sitemap pass is disabled for every crawl (`with_ignore_sitemap`): Citadel seeds from sitemaps itself, and that pass can spin forever when a site root stalls mid-body (issue #23).
    - If `source.render_js == 1` and the binary has the `chrome` feature, launch a private headless Chrome for this crawl (temporary profile, `src/ingest/browser.rs`) — or use `CHROME_URL` when set — and hand it to `spider` via `with_chrome_connection`; wait for idle network + idle DOM (10 s cap per page) before reading links, then run a page script that copies open shadow-DOM content into the page and removes large link-only navigation lists. The launched Chrome reaches the Origin on the route the gate decided (pinned to the checked address, or through the proxy), and each rendered page must prove which document it was read from (Private-origin protection, below). Chrome keeps its sandbox natively unless `CITADEL_CHROME_NO_SANDBOX=1`; inside a container it runs with `--no-sandbox`. No reachable browser fails the Sync with an actionable error; a sandbox that cannot start (`No usable sandbox`, root) fails it with an error that names the fixes instead (AppArmor profile, `CHROME_URL`, the opt-out). A browser-reported HTTP 4xx is recorded only when a direct request to the server agrees (checked after each rendered crawl, before its pages are handed over). Without the `chrome` feature, crawl over static HTTP and return a clear warning.
-2. **Extraction:** Transform raw HTML with `spider_transformations::transformation::content` (`ReturnFormat::Markdown`, `readability: true`, stripping `<nav>`, `<footer>`, `<script>`, `<style>`).
+2. **Extraction** (`src/ingest/html_to_markdown.rs`): Transform raw HTML with `spider_transformations::transformation::content` (`ReturnFormat::Markdown`, `readability: true`, stripping `<nav>`, `<footer>`, `<script>`, `<style>`).
    - **One Page per document** (`pair_documents`, after every crawl, so seed order does not matter). Link tags are read with `lol_html`, which accepts minified HTML.
      - **Effective URL:** a page is placed at the URL its redirects ended at (`effective_url`, spider's `get_url_final`), not at the URL that was requested. When the two differ and the destination fetched cleanly, the requested URL gets a `Retired` result, so a row an earlier Sync stored there goes stale; when the destination failed, that row is marked `error` instead (no row is inserted). These extra results are left out of the cut-off count, which counts one result per page. spider does not follow a redirect to a loopback or private address, so for those Sources the redirect is recorded as a failed page.
      - **URL alias:** pages whose effective URLs share a `document_key` (the dedup key, which also removes a trailing `/index`, `/index.html` or `/index.htm`) are one document: `/p`, `/p/` and `/p/index.html`. The query string is kept. The stored copy does not depend on arrival order: a cleanly fetched page beats a failed one, then the URL a member's `rel=canonical` names, then the shortest URL, then the lowest. Later crawls skip seeds by `document_key`, including the destinations of redirects already followed, but keep alias pages they fetch so their old rows are retired.

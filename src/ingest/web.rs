@@ -21,7 +21,6 @@ mod collected;
 mod connect;
 pub(crate) mod gaps;
 
-pub(crate) use collected::extract_html_markdown_and_title;
 use collected::{
     Collected, CollectedPages, LaterCrawl, NAVIGATED_AWAY, PageCounts, fetched_ok,
     markdown_twin_urls,

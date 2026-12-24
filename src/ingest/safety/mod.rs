@@ -431,7 +431,7 @@ pub fn sanitize_document(
                     limit: MAX_RAW_HTML_BYTES,
                 });
             }
-            let (markdown, title) = crate::ingest::web::extract_html_markdown_and_title(
+            let (markdown, title) = super::html_to_markdown::extract_html_markdown_and_title(
                 input.body, base_url, policy, rendered, report,
             )?;
             check_ceiling(markdown.len())?;
@@ -456,6 +456,29 @@ mod tests {
 
     fn base() -> Url {
         Url::parse("https://docs.example/page").expect("url")
+    }
+
+    #[test]
+    fn sanitize_document_runs_the_web_extractor_on_html() {
+        let base = base();
+        let body = r#"<html><head><title>Html Title</title></head><body><nav>Menu</nav>
+            <main><p>No heading here.</p></main></body></html>"#;
+        let doc = sanitize_document(
+            DocInput {
+                body,
+                kind: DocKind::Html {
+                    rendered: false,
+                    base_url: &base,
+                },
+                fallback_title: "fallback",
+            },
+            &SafetyLevel::Medium.policy(),
+            &mut SafetyReport::default(),
+        )
+        .expect("sanitize");
+        assert_eq!(doc.title, "Html Title");
+        assert!(doc.content_md.contains("No heading here."));
+        assert!(!doc.content_md.contains("Menu"), "{}", doc.content_md);
     }
 
     #[test]
