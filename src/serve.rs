@@ -7,6 +7,7 @@ use crate::config::VaultConfig;
 use crate::daemon;
 use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
+use crate::shutdown::until_signal;
 use crate::ui::build_serve_router;
 
 /// Default bind address for `citadel serve`: loopback, because `serve` has no authentication.
@@ -79,19 +80,7 @@ pub async fn run_serve(
 
 /// Bind `bind_addr` and run the unified `serve` process until `SIGINT` or `SIGTERM`.
 pub async fn run_serve_until_signal(config: VaultConfig, bind_addr: &str) -> Result<()> {
-    let cancel = CancellationToken::new();
-    let signal_cancel = cancel.clone();
-
-    let signal_task = tokio::spawn(async move {
-        daemon::wait_for_shutdown_signal().await;
-        tracing::info!("shutdown signal received; stopping citadel serve");
-        signal_cancel.cancel();
-    });
-
-    let res = run_serve(config, bind_addr, cancel.clone()).await;
-    cancel.cancel();
-    signal_task.abort();
-    res
+    until_signal(|cancel| run_serve(config, bind_addr, cancel)).await
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ use crate::db::open_rw_db;
 use crate::error::{Result, VaultError};
 use crate::ingest::local::{canonicalize_local_dir, is_indexed_path, linked_targets};
 use crate::ingest::{self, SourceKind, SourceRecord, SyncSummary};
+use crate::shutdown::until_signal;
 use crate::sources::{SourceLifecycle, SyncOutcome, with_background_replay};
 
 use info::{DaemonInfo, DaemonInfoGuard};
@@ -179,19 +180,7 @@ pub fn run_daemon(config: &VaultConfig) -> Result<()> {
 
 /// Run the scheduler and local folder watcher concurrently until `SIGINT` or `SIGTERM`.
 pub async fn run_daemon_foreground(config: VaultConfig) -> Result<()> {
-    let cancel = CancellationToken::new();
-    let signal_cancel = cancel.clone();
-
-    let signal_task = tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        tracing::info!("shutdown signal received; stopping daemon tasks");
-        signal_cancel.cancel();
-    });
-
-    let res = run_daemon_until(config, cancel.clone()).await;
-    cancel.cancel();
-    signal_task.abort();
-    res
+    until_signal(|cancel| run_daemon_until(config, cancel)).await
 }
 
 /// Run the daemon's tasks until `cancel`: open (and migrate) `vault.db` first, then the
@@ -217,29 +206,6 @@ pub async fn run_daemon_until(config: VaultConfig, cancel: CancellationToken) ->
     sched_res?;
     watch_res?;
     Ok(())
-}
-
-pub(crate) async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = sigterm.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 /// Run the background web refresh scheduler with default cadence (60s tick, concurrency 2, 0–30s jitter).

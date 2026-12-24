@@ -101,6 +101,7 @@ src/
   config.rs          # Paths, env overrides, defaults
   escape.rs          # Terminal and JSON escaping of remote text (controls, ESC, covert Unicode)
   serve.rs           # `citadel serve`: scheduler, watcher, Web UI, REST API and `/mcp` in one process
+  shutdown.rs        # Running `ui`, `serve` or the foreground daemon until `SIGINT`/`SIGTERM`
   doctor/            # `citadel doctor`: version, running and setup checks, and the report
   pack/              # Context packs (section 6): read-only on the vault
     mod.rs           # build, check and refresh; file reading and atomic writing

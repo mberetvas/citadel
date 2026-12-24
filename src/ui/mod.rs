@@ -169,16 +169,7 @@ pub async fn run_ui_server(config: VaultConfig, port: Option<u16>, no_open: bool
         tracing::warn!(%url, error = %err, "failed to open browser automatically");
     }
 
-    let cancel = CancellationToken::new();
-    let signal_cancel = cancel.clone();
-    let signal_task = tokio::spawn(async move {
-        crate::daemon::wait_for_shutdown_signal().await;
-        signal_cancel.cancel();
-    });
-    let res = run_ui_with_listener(config, listener, cancel.clone()).await;
-    cancel.cancel();
-    signal_task.abort();
-    res
+    crate::shutdown::until_signal(|cancel| run_ui_with_listener(config, listener, cancel)).await
 }
 
 /// Serve the Web UI on `listener` until `cancel`, with the one-pass background safety replay
