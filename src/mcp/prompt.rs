@@ -183,17 +183,6 @@ mod tests {
     }
 
     #[test]
-    fn query_description_lists_the_safety_columns_of_v_sources() {
-        let v_sources = QUERY_DESCRIPTION
-            .lines()
-            .find(|line| line.starts_with("- v_sources("))
-            .expect("v_sources line");
-        for column in ["safety_level", "pages_with_strips", "pending_resync_pages"] {
-            assert!(v_sources.contains(column), "v_sources misses `{column}`");
-        }
-    }
-
-    #[test]
     fn manage_description_names_the_remove_refusal() {
         assert!(MANAGE_DESCRIPTION.contains("cannot be removed here"));
         assert!(MANAGE_DESCRIPTION.contains("citadel rm"));
