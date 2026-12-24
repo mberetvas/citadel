@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod pack;
 pub mod serve;
 pub mod setup;
+pub(crate) mod shutdown;
 pub mod skill;
 pub mod sources;
 pub mod ui;

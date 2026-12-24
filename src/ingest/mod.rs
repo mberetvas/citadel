@@ -1,5 +1,6 @@
 #[cfg(feature = "chrome")]
 mod browser;
+mod html_to_markdown;
 pub mod local;
 pub mod normalize;
 pub(crate) mod persist;

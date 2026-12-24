@@ -33,9 +33,10 @@ jobs:
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
-          # Prose no test reads and no build embeds. README.md, the Dockerfile, the Makefile,
+          # Prose no test reads and no build embeds, by name: a new file under Docs/ runs the Rust
+          # jobs until it is added. README.md, Docs/SPEC.md, the Dockerfile, the Makefile,
           # src/skill/SKILL.md and the workflows are read by tests or compiled in: keep them out.
-          DOCS_ONLY: '^(Docs/|CONTEXT\.md$|REVIEW\.md$|AGENTS\.md$|CLAUDE\.md$)'
+          DOCS_ONLY: '^(Docs/(AtomicTasks|NewFeatures|adr|assets|superpowers)/|Docs/(PRD|VERIFICATION|resource-usage)\.md$|CONTEXT\.md$|REVIEW\.md$|AGENTS\.md$|CLAUDE\.md$)'
         run: |
           code=true
           if [ "$EVENT" = pull_request ] \

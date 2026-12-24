@@ -1,4 +1,4 @@
-//! Filesystem helpers shared by `skill`, `setup`, `update` and `pack`.
+//! Filesystem helpers: atomic writes, symlinks and path comparison.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher as _;

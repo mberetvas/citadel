@@ -97,10 +97,14 @@ Resolved via `CITADEL_HOME` env var, `--data-dir` flag, or OS defaults (`directo
 ```text
 src/
   main.rs            # CLI entrypoint & command dispatch
+  lib.rs             # The crate's modules, and tracing to stderr
   clock.rs           # Current Unix seconds and their ISO-8601 UTC text
   config.rs          # Paths, env overrides, defaults
+  error.rs           # `VaultError`, the crate's `Result` and the reasons of policy refusals
   escape.rs          # Terminal and JSON escaping of remote text (controls, ESC, covert Unicode)
+  fsutil.rs          # Atomic file writes, symlinks and path comparison
   serve.rs           # `citadel serve`: scheduler, watcher, Web UI, REST API and `/mcp` in one process
+  shutdown.rs        # Running `ui`, `serve` or the foreground daemon until `SIGINT`/`SIGTERM`
   doctor/            # `citadel doctor`: version, running and setup checks, and the report
   pack/              # Context packs (section 6): read-only on the vault
     mod.rs           # build, check and refresh; file reading and atomic writing
@@ -134,16 +138,23 @@ src/
                      # by status and search), Sources by name/id/all/due-for-refresh. Owns
                      # the column lists, row mappers and the missing-vault rule.
     persist.rs       # Writes a Sync's page outcomes (`SyncPages`): pages, sections, diffs, stale
-    web.rs           # Web-crawl driver: spider + spider_transformations integration
+    web.rs           # Web-crawl driver: spider integration
+    web/collected.rs # `CollectedPages`: what each Collected page becomes (Markdown twin, Canonical
+                     # duplicate, URL alias...) and whether it is a Cut-off Sync
     web/connect.rs   # The HTTP clients of a web Sync, built for its `OriginRoute`: connect-time
                      # address check and redirect policies
     web/gaps.rs      # `citadel gaps`: links of active Pages that the vault has no Page for, classified
                      # by the Source's `WebScope`; reads through `read.rs`, never fetches
+    browser.rs       # `RenderBrowser`: one private headless Chrome per `render_js` crawl, on the
+                     # Sync's route, unless `CHROME_URL` is set
     local.rs         # Folder-walk driver: Local Markdown walker + frontmatter stripping
+    html_to_markdown.rs # A web page's HTML as Markdown, and its title: page chrome removed together
+                     # with Stage A, then a landmark, Readability or the whole page converted
     normalize.rs     # Noise stripping, SHA-256 hashing
     stored_diff.rs   # The diff kept of a Page's last change: `unified_diff` writes it, `StoredDiff`
                      # reads it for `changes`, `verify` and `impact`
     url_key.rs       # `UrlKey`: when two URLs name one stored Page, for `gaps` and `impact`
+    size.rs          # Estimated storage size per Source, and the database file's size
     sections.rs      # pulldown-cmark heading splitter (H1-H3 breadcrumbs)
     safety/          # Content safety (section 4.5): `SafetyLevel` -> `SafetyPolicy`,
       mod.rs         # `sanitize_document` (the one seam for crawls, local Syncs, replay and
@@ -175,6 +186,7 @@ src/
                      # adapters (inspect, start = reload, stop) and install/uninstall
     supervision.rs   # Daemon supervision: whether this vault's service runs the daemon; start,
                      # stop and restart through it, else a detached process; the restart hint
+    info.rs          # `daemon.json`: what the running daemon tells `citadel doctor`
   ui/
     mod.rs           # Axum router, loopback binding, Host and Origin guard on every request
     api.rs           # JSON REST endpoints for the UI
@@ -353,7 +365,7 @@ Every SQL statement executed through MCP passes **four layers of defense**:
    - **Page budget:** `max_pages` counts every page spider admits, including pages that redirect out of the Source and are not stored.
    - **Requests with no `fetch` log line:** Citadel's discovery requests, redirect hops and `robots.txt`. spider's own sitemap pass is disabled for every crawl (`with_ignore_sitemap`): Citadel seeds from sitemaps itself, and that pass can spin forever when a site root stalls mid-body (issue #23).
    - If `source.render_js == 1` and the binary has the `chrome` feature, launch a private headless Chrome for this crawl (temporary profile, `src/ingest/browser.rs`) — or use `CHROME_URL` when set — and hand it to `spider` via `with_chrome_connection`; wait for idle network + idle DOM (10 s cap per page) before reading links, then run a page script that copies open shadow-DOM content into the page and removes large link-only navigation lists. The launched Chrome reaches the Origin on the route the gate decided (pinned to the checked address, or through the proxy), and each rendered page must prove which document it was read from (Private-origin protection, below). Chrome keeps its sandbox natively unless `CITADEL_CHROME_NO_SANDBOX=1`; inside a container it runs with `--no-sandbox`. No reachable browser fails the Sync with an actionable error; a sandbox that cannot start (`No usable sandbox`, root) fails it with an error that names the fixes instead (AppArmor profile, `CHROME_URL`, the opt-out). A browser-reported HTTP 4xx is recorded only when a direct request to the server agrees (checked after each rendered crawl, before its pages are handed over). Without the `chrome` feature, crawl over static HTTP and return a clear warning.
-2. **Extraction:** Transform raw HTML with `spider_transformations::transformation::content` (`ReturnFormat::Markdown`, `readability: true`, stripping `<nav>`, `<footer>`, `<script>`, `<style>`).
+2. **Extraction** (`src/ingest/html_to_markdown.rs`): Transform raw HTML with `spider_transformations::transformation::content` (`ReturnFormat::Markdown`, `readability: true`, stripping `<nav>`, `<footer>`, `<script>`, `<style>`).
    - **One Page per document** (`pair_documents`, after every crawl, so seed order does not matter). Link tags are read with `lol_html`, which accepts minified HTML.
      - **Effective URL:** a page is placed at the URL its redirects ended at (`effective_url`, spider's `get_url_final`), not at the URL that was requested. When the two differ and the destination fetched cleanly, the requested URL gets a `Retired` result, so a row an earlier Sync stored there goes stale; when the destination failed, that row is marked `error` instead (no row is inserted). These extra results are left out of the cut-off count, which counts one result per page. spider does not follow a redirect to a loopback or private address, so for those Sources the redirect is recorded as a failed page.
      - **URL alias:** pages whose effective URLs share a `document_key` (the dedup key, which also removes a trailing `/index`, `/index.html` or `/index.htm`) are one document: `/p`, `/p/` and `/p/index.html`. The query string is kept. The stored copy does not depend on arrival order: a cleanly fetched page beats a failed one, then the URL a member's `rel=canonical` names, then the shortest URL, then the lowest. Later crawls skip seeds by `document_key`, including the destinations of redirects already followed, but keep alias pages they fetch so their old rows are retired.
@@ -876,7 +888,7 @@ The `Makefile` drives Docker by default (`RUNTIME ?= docker`); Apple's macOS OCI
   - `test` (Ubuntu): `cargo test --locked`, after lifting the AppArmor user-namespace limit for Chrome's sandbox.
   - `test-lite` (Ubuntu): `cargo test --locked --no-default-features`.
   - `test-macos` (`macos-latest`): both clippy runs and `cargo test --locked`. It covers the `target_os = "macos"` code; macOS runners queue longest, so this job does only that.
-- `changes` runs first. A PR whose files all match `Docs/`, `CONTEXT.md`, `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` skips the Rust jobs; README.md, the Dockerfile, the Makefile, `src/skill/SKILL.md` and the workflows are read by tests or compiled in, so they never skip. A push to `main` always runs every job.
+- `changes` runs first. A PR whose files are all prose (`CONTEXT.md`, `REVIEW.md`, `AGENTS.md`, `CLAUDE.md` and the files and folders of `Docs/` that `DOCS_ONLY` names) skips the Rust jobs; README.md, this file, the Dockerfile, the Makefile, `src/skill/SKILL.md` and the workflows are read by tests or compiled in, so they never skip. A push to `main` always runs every job.
 - `ci-ok` needs every job, always runs, and fails when one failed or was cancelled. It is the only required status check on `main`: a skipped required check would count as passed, and the job layout can change without touching the ruleset.
 - Caches (`Swatinem/rust-cache`) are saved only on `main`; PRs restore from it. `CARGO_PROFILE_DEV_DEBUG=line-tables-only` keeps `target/` small while panics keep file:line.
 
