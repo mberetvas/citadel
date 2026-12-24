@@ -97,9 +97,12 @@ Resolved via `CITADEL_HOME` env var, `--data-dir` flag, or OS defaults (`directo
 ```text
 src/
   main.rs            # CLI entrypoint & command dispatch
+  lib.rs             # The crate's modules, and tracing to stderr
   clock.rs           # Current Unix seconds and their ISO-8601 UTC text
   config.rs          # Paths, env overrides, defaults
+  error.rs           # `VaultError`, the crate's `Result` and the reasons of policy refusals
   escape.rs          # Terminal and JSON escaping of remote text (controls, ESC, covert Unicode)
+  fsutil.rs          # Atomic file writes, symlinks and path comparison
   serve.rs           # `citadel serve`: scheduler, watcher, Web UI, REST API and `/mcp` in one process
   shutdown.rs        # Running `ui`, `serve` or the foreground daemon until `SIGINT`/`SIGTERM`
   doctor/            # `citadel doctor`: version, running and setup checks, and the report
@@ -136,10 +139,14 @@ src/
                      # the column lists, row mappers and the missing-vault rule.
     persist.rs       # Writes a Sync's page outcomes (`SyncPages`): pages, sections, diffs, stale
     web.rs           # Web-crawl driver: spider integration
+    web/collected.rs # `CollectedPages`: what each Collected page becomes (Markdown twin, Canonical
+                     # duplicate, URL alias...) and whether it is a Cut-off Sync
     web/connect.rs   # The HTTP clients of a web Sync, built for its `OriginRoute`: connect-time
                      # address check and redirect policies
     web/gaps.rs      # `citadel gaps`: links of active Pages that the vault has no Page for, classified
                      # by the Source's `WebScope`; reads through `read.rs`, never fetches
+    browser.rs       # `RenderBrowser`: one private headless Chrome per `render_js` crawl, on the
+                     # Sync's route, unless `CHROME_URL` is set
     local.rs         # Folder-walk driver: Local Markdown walker + frontmatter stripping
     html_to_markdown.rs # A web page's HTML as Markdown, and its title: page chrome removed together
                      # with Stage A, then a landmark, Readability or the whole page converted
@@ -147,6 +154,7 @@ src/
     stored_diff.rs   # The diff kept of a Page's last change: `unified_diff` writes it, `StoredDiff`
                      # reads it for `changes`, `verify` and `impact`
     url_key.rs       # `UrlKey`: when two URLs name one stored Page, for `gaps` and `impact`
+    size.rs          # Estimated storage size per Source, and the database file's size
     sections.rs      # pulldown-cmark heading splitter (H1-H3 breadcrumbs)
     safety/          # Content safety (section 4.5): `SafetyLevel` -> `SafetyPolicy`,
       mod.rs         # `sanitize_document` (the one seam for crawls, local Syncs, replay and
@@ -178,6 +186,7 @@ src/
                      # adapters (inspect, start = reload, stop) and install/uninstall
     supervision.rs   # Daemon supervision: whether this vault's service runs the daemon; start,
                      # stop and restart through it, else a detached process; the restart hint
+    info.rs          # `daemon.json`: what the running daemon tells `citadel doctor`
   ui/
     mod.rs           # Axum router, loopback binding, Host and Origin guard on every request
     api.rs           # JSON REST endpoints for the UI

@@ -608,10 +608,9 @@ fn redirected_out_of_scope(page: &Page, scope: &WebScope) -> bool {
         .is_some_and(|dest| !scope.should_crawl(&dest))
 }
 
-/// A page whose fetch failed: an HTTP error status, no status at all, or a transport error.
-/// A page whose fetch failed: an error status, a transport error, or a body spider cut off (a
-/// stalled stream, a stream error or a short Content-Length; issue #38). Storing a cut-off body
-/// would replace a good copy with half a page.
+/// A page whose fetch failed: an error status, no status at all, a transport error, or a body
+/// spider cut off (a stalled stream, a stream error or a short Content-Length; issue #38).
+/// Storing a cut-off body would replace a good copy with half a page.
 fn page_failed(page: &Page) -> bool {
     let status = page.status_code.as_u16();
     status >= 400 || status == 0 || page.error_status.is_some() || page.content_truncated
