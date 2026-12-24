@@ -59,7 +59,8 @@
     changesRows: [],
     selectedChangePageId: null,
     currentDiffText: "",
-    diffWrap: false,
+    // Long lines wrap by default where sideways scrolling is awkward.
+    diffWrap: window.matchMedia("(max-width: 767px)").matches,
     healthPages: [],
     healthTruncated: false,
     filteredHealthPages: [],
@@ -121,7 +122,7 @@
     if (!iso) return '<span class="null-val">Never</span>';
     const exact = formatTimestamp(iso);
     const rel = formatRelativeTime(iso);
-    return `<span class="mono time-cell" title="${escapeHtml(exact)}">${escapeHtml(rel)}</span>`;
+    return `<span class="time-cell" title="${escapeHtml(exact)}">${escapeHtml(rel)}</span>`;
   }
 
   async function copyTextToClipboard(text, okMessage) {
@@ -132,6 +133,15 @@
       showToast("Clipboard access unavailable in this browser context", true);
     }
   }
+
+  const STATUS_LABELS = {
+    ok: "OK",
+    active: "Active",
+    stale: "Stale",
+    error: "Error",
+    syncing: "Syncing",
+    idle: "Not synced",
+  };
 
   function renderStatusBadge(status) {
     const clean = String(status || "idle").toLowerCase();
@@ -144,7 +154,7 @@
       idle: '<svg class="badge-icon" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="8" r="4"></circle></svg>',
     };
     const svg = icons[clean] || icons.idle;
-    return `<span class="badge badge-${escapeHtml(clean)}">${svg}<span>${escapeHtml(clean)}</span></span>`;
+    return `<span class="badge badge-${escapeHtml(clean)}">${svg}<span>${escapeHtml(STATUS_LABELS[clean] || clean)}</span></span>`;
   }
 
   // Success messages fade; an error stays until it is dismissed.
@@ -397,7 +407,12 @@
       if (!wrap || !label) return;
 
       if (data && data.update_available && data.latest_version) {
-        label.textContent = `Update v${data.latest_version} available`;
+        label.replaceChildren("Update");
+        const version = document.createElement("span");
+        version.className = "update-long";
+        version.textContent = ` to v${data.latest_version}`;
+        label.append(version);
+        el("update-badge-btn").setAttribute("aria-label", `Update to v${data.latest_version}: how to install it`);
         if (link && typeof data.release_url === "string" && /^https?:\/\//i.test(data.release_url)) {
           link.href = data.release_url;
           link.hidden = false;
@@ -659,7 +674,7 @@
         : "";
     const errorHtml =
       errors > 0
-        ? renderPagesCountButton(s.id, "error", `${formatNumber(errors)} err`, descId)
+        ? renderPagesCountButton(s.id, "error", `${formatNumber(errors)} ${errors === 1 ? "error" : "errors"}`, descId)
         : "";
 
     return `<td class="num pages-cell" data-label="Pages" data-pages-tooltip="${escapeHtml(breakdown)}"><span id="${descId}" class="sr-only">${escapeHtml(breakdown)}</span><span class="pages-inline-wrap">${activeHtml}${staleHtml}${errorHtml}</span></td>`;
@@ -813,13 +828,13 @@
         <div class="source-origin" title="${escapeHtml(s.origin)}">${escapeHtml(s.origin)}</div>
         ${tagsHtml}${errorHtml}
       </td>
-      <td data-label="Kind"><span class="badge badge-kind">${escapeHtml(s.kind)}</span></td>
+      <td data-label="Kind">${s.kind === "web" ? "Website" : "Folder"}</td>
       <td data-label="Status">${renderStatusBadge(s.status)}</td>
       <td data-label="Safety">${renderSafetyBadges(s)}</td>
       ${renderPagesCell(s)}
       <td class="num" data-label="Words">${formatNumber(s.total_words)}</td>
       <td class="num" data-label="Size"><button type="button" class="pages-count-btn pages-count-active" data-action="size" data-id="${s.id}" data-name="${name}" aria-label="Size of ${name}: ${formatBytes(s.size_bytes)}. Show the breakdown" title="${formatNumber(s.size_bytes)} bytes. Show the breakdown">${formatBytes(s.size_bytes)}</button></td>
-      <td data-label="Last synced">${renderTimeCellContent(s.last_synced_at)}</td>
+      <td data-label="Synced">${renderTimeCellContent(s.last_synced_at)}</td>
       <td class="actions-col" data-label="Actions">
         <div class="action-group">
           <button type="button" class="btn btn-secondary btn-sm" data-action="sync" data-id="${s.id}" data-name="${name}" aria-label="${syncLabel} ${name}"${syncing || queued ? ' aria-disabled="true"' : ""}>${syncLabel}</button>
@@ -872,7 +887,7 @@
     const level = SAFETY_LEVELS.includes(s.safety_level) ? s.safety_level : "unknown";
     const strips = Number(s.pages_with_strips || 0);
     const pending = Number(s.pending_resync_pages || 0);
-    const levelBadge = `<span class="badge badge-safety badge-safety-${level}" title="${formatNumber(strips)} pages had content stripped">${escapeHtml(level)}</span>`;
+    const levelBadge = `<span class="badge badge-safety badge-safety-${level}" title="${formatNumber(strips)} Pages had content removed">${escapeHtml(level[0].toUpperCase() + level.slice(1))}</span>`;
     const pendingBadge =
       pending > 0
         ? ` <span class="badge badge-pending" title="Stored pages sanitized under another level; a replay or Sync updates them">${formatNumber(pending)} pending</span>`
@@ -1638,32 +1653,36 @@
     const panel = el("page-safety-panel");
     if (!panel) return;
     panel.replaceChildren();
-    const summary = document.createElement("div");
-    summary.className = "safety-panel-summary";
-    const levels = [`Markdown: ${page.applied_md_level || "none"}`];
-    if (page.applied_html_level) levels.push(`HTML: ${page.applied_html_level}`);
-    const count = Number(page.stripped_count || 0);
-    summary.textContent = `Sanitized at ${levels.join(", ")} · ${formatNumber(count)} removed`;
-    panel.appendChild(summary);
-
     const counts = page.safety_rule_counts || {};
     const rules = Object.keys(counts).sort();
-    if (rules.length) {
-      const list = document.createElement("ul");
-      list.className = "safety-rule-list";
-      rules.forEach((rule) => {
-        const item = document.createElement("li");
-        const id = document.createElement("span");
-        id.className = "safety-rule-id";
-        id.textContent = rule;
-        const n = document.createElement("span");
-        n.className = "safety-rule-count";
-        n.textContent = formatNumber(Number(counts[rule]) || 0);
-        item.append(id, n);
-        list.appendChild(item);
-      });
-      panel.appendChild(list);
+    const count = Number(page.stripped_count || 0);
+    const level = page.applied_html_level || page.applied_md_level || "none";
+    const removed = count === 0 ? "nothing removed" : `${formatNumber(count)} ${count === 1 ? "item" : "items"} removed`;
+    const text = `Safety level ${level}: ${removed}`;
+    if (!rules.length) {
+      panel.textContent = text;
+      panel.hidden = false;
+      return;
     }
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = text;
+    details.appendChild(summary);
+    const list = document.createElement("ul");
+    list.className = "safety-rule-list";
+    rules.forEach((rule) => {
+      const item = document.createElement("li");
+      const id = document.createElement("span");
+      id.className = "safety-rule-id";
+      id.textContent = rule;
+      const n = document.createElement("span");
+      n.className = "safety-rule-count";
+      n.textContent = formatNumber(Number(counts[rule]) || 0);
+      item.append(id, n);
+      list.appendChild(item);
+    });
+    details.appendChild(list);
+    panel.appendChild(details);
     panel.hidden = false;
   }
 
@@ -1710,11 +1729,12 @@
         state.currentDiffText = "";
         if (copyBtn) copyBtn.disabled = true;
         tbody.innerHTML =
-          '<tr><td colspan="3" class="empty-cell">No page revisions recorded yet. Content diffs appear here after a page changes on sync.</td></tr>';
-        diffMeta.textContent = "No revisions";
-        diffMeta.title = "No revisions";
+          '<tr><td colspan="3" class="empty-cell">No Page has changed since it was first stored. A Sync that finds a change lists it here.</td></tr>';
+        el("diff-open-page").hidden = true;
+        diffMeta.textContent = "";
+        diffMeta.title = "";
         diffViewer.innerHTML =
-          '<div class="empty-state">No diffs available yet.</div>';
+          '<div class="empty-state">Nothing to compare yet.</div>';
         return;
       }
 
@@ -1737,7 +1757,7 @@
     el("changes-tbody").innerHTML = state.changesRows
       .map(
         (row) => `<tr class="clickable" data-change-page-id="${row.page_id}">
-          <td>
+          <td class="cell-primary">
             <button type="button" class="change-select" aria-pressed="false">${escapeHtml(row.title || row.uri)}</button>
             <div class="source-origin">${escapeHtml(row.uri)}</div>
           </td>
@@ -1761,6 +1781,9 @@
     const diffViewer = el("diff-viewer");
     const diffMeta = el("diff-meta");
     const copyBtn = el("btn-copy-diff");
+    const open = el("diff-open-page");
+    open.href = browserHash({ page: change.page_id });
+    open.hidden = false;
     const metaLabel = `${change.source_name} · ${change.uri}`;
     diffMeta.textContent = metaLabel;
     diffMeta.title = metaLabel;
@@ -1843,7 +1866,7 @@
     if (!state.healthPages.length) {
       if (pagination) pagination.hidden = true;
       tbody.innerHTML =
-        '<tr><td colspan="7" class="empty-cell">All indexed pages are healthy and active.</td></tr>';
+        '<tr><td colspan="7" class="empty-cell">No Stale or Error Pages.</td></tr>';
       return;
     }
 
@@ -1851,7 +1874,7 @@
     if (!total) {
       if (pagination) pagination.hidden = true;
       tbody.innerHTML =
-        '<tr><td colspan="7" class="empty-cell">No stale or error pages match the active filter.</td></tr>';
+        '<tr><td colspan="7" class="empty-cell">No Page matches this filter.</td></tr>';
       return;
     }
 
@@ -1867,15 +1890,15 @@
           p.http_status === null || p.http_status === undefined ? "—" : String(p.http_status);
         const errMsg = p.error_message
           ? escapeHtml(p.error_message)
-          : '<span class="null-val">none</span>';
+          : '<span class="null-val">–</span>';
         return `<tr>
           <td data-label="Status">${renderStatusBadge(status)}</td>
-          <td data-label="Source"><span class="badge badge-kind">${escapeHtml(p.source_name)}</span></td>
+          <td data-label="Source">${escapeHtml(p.source_name)}</td>
           <td class="cell-primary mono uri-cell">${escapeHtml(p.uri)}</td>
-          <td class="mono" data-label="HTTP">${escapeHtml(httpStatus)}</td>
+          <td data-label="HTTP">${escapeHtml(httpStatus)}</td>
           <td data-label="Error">${errMsg}</td>
-          <td data-label="Last Checked">${renderTimeCellContent(p.last_checked_at)}</td>
-          <td class="actions-col" data-label="Inspect">
+          <td data-label="Checked">${renderTimeCellContent(p.last_checked_at)}</td>
+          <td class="actions-col" data-label="Actions">
             <button type="button" class="btn btn-secondary btn-xs" data-action="inspect-health-page" data-source-id="${p.source_id}" data-source-name="${escapeHtml(p.source_name)}" data-status="${escapeHtml(status)}" data-page-id="${p.id}">Inspect</button>
           </td>
         </tr>`;
@@ -2175,6 +2198,10 @@
       });
     });
 
+    // The browser cannot show an error on a field inside a closed section.
+    el("add-source-form").addEventListener("invalid", (event) => {
+      if (event.target.closest("#add-advanced")) el("add-advanced").open = true;
+    }, true);
     el("add-origin").addEventListener("input", () => showAddError(""));
     ["add", "edit"].forEach((prefix) => {
       el(`${prefix}-interval`).addEventListener("change", () => {
@@ -2298,6 +2325,8 @@
     });
     const diffWrapBtn = el("btn-toggle-diff-wrap");
     if (diffWrapBtn) {
+      diffWrapBtn.setAttribute("aria-pressed", String(state.diffWrap));
+      el("diff-viewer").classList.toggle("wrap-lines", state.diffWrap);
       diffWrapBtn.addEventListener("click", () => {
         state.diffWrap = !state.diffWrap;
         diffWrapBtn.setAttribute("aria-pressed", String(state.diffWrap));

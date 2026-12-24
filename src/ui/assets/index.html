@@ -38,21 +38,21 @@
             <svg class="nav-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
             </svg>
-            <span>Knowledge Browser</span>
+            <span><span class="nav-long">Knowledge </span>Browser</span>
           </a>
           <a href="#changes" class="nav-tab" data-view="changes">
             <svg class="nav-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M12 20h9"></path>
               <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
             </svg>
-            <span>Changes &amp; Health</span>
+            <span>Changes<span class="nav-long"> &amp; Health</span></span>
           </a>
           <a href="#sql" class="nav-tab" data-view="sql">
             <svg class="nav-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="4 17 10 11 4 5"></polyline>
               <line x1="12" y1="19" x2="20" y2="19"></line>
             </svg>
-            <span>SQL Explorer</span>
+            <span>SQL<span class="nav-long"> Explorer</span></span>
           </a>
         </nav>
 
@@ -101,7 +101,7 @@
         <div class="view-header">
           <div>
             <h1>Sources</h1>
-            <p class="view-subtitle">Indexed web documentation and local Markdown folders.</p>
+            <p class="view-subtitle">Websites and Markdown folders stored in this vault.</p>
           </div>
           <div class="view-actions">
             <button type="button" id="btn-refresh-sources" class="btn btn-secondary">
@@ -117,22 +117,10 @@
         </div>
 
         <div class="kpi-grid" id="sources-kpis">
-          <div class="kpi-card">
-            <span class="kpi-label">Sources</span>
-            <strong class="kpi-value" id="kpi-sources">&mdash;</strong>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">Active Pages</span>
-            <strong class="kpi-value kpi-value-ok" id="kpi-active-pages">&mdash;</strong>
-          </div>
-          <div class="kpi-card" id="kpi-problem-card">
-            <span class="kpi-label">Stale / Error</span>
-            <strong class="kpi-value" id="kpi-problem-pages">&mdash;</strong>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">Total Words</span>
-            <strong class="kpi-value" id="kpi-total-words">&mdash;</strong>
-          </div>
+          <span class="kpi-card"><strong class="kpi-value" id="kpi-sources">&ndash;</strong><span class="kpi-label">Sources</span></span>
+          <span class="kpi-card"><strong class="kpi-value" id="kpi-active-pages">&ndash;</strong><span class="kpi-label">active Pages</span></span>
+          <a class="kpi-card" id="kpi-problem-card" href="#changes"><strong class="kpi-value" id="kpi-problem-pages">&ndash;</strong><span class="kpi-label">Stale or Error Pages</span></a>
+          <span class="kpi-card"><strong class="kpi-value" id="kpi-total-words">&ndash;</strong><span class="kpi-label">words</span></span>
         </div>
 
         <div id="sources-first-run" class="panel first-run" hidden>
@@ -148,7 +136,7 @@
 
         <div class="panel" id="sources-panel">
           <div class="table-wrap" tabindex="0" role="region" aria-label="Sources">
-            <table class="data-table data-table-responsive" id="sources-table">
+            <table class="data-table data-table-responsive sources-table" id="sources-table">
               <thead>
                 <tr>
                   <th>Source</th>
@@ -158,7 +146,7 @@
                   <th class="num">Pages (active)</th>
                   <th class="num">Words</th>
                   <th class="num">Size</th>
-                  <th>Last Synced</th>
+                  <th>Last synced</th>
                   <th class="actions-col">Actions</th>
                 </tr>
               </thead>
@@ -178,7 +166,7 @@
         <div class="view-header">
           <div>
             <h1>Knowledge Browser</h1>
-            <p class="view-subtitle">Search indexed pages and inspect structured Markdown sections.</p>
+            <p class="view-subtitle">Search and read the Pages this vault stores.</p>
           </div>
         </div>
 
@@ -199,17 +187,16 @@
             </select>
           </label>
           <label class="field-inline field-grow" for="browser-search-input">
-            <span class="field-label">Search (FTS5)</span>
+            <span class="field-label">Search</span>
             <span class="search-input-wrap">
               <svg class="search-input-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="11" cy="11" r="8"></circle>
                 <path d="m21 21-4.3-4.3"></path>
               </svg>
-              <input type="search" id="browser-search-input" class="input input-with-icon" placeholder="Search title, URI, or Markdown content&hellip;">
+              <input type="search" id="browser-search-input" class="input input-with-icon" placeholder="Title, address or text">
               <button type="button" id="btn-clear-browser-search" class="search-clear-btn" aria-label="Clear search" hidden>&times;</button>
             </span>
           </label>
-          <button type="submit" class="btn btn-primary">Search</button>
         </form>
 
         <div id="browser-source-missing" class="alert alert-warn browser-notice" role="status" hidden>The Source in this link is no longer in the vault. Showing every Source instead.</div>
@@ -237,7 +224,7 @@
         <div class="view-header">
           <div>
             <h1>Changes &amp; Health</h1>
-            <p class="view-subtitle">Recent content revisions and pages marked stale or failing.</p>
+            <p class="view-subtitle">What changed at the last Syncs, and Pages that went missing or failed.</p>
           </div>
           <div class="view-actions">
             <button type="button" id="btn-refresh-changes" class="btn btn-secondary">
@@ -253,11 +240,11 @@
         <div class="changes-grid">
           <div class="panel">
             <div class="panel-header">
-              <span class="panel-title">Recent Changes</span>
+              <span class="panel-title">Recent changes</span>
               <span id="changes-count" class="count-pill">–</span>
             </div>
             <div class="table-wrap changes-table-wrap" tabindex="0" role="region" aria-label="Recent content changes">
-              <table class="data-table">
+              <table class="data-table data-table-responsive changes-table">
                 <thead>
                   <tr>
                     <th>Page</th>
@@ -277,10 +264,11 @@
           <div class="panel diff-panel">
             <div class="panel-header diff-panel-header">
               <div class="diff-header-main">
-                <span class="panel-title">Unified Diff Viewer</span>
+                <span class="panel-title">What changed</span>
                 <span id="diff-meta" class="muted-meta diff-meta-text" title="Select a revision">Select a revision</span>
               </div>
               <div class="diff-header-actions">
+                <a id="diff-open-page" class="btn btn-ghost btn-xs" hidden>Open Page</a>
                 <button type="button" id="btn-toggle-diff-wrap" class="btn btn-secondary btn-xs" aria-pressed="false">Wrap lines</button>
                 <button type="button" id="btn-copy-diff" class="btn btn-secondary btn-xs" disabled>Copy diff</button>
               </div>
@@ -294,7 +282,7 @@
         <div class="panel health-panel">
           <div class="panel-header health-panel-header">
             <div class="health-title-group">
-              <span class="panel-title">Stale &amp; Error Pages</span>
+              <span class="panel-title">Stale and Error Pages</span>
               <span id="health-count" class="count-pill">–</span>
             </div>
             <div class="health-filter-bar">
@@ -302,7 +290,7 @@
                 <option value="">All sources</option>
               </select>
               <select id="health-status-select" class="input select-input input-sm" aria-label="Filter health pages by status">
-                <option value="">Stale &amp; Error</option>
+                <option value="">Stale and Error</option>
                 <option value="error">Error only</option>
                 <option value="stale">Stale only</option>
               </select>
@@ -315,11 +303,11 @@
                 <tr>
                   <th>Status</th>
                   <th>Source</th>
-                  <th>URI</th>
+                  <th>Page</th>
                   <th>HTTP</th>
-                  <th>Error Message</th>
-                  <th>Last Checked</th>
-                  <th class="actions-col">Inspect</th>
+                  <th>Error</th>
+                  <th>Last checked</th>
+                  <th class="actions-col"><span class="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody id="health-tbody">
@@ -344,7 +332,7 @@
         <div class="view-header">
           <div>
             <h1>SQL Explorer</h1>
-            <p class="view-subtitle">Execute read-only SQLite + FTS5 queries through the same guarded engine as MCP.</p>
+            <p class="view-subtitle">Read-only queries, run by the same engine your agents use over MCP.</p>
           </div>
         </div>
 
@@ -379,7 +367,7 @@
                   </select>
                 </label>
                 <button type="submit" id="btn-run-sql" class="btn btn-primary">
-                  <span>Run Query</span>
+                  <span>Run query</span>
                   <kbd class="kbd-hint" aria-hidden="true">&#8984; Enter</kbd>
                 </button>
               </div>
@@ -393,7 +381,7 @@
 
         <div class="panel sql-results-panel">
           <div class="panel-header">
-            <span class="panel-title">Query Results</span>
+            <span class="panel-title">Result</span>
             <div class="action-group">
               <button type="button" id="btn-copy-sql-csv" class="btn btn-secondary btn-xs" disabled>Copy CSV</button>
               <button type="button" id="btn-download-sql-json" class="btn btn-secondary btn-xs" disabled>Export JSON</button>
@@ -460,26 +448,31 @@
             <span class="field-label">Seconds between refreshes</span>
             <input type="number" id="add-interval-secs" class="input" min="1" step="1" disabled>
           </label>
-          <label class="form-field web-only-field" for="add-max-pages">
-            <span class="field-label">Max Pages</span>
-            <input type="number" id="add-max-pages" class="input" required min="1" max="5000" value="500">
-          </label>
-          <label class="form-field web-only-field" for="add-max-depth">
-            <span class="field-label">Max Depth</span>
-            <input type="number" id="add-max-depth" class="input" required min="1" max="20" value="5">
-          </label>
         </div>
 
+        <details class="advanced" id="add-advanced">
+          <summary>Limits and safety</summary>
+          <div class="form-row web-only-field">
+          <label class="form-field" for="add-max-pages">
+            <span class="field-label">Page limit</span>
+            <input type="number" id="add-max-pages" class="input" required min="1" max="5000" value="500">
+          </label>
+          <label class="form-field" for="add-max-depth">
+            <span class="field-label">Link depth</span>
+            <input type="number" id="add-max-depth" class="input" required min="1" max="20" value="5">
+          </label>
+          </div>
         <label class="form-field" for="add-safety-level">
-          <span class="field-label">Safety Level</span>
+          <span class="field-label">Safety level</span>
           <select id="add-safety-level" class="input select-input">
-            <option value="">Default (web: medium, local: low)</option>
-              <option value="none">none: store as fetched</option>
-              <option value="low">low: covert characters, comments, dangerous links</option>
-              <option value="medium">medium: also hidden HTML, raw HTML, external images</option>
-              <option value="high">high: strictest, 256 KiB page cap</option>
+            <option value="">Default (Medium for a website, Low for a folder)</option>
+              <option value="none">None: store as fetched</option>
+              <option value="low">Low: covert characters, comments, dangerous links</option>
+              <option value="medium">Medium: also hidden HTML, raw HTML, external images</option>
+              <option value="high">High: strictest, 256 KiB page cap</option>
           </select>
         </label>
+        </details>
 
         <div id="add-source-error" class="alert alert-error" role="alert" hidden></div>
       </div>
@@ -508,12 +501,12 @@
 
       <div class="modal-body">
         <label class="form-field" for="edit-safety-level">
-          <span class="field-label">Safety Level</span>
+          <span class="field-label">Safety level</span>
           <select id="edit-safety-level" class="input select-input" autofocus>
-              <option value="none">none: store as fetched</option>
-              <option value="low">low: covert characters, comments, dangerous links</option>
-              <option value="medium">medium: also hidden HTML, raw HTML, external images</option>
-              <option value="high">high: strictest, 256 KiB page cap</option>
+              <option value="none">None: store as fetched</option>
+              <option value="low">Low: covert characters, comments, dangerous links</option>
+              <option value="medium">Medium: also hidden HTML, raw HTML, external images</option>
+              <option value="high">High: strictest, 256 KiB page cap</option>
           </select>
           <span class="field-hint">Raising it re-sanitizes stored pages now; lowering it needs a Sync to restore stripped content.</span>
         </label>
@@ -542,11 +535,11 @@
 
         <div class="form-row edit-web-only">
           <label class="form-field" for="edit-max-pages">
-            <span class="field-label">Max Pages</span>
+            <span class="field-label">Page limit</span>
             <input type="number" id="edit-max-pages" class="input" required min="1" max="5000">
           </label>
           <label class="form-field" for="edit-max-depth">
-            <span class="field-label">Max Depth</span>
+            <span class="field-label">Link depth</span>
             <input type="number" id="edit-max-depth" class="input" required min="1" max="20">
           </label>
           <label class="form-field" for="edit-render-js">
@@ -560,11 +553,11 @@
 
         <div class="form-row edit-web-only">
           <label class="form-field" for="edit-include">
-            <span class="field-label">Include Patterns (one per line)</span>
+            <span class="field-label">Include patterns (one per line)</span>
             <textarea id="edit-include" class="input input-textarea" rows="3"></textarea>
           </label>
           <label class="form-field" for="edit-exclude">
-            <span class="field-label">Exclude Patterns (one per line)</span>
+            <span class="field-label">Exclude patterns (one per line)</span>
             <textarea id="edit-exclude" class="input input-textarea" rows="3"></textarea>
           </label>
         </div>
