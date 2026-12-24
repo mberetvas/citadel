@@ -1424,6 +1424,48 @@ h4 {
   padding: var(--space-5);
 }
 
+.outline {
+  margin-top: var(--space-1);
+  font-size: var(--text-sm);
+}
+
+.outline summary {
+  width: fit-content;
+  color: var(--text-muted);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.outline ul {
+  columns: 260px auto;
+  max-height: 40vh;
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.outline a {
+  display: block;
+  padding: 3px 0;
+  break-inside: avoid;
+  overflow-wrap: anywhere;
+}
+
+::highlight(search) {
+  background-color: var(--warn-bg);
+  color: var(--text);
+}
+
+::highlight(search-current) {
+  background-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.detail-body [data-md-slug]:focus {
+  outline: none;
+}
+
 .doc-section + .doc-section {
   margin-top: var(--space-4);
   padding-top: var(--space-5);
@@ -1515,6 +1557,10 @@ h4 {
   margin-bottom: 4px;
 }
 
+.md-prose ol {
+  padding-left: 28px;
+}
+
 .md-prose blockquote {
   margin: 0 0 12px;
   padding: 8px 14px;
@@ -1555,11 +1601,6 @@ h4 {
 .md-prose .md-task {
   list-style: none;
   margin-left: -22px;
-}
-
-.md-dead-link {
-  text-decoration: underline dotted var(--border-strong);
-  text-underline-offset: 3px;
 }
 
 .md-table-wrap {

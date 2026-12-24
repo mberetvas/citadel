@@ -2184,7 +2184,7 @@ mod safety_ui_tests {
             !js.contains("window.setInterval"),
             "no unconditional polling"
         );
-        assert!(js.contains("if (!active || document.hidden) return;"));
+        assert!(js.contains("if (document.hidden && !queued) return;"));
     }
 
     #[test]

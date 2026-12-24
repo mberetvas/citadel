@@ -7,6 +7,7 @@
   const HEALTH_PAGE_SIZE = 50;
   // Only while a Source is syncing: an idle UI sends no requests.
   const POLL_MS = 2000;
+  const MAX_POLL_MS = 15000;
   // "Sync all" starts this many Syncs at a time, so a large vault does not crawl every site at once.
   const MAX_PARALLEL_SYNCS = 3;
   const { render: renderMarkdownText, escapeHtml, slugify } = globalThis.CitadelMarkdown;
@@ -46,6 +47,14 @@
     // Syncs started here: a short one can end before the first poll sees it running.
     syncsStarted: new Set(),
     browserFilter: null,
+    lastBrowserHash: "#browser",
+    // Pages of local Sources by address, dropped when the Sources are read again.
+    localPages: new Map(),
+    // Scroll position to go back to, from the history entry the user returned to.
+    restoreY: null,
+    pollDelay: 0,
+    matches: [],
+    matchIdx: -1,
     detailSeq: 0,
     sqlSeq: 0,
     addSeq: 0,
@@ -182,6 +191,16 @@
     return `<div class="load-error" role="alert"><p>${escapeHtml(message)}</p><button type="button" class="btn btn-secondary btn-sm" data-retry="${retry}">Try again</button></div>`;
   }
 
+  // Server errors start with their Rust variant and may end in an OS error: say what they mean.
+  function plainMessage(raw) {
+    const text = String(raw)
+      .replace(/^(?:validation error|invalid query|already running|not found): /i, "")
+      .replace(/ ?\(os error \d+\)/, "");
+    if (/^local origin directory .*No such file or directory/i.test(text)) return "This folder does not exist.";
+    if (/^invalid origin URL/i.test(text)) return "This is not a valid web address.";
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  }
+
   async function apiRequest(path, options = {}) {
     const init = {
       method: options.method || "GET",
@@ -211,7 +230,9 @@
       const msg =
         (payload && payload.error) ||
         `Request failed (${resp.status} ${resp.statusText})`;
-      throw new Error(msg);
+      const error = new Error(plainMessage(msg));
+      error.status = resp.status;
+      throw error;
     }
     return options.withHeaders ? { payload, headers: resp.headers } : payload;
   }
@@ -232,8 +253,40 @@
 
   // Rendering lives in markdown.js; a web Page resolves its relative links against its own URL.
   function renderMarkdown(md, page) {
-    const baseUrl = /^https?:\/\//i.test(page?.uri || "") ? page.uri : "";
-    return renderMarkdownText(md, { baseUrl });
+    if (isWebPage(page)) return renderMarkdownText(md, { baseUrl: page.uri, context: page.content_md });
+    return renderMarkdownText(md, {
+      context: page.content_md,
+      resolveLink: (target) => localPageHash(page, target),
+    });
+  }
+
+  const isWebPage = (page) => /^https?:\/\//i.test(page.uri);
+
+  // A relative link of a local file opens the stored Page it points at, "" when there is none.
+  function localPageHash(page, target) {
+    const pages = state.localPages.get(page.source_id);
+    if (!pages) return "";
+    try {
+      const url = new URL(target, `http://vault/${page.uri.split("/").map(encodeURIComponent).join("/")}`);
+      if (url.host !== "vault") return "";
+      const id = pages.get(decodeURIComponent(url.pathname.slice(1)));
+      return id ? browserHash({ source: page.source_id, page: id, at: slugify(decodeURIComponent(url.hash.slice(1))) }) : "";
+    } catch {
+      return "";
+    }
+  }
+
+  // The addresses of a local Source's Pages, read once per Source and only for a Page with
+  // relative links. A failed read leaves those links as text.
+  async function loadLocalPages(page) {
+    if (isWebPage(page) || state.localPages.has(page.source_id)) return;
+    if (!/\]\((?!https?:|#)|\]:\s/i.test(page.content_md || "")) return;
+    try {
+      const { pages } = await fetchPageList(`/api/sources/${page.source_id}/pages?limit=10000`);
+      state.localPages.set(page.source_id, new Map(pages.map((p) => [p.uri, p.id])));
+    } catch {
+      // Only these links are lost; the Page itself still shows.
+    }
   }
 
   // Theme management (supports automatic prefers-color-scheme + persisted override)
@@ -318,12 +371,13 @@
   }
 
   // The Browser's whole state is in the hash, so Back, reload and a copied link restore it.
-  function browserHash({ source = "", status = "", q = "", page = null }) {
+  function browserHash({ source = "", status = "", q = "", page = null, at = "" }) {
     const params = new URLSearchParams();
     if (source) params.set("source", String(source));
     if (VALID_PAGE_STATUSES.includes(status)) params.set("status", status);
     if (q) params.set("q", q);
     if (page) params.set("page", String(page));
+    if (page && at) params.set("at", at);
     const qs = params.toString();
     return qs ? `#browser?${qs}` : "#browser";
   }
@@ -337,6 +391,7 @@
       status: VALID_PAGE_STATUSES.includes(status) ? status : "",
       q: (params.get("q") || "").trim(),
       page: Number.isInteger(page) && page > 0 ? page : null,
+      at: params.get("at") || "",
     };
   }
 
@@ -344,7 +399,17 @@
     window.location.hash = browserHash({ source, status, page });
   }
 
+  // Give a returning user their reading position back once the content is there.
+  function restoreScroll() {
+    if (state.restoreY === null) return false;
+    window.scrollTo(0, state.restoreY);
+    state.restoreY = null;
+    return true;
+  }
+
   function setActiveView(view, shouldLoad = true) {
+    const changed = view !== state.view;
+    if (changed && state.restoreY === null) window.scrollTo(0, 0);
     state.view = VALID_VIEWS.includes(view) ? view : "sources";
     if (state.view !== "sources") {
       hidePagesTooltip();
@@ -357,6 +422,10 @@
     document.querySelectorAll(".nav-tab").forEach((tab) => {
       const isMatch = tab.getAttribute("data-view") === state.view;
       tab.classList.toggle("active", isMatch);
+      // The Browser tab leads back to where the user was reading; inside it, to a fresh start.
+      if (tab.getAttribute("data-view") === "browser") {
+        tab.href = state.view === "browser" ? "#browser" : state.lastBrowserHash;
+      }
       if (isMatch) {
         tab.setAttribute("aria-current", "page");
       } else {
@@ -384,12 +453,14 @@
   async function loadActiveView() {
     if (state.view === "sources") {
       await loadSourcesView();
+      restoreScroll();
     } else if (state.view === "browser") {
       await loadBrowserView();
     } else if (state.view === "changes") {
       await loadChangesView();
     } else if (state.view === "sql") {
       await loadSqlView();
+      restoreScroll();
     }
   }
 
@@ -437,6 +508,7 @@
   function setSources(sources) {
     state.sources = Array.isArray(sources) ? sources : [];
     state.sourcesLoaded = true;
+    state.localPages.clear();
     populateBrowserSourceSelect();
   }
 
@@ -449,15 +521,21 @@
       setSources(sources);
       renderSourcesView();
       void reportFinishedSyncs(before, state.sources);
+      return true;
     } catch (err) {
       if (seq !== state.sourcesSeq) return;
       hideVaultTotals();
       ["sources", "active-pages", "problem-pages", "total-words"].forEach((id) => {
         el(`kpi-${id}`).textContent = "–";
       });
-      state.sourceRows = null;
-      el("sources-tbody").innerHTML = `<tr><td colspan="9" class="empty-cell">${errorBlock(err.message, "sources")}</td></tr>`;
+      // A repeated failure leaves the message alone: its button may have focus.
+      const shown = el("sources-tbody").querySelector(".load-error p");
+      if (shown?.textContent !== err.message) {
+        state.sourceRows = null;
+        el("sources-tbody").innerHTML = `<tr><td colspan="9" class="empty-cell">${errorBlock(err.message, "sources")}</td></tr>`;
+      }
       showSourcesPanels(true);
+      return false;
     } finally {
       schedulePoll();
     }
@@ -468,9 +546,8 @@
     renderSourcesTable(state.sources);
     showSourcesPanels(state.sources.length > 0);
     const syncAll = el("btn-sync-all");
-    const busy = state.sources.length > 0 && state.sources.every((s) => isSyncing(s));
     syncAll.hidden = state.sources.length < 2;
-    syncAll.disabled = busy || state.syncQueue.length > 0;
+    syncAll.disabled = state.syncQueue.length > 0;
     void loadVaultTotals(state.sources);
   }
 
@@ -486,11 +563,18 @@
     return source.status === "syncing";
   }
 
+  // Slows down while nothing changes: a cut-off Sync can keep saying "syncing" for long.
   function schedulePoll() {
     window.clearTimeout(state.pollTimer);
-    const active = state.sources.some(isSyncing) || state.syncQueue.length > 0;
-    if (!active || document.hidden) return;
-    state.pollTimer = window.setTimeout(() => void pollSources(), POLL_MS);
+    const queued = state.syncQueue.length > 0;
+    if (!queued && !state.sources.some(isSyncing)) {
+      state.pollDelay = 0;
+      return;
+    }
+    // A queue goes on in a hidden tab, or "Sync all" would stop half-way.
+    if (document.hidden && !queued) return;
+    state.pollDelay = Math.min(MAX_POLL_MS, Math.max(POLL_MS, state.pollDelay * 1.15));
+    state.pollTimer = window.setTimeout(() => void pollSources(), state.pollDelay);
   }
 
   async function pollSources() {
@@ -524,6 +608,8 @@
   // Say how each Sync that was running at the last read ended.
   async function reportFinishedSyncs(before, now) {
     const running = new Set(before.filter(isSyncing).map((s) => s.id));
+    // A Source removed during its Sync has no result, and must not hold a place in the queue.
+    state.syncsStarted.forEach((id) => now.some((s) => s.id === id) || state.syncsStarted.delete(id));
     const finished = now.filter((s) => (running.has(s.id) || state.syncsStarted.has(s.id)) && !isSyncing(s));
     await Promise.all(
       finished.map(async (s) => {
@@ -544,14 +630,17 @@
     );
   }
 
-  // Start one Sync; the server answers once it holds the Sync claim.
-  async function startSync(id, name) {
+  // Start one Sync. The server decides: it refuses (409) while a live Sync holds the claim, and
+  // takes over one that a crash cut off, which still reads "syncing".
+  async function startSync(id, name, quietIfRunning = false) {
     try {
       await apiRequest(`/api/sources/${id}/sync`, { method: "POST" });
       state.syncsStarted.add(id);
+      state.pollDelay = 0;
       return true;
     } catch (err) {
-      showToast(`${name}: ${err.message}`, true);
+      if (err.status !== 409) showToast(`${name}: ${err.message}`, true);
+      else if (!quietIfRunning) showToast(`${name} is already syncing`);
       return false;
     }
   }
@@ -560,13 +649,13 @@
     if (state.queueBusy) return;
     state.queueBusy = true;
     try {
-      let running = state.sources.filter(isSyncing).length;
+      let running = state.syncsStarted.size;
       let started = 0;
       while (state.syncQueue.length && running < MAX_PARALLEL_SYNCS) {
         const id = state.syncQueue.shift();
         const source = state.sources.find((s) => s.id === id);
-        if (!source || isSyncing(source)) continue;
-        if (await startSync(id, source.name)) {
+        if (!source) continue;
+        if (await startSync(id, source.name, true)) {
           running += 1;
           started += 1;
         }
@@ -579,7 +668,7 @@
   }
 
   async function syncAllSources() {
-    state.syncQueue = state.sources.filter((s) => !isSyncing(s)).map((s) => s.id);
+    state.syncQueue = state.sources.map((s) => s.id);
     showToast(`Syncing ${formatNumber(state.syncQueue.length)} Sources`);
     renderSourcesTable(state.sources);
     el("btn-sync-all").disabled = true;
@@ -837,7 +926,7 @@
       <td data-label="Synced">${renderTimeCellContent(s.last_synced_at)}</td>
       <td class="actions-col" data-label="Actions">
         <div class="action-group">
-          <button type="button" class="btn btn-secondary btn-sm" data-action="sync" data-id="${s.id}" data-name="${name}" aria-label="${syncLabel} ${name}"${syncing || queued ? ' aria-disabled="true"' : ""}>${syncLabel}</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="sync" data-id="${s.id}" data-name="${name}" aria-label="${syncLabel} ${name}"${queued ? ' aria-disabled="true"' : ""}>${syncLabel}</button>
           <button type="button" class="btn btn-ghost btn-sm" data-action="edit" data-id="${s.id}" aria-label="Edit ${name}">Edit</button>
           <button type="button" class="btn btn-danger-ghost btn-sm" data-action="ask-delete" data-id="${s.id}" data-name="${name}" aria-label="Remove ${name}">Remove</button>
         </div>
@@ -899,7 +988,9 @@
     state.pendingDeleteSource = { id, name };
     const nameEl = el("confirm-delete-name");
     if (nameEl) nameEl.textContent = name;
-    el("confirm-delete-error").hidden = true;
+    const syncing = state.sources.some((s) => s.id === id && isSyncing(s));
+    el("confirm-delete-error").textContent = syncing ? "This Source is syncing. It can be removed when the Sync ends." : "";
+    el("confirm-delete-error").hidden = !syncing;
     const dialog = el("confirm-delete-dialog");
     if (dialog && typeof dialog.showModal === "function") {
       dialog.showModal();
@@ -958,8 +1049,6 @@
     if (action === "sync") {
       if (btn.getAttribute("aria-disabled") === "true") return;
       const name = btn.getAttribute("data-name") || String(id);
-      btn.setAttribute("aria-disabled", "true");
-      btn.textContent = "Syncing…";
       if (await startSync(id, name)) showToast(`Sync of ${name} started`);
       await loadSourcesView();
       return;
@@ -1035,8 +1124,11 @@
     if (/^(\/|~|\.{1,2}\/|[a-z]:\\)/i.test(raw)) {
       return { error: "This is a folder path. Choose Local folder above." };
     }
-    const origin = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`;
-    return URL.canParse(origin) ? { origin } : { error: "Enter a web address, such as https://docs.example.com/guide." };
+    const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw);
+    // Without a scheme, only something with a dot in its host is surely a web address.
+    const origin = hasScheme ? raw : `https://${raw}`;
+    const valid = URL.canParse(origin) && !/\s/.test(raw) && (hasScheme || /^[^/]*\w\.\w/.test(raw));
+    return valid ? { origin } : { error: "Enter a full web address, such as https://docs.example.com/guide." };
   }
 
   function showAddError(message, onOrigin) {
@@ -1342,7 +1434,11 @@
     if (refresh || filter !== state.browserFilter) {
       if (!(await searchBrowserPages(params, filter))) return;
     }
-    await showBrowserPage(readBrowserParams().page);
+    const now = readBrowserParams();
+    if (state.view !== "browser") return;
+    state.lastBrowserHash = window.location.hash;
+    await showBrowserPage(now.page);
+    if (!restoreScroll() && now.at) scrollToHeading(now.at);
   }
 
   // Read the filter controls into the hash. Typing replaces the entry, a choice adds one.
@@ -1353,7 +1449,9 @@
       q: el("browser-search-input").value.trim(),
     });
     if (hash !== window.location.hash) {
-      window.history[replace ? "replaceState" : "pushState"](null, "", hash);
+      // One entry per search, not per key: Back leaves the search in one step.
+      const goesOn = replace && window.history.state?.searching;
+      window.history[goesOn ? "replaceState" : "pushState"]({ searching: replace }, "", hash);
     }
     void loadBrowserView();
   }
@@ -1421,7 +1519,7 @@
         const title = escapeHtml(p.title || p.uri);
         const badge = p.status === "active" ? "" : renderStatusBadge(p.status);
         const source = params.source ? "" : `<span class="page-item-source">${escapeHtml(p.source_name)}</span>`;
-        return `<li><a class="page-item" data-page-id="${p.id}" href="${escapeHtml(browserHash({ ...params, page: p.id }))}">
+        return `<li><a class="page-item" data-page-id="${p.id}" href="${escapeHtml(browserHash({ ...params, page: p.id, at: "" }))}">
           <span class="page-item-title">${title}</span>
           <span class="page-item-uri" title="${escapeHtml(p.uri)}">${escapeHtml(p.uri)}</span>
           <span class="page-item-meta">${badge}${http}${source}<span>${formatNumber(p.word_count)} words</span></span>
@@ -1463,6 +1561,7 @@
     }
     if (state.currentPageDetail?.id === pageId) {
       markSelectedPage(pageId);
+      markMatches(readBrowserParams().q);
       updateDocumentTitle(state.currentPageDetail.title || state.currentPageDetail.uri);
       return;
     }
@@ -1481,12 +1580,14 @@
       const page = await apiRequest(`/api/pages/${pageId}`);
       if (seq !== state.detailSeq) return;
       state.currentPageDetail = page;
+      await loadLocalPages(page);
+      if (seq !== state.detailSeq) return;
       renderPageDetail(page);
       if (state.view === "browser") updateDocumentTitle(page.title || page.uri);
     } catch (err) {
       if (seq !== state.detailSeq) return;
       state.currentPageDetail = null;
-      const gone = /not found/i.test(err.message);
+      const gone = err.status === 404;
       detailEl.innerHTML = `${backToListLink()}${
         gone
           ? '<div class="empty-state"><p>This Page is no longer in the vault. Its Source may have been removed or synced since.</p></div>'
@@ -1495,7 +1596,7 @@
     } finally {
       if (seq === state.detailSeq) {
         detailEl.removeAttribute("aria-busy");
-        if (chosen) revealDetail();
+        if (chosen && state.restoreY === null) revealDetail();
       }
     }
   }
@@ -1617,7 +1718,9 @@
           ${renderToggle("Text format", "data-render-format", state.renderFormat, [["rendered", "Rendered"], ["raw", "Markdown"]])}
           ${renderToggle("Page layout", "data-detail-mode", state.detailMode, [["sections", `Sections (${sections.length})`], ["full", "Full Page"]])}
           <button type="button" class="btn btn-ghost btn-sm" data-action="copy-page-md">Copy Markdown</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="next-match" id="btn-next-match" hidden></button>
         </div>
+        <details class="outline" id="page-outline" hidden></details>
       </div>
       <div class="detail-body" id="detail-body"></div>
     `;
@@ -1637,6 +1740,86 @@
       html = sections.map((sec, i) => renderSection(sec, page, i)).join("");
     }
     el("detail-body").innerHTML = html;
+    renderOutline(page);
+    markMatches(readBrowserParams().q);
+  }
+
+  // Heading links as GitHub makes them: a repeated heading gets "-1", "-2" and so on.
+  function findHeading(slug) {
+    const loose = (text) => text.replace(/-+/g, "-");
+    const seen = new Map();
+    let near = null;
+    for (const heading of el("detail-body").querySelectorAll("[data-md-slug]")) {
+      const base = heading.dataset.mdSlug;
+      const count = seen.get(base) || 0;
+      seen.set(base, count + 1);
+      if ((count ? `${base}-${count}` : base) === slug) return heading;
+      if (!near && loose(base) === loose(slug)) near = heading;
+    }
+    return near;
+  }
+
+  function scrollToHeading(slug) {
+    const heading = findHeading(slug);
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.scrollIntoView();
+    heading.focus({ preventScroll: true });
+  }
+
+  // The words of the search, marked in the open Page without touching its DOM.
+  function markMatches(query) {
+    const words = query.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter((w) => w.length > 1);
+    // The index matches word stems: "syncing" also finds "sync".
+    const stems = words.map((w) => (w.length > 5 ? w.replace(/(?:ing|ed|es|s)$/, "") : w));
+    state.matches = [];
+    state.matchIdx = -1;
+    if (stems.length) {
+      const pattern = new RegExp(`(?<![\\p{L}\\p{N}])(?:${stems.join("|")})`, "giu");
+      const walker = document.createTreeWalker(el("detail-body"), NodeFilter.SHOW_TEXT);
+      while (walker.nextNode() && state.matches.length < 1000) {
+        for (const match of walker.currentNode.data.matchAll(pattern)) {
+          const range = document.createRange();
+          range.setStart(walker.currentNode, match.index);
+          range.setEnd(walker.currentNode, match.index + match[0].length);
+          state.matches.push(range);
+        }
+      }
+    }
+    if (window.CSS?.highlights && window.Highlight) {
+      CSS.highlights.delete("search-current");
+      CSS.highlights.set("search", new Highlight(...state.matches));
+    }
+    const button = el("btn-next-match");
+    button.hidden = !state.matches.length;
+    button.textContent = `${formatNumber(state.matches.length)} ${state.matches.length === 1 ? "match" : "matches"}: go to first`;
+  }
+
+  function showNextMatch() {
+    state.matchIdx = (state.matchIdx + 1) % state.matches.length;
+    const range = state.matches[state.matchIdx];
+    if (window.CSS?.highlights && window.Highlight) CSS.highlights.set("search-current", new Highlight(range));
+    range.startContainer.parentElement.closest("details:not([open])")?.setAttribute("open", "");
+    window.scrollBy(0, range.getBoundingClientRect().top - window.innerHeight / 3);
+    el("btn-next-match").textContent = `Match ${formatNumber(state.matchIdx + 1)} of ${formatNumber(state.matches.length)}: go to next`;
+  }
+
+  // What the Page contains, for one that is long enough to get lost in.
+  function renderOutline(page) {
+    const headings = [...el("detail-body").querySelectorAll("[data-md-slug]")];
+    const outline = el("page-outline");
+    outline.hidden = headings.length < 4;
+    if (outline.hidden) return;
+    const seen = new Map();
+    const items = headings.map((heading) => {
+      const base = heading.dataset.mdSlug;
+      const count = seen.get(base) || 0;
+      seen.set(base, count + 1);
+      const at = count ? `${base}-${count}` : base;
+      const href = escapeHtml(browserHash({ ...readBrowserParams(), page: page.id, at }));
+      return `<li><a href="${href}" data-md-anchor="${escapeHtml(at)}">${escapeHtml(heading.textContent)}</a></li>`;
+    });
+    outline.innerHTML = `<summary>Contents (${headings.length})</summary><ul>${items.join("")}</ul>`;
   }
 
   function setDetailToggle(attribute, value) {
@@ -1695,7 +1878,9 @@
         // The two lists below report a lost server.
       }
     }
-    await Promise.all([loadRecentChanges(), loadHealthPages()]);
+    const loaded = await Promise.all([loadRecentChanges(), loadHealthPages()]);
+    restoreScroll();
+    return loaded.every(Boolean);
   }
 
   async function loadRecentChanges() {
@@ -1735,7 +1920,7 @@
         diffMeta.title = "";
         diffViewer.innerHTML =
           '<div class="empty-state">Nothing to compare yet.</div>';
-        return;
+        return true;
       }
 
       const keepSelected = rows.some((r) => r.page_id === state.selectedChangePageId);
@@ -1748,6 +1933,7 @@
       if (selected) {
         renderUnifiedDiff(selected);
       }
+      return true;
     } catch (err) {
       tbody.innerHTML = `<tr><td colspan="3" class="empty-cell">${errorBlock(err.message, "changes")}</td></tr>`;
     }
@@ -1930,6 +2116,7 @@
         el("health-tbody").querySelector(`button[data-page-id="${state.returnToHealthPage}"]`)?.focus();
       }
       state.returnToHealthPage = null;
+      return true;
     } catch (err) {
       tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">${errorBlock(err.message, "changes")}</td></tr>`;
     }
@@ -2137,8 +2324,8 @@
     const text = label.textContent;
     button.setAttribute("aria-disabled", "true");
     button.classList.add("is-busy");
-    await Promise.all([load(), new Promise((resolve) => window.setTimeout(resolve, 400))]);
-    label.textContent = "Up to date";
+    const [loaded] = await Promise.all([load(), new Promise((resolve) => window.setTimeout(resolve, 400))]);
+    label.textContent = loaded ? "Up to date" : "Not refreshed";
     button.classList.remove("is-busy");
     window.setTimeout(() => {
       label.textContent = text;
@@ -2274,17 +2461,22 @@
       }
 
       const anchor = event.target.closest("a[data-md-anchor]");
-      if (anchor) {
+      if (anchor && state.currentPageDetail) {
         event.preventDefault();
-        const slug = anchor.getAttribute("data-md-anchor");
-        const heading = [...el("detail-body").querySelectorAll("[data-md-slug]")].find((h) => h.dataset.mdSlug === slug);
-        if (heading) {
-          heading.tabIndex = -1;
-          heading.scrollIntoView();
-          heading.focus({ preventScroll: true });
-        } else {
+        const at = anchor.getAttribute("data-md-anchor");
+        if (!findHeading(at)) {
           showToast("This Page has no such heading");
+          return;
         }
+        const hash = browserHash({ ...readBrowserParams(), page: state.currentPageDetail.id, at });
+        if (hash !== window.location.hash) window.history.pushState(null, "", hash);
+        state.lastBrowserHash = hash;
+        scrollToHeading(at);
+        return;
+      }
+
+      if (event.target.closest("button[data-action='next-match']")) {
+        showNextMatch();
         return;
       }
 
@@ -2386,6 +2578,25 @@
     el("btn-copy-sql-csv").addEventListener("click", exportSqlCsv);
     el("btn-download-sql-json").addEventListener("click", exportSqlJson);
 
+    // Each history entry remembers how far the user had read.
+    window.history.scrollRestoration = "manual";
+    let scrollTimer = null;
+    window.addEventListener("scroll", () => {
+      window.clearTimeout(scrollTimer);
+      const hash = window.location.hash;
+      scrollTimer = window.setTimeout(() => {
+        if (hash !== window.location.hash || state.restoreY !== null) return;
+        window.history.replaceState({ ...window.history.state, y: Math.round(window.scrollY) }, "");
+      }, 120);
+    }, { passive: true });
+    window.addEventListener("popstate", (event) => {
+      state.restoreY = event.state?.y ?? null;
+    });
+    // Another window of this vault may have changed it meanwhile.
+    window.addEventListener("focus", () => {
+      if (state.view === "sources" && state.sourcesLoaded) void loadSourcesView();
+    });
+
     window.addEventListener("hashchange", () => {
       setActiveView(parseHashView(), true);
     });
@@ -2401,6 +2612,7 @@
     if (!window.location.hash) {
       window.history.replaceState(null, "", "#sources");
     }
+    state.restoreY = window.history.state?.y ?? null;
     setActiveView(parseHashView(), true);
   }
 

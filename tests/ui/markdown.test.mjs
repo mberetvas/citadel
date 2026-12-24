@@ -89,13 +89,48 @@ test("relative links resolve against a web page, and stay text without one", () 
   const baseUrl = "https://e.org/docs/guide";
   assert.match(html("[x](/api)", { baseUrl }), /href="https:\/\/e\.org\/api"/);
   assert.match(html("[x](next)", { baseUrl }), /href="https:\/\/e\.org\/docs\/next"/);
-  assert.equal(html("[x](../b.md)"), '<p><span class="md-dead-link" title="../b.md">x</span></p>');
+  assert.equal(html("[x](../b.md)"), '<p><span title="../b.md">x</span></p>');
+});
+
+test("a relative link the caller can resolve opens that Page", () => {
+  const resolveLink = (url) => (url === "../b.md#part" ? "#browser?page=7&at=part" : "");
+  assert.equal(html("[x](../b.md#part)", { resolveLink }), '<p><a href="#browser?page=7&amp;at=part">x</a></p>');
+  assert.match(html("[x](gone.md)", { resolveLink }), /<span title="gone.md">x<\/span>/);
+});
+
+test("reference links resolve and their definitions disappear", () => {
+  const out = html("See [the *guide*][G] and [g].\n\n[g]: https://e.org/g 'Guide'\n");
+  assert.equal(out.match(/href="https:\/\/e\.org\/g"/g).length, 2);
+  assert.doesNotMatch(out, /Guide'/);
+  assert.equal(html("an [ordinary] note[^1]"), "<p>an [ordinary] note[^1]</p>");
+  assert.match(html("```\n[g]: https://e.org\n```"), /\[g\]: https/);
+});
+
+test("indented code keeps its lines", () => {
+  assert.match(html("Text:\n\n    def f():\n        return 1\n\nEnd"), /<code>def f\(\):\n    return 1<\/code>.*<p>End<\/p>$/s);
+  assert.equal(html("a wrapped\n    line"), "<p>a wrapped line</p>");
+});
+
+test("a year at the start of a wrapped line is not a list", () => {
+  assert.equal(html("released in\n2024. A good year."), "<p>released in 2024. A good year.</p>");
+  assert.match(html("Steps:\n1. one\n2. two"), /<p>Steps:<\/p><ol><li>one<\/li><li>two<\/li><\/ol>/);
+});
+
+test("a table that would explode is cut, not padded", () => {
+  const start = performance.now();
+  const wide = `${"|a".repeat(2000)}|\n${"|-".repeat(2000)}|\n${"|\n".repeat(4000)}`;
+  assert.ok(render(wide).length < 1_000_000);
+  const long = `|a|b|\n|-|-|\n${"|1|2|\n".repeat(30000)}`;
+  const out = render(long);
+  assert.match(out, /more rows as text/);
+  assert.ok(performance.now() - start < 1500);
 });
 
 test("an in-page link never touches the app's own hash routes", () => {
   const out = html("[x](#Some-Part)", { baseUrl: "https://e.org/" });
   assert.match(out, /<a href="#browser" data-md-anchor="some-part">x<\/a>/);
   assert.equal(slugify("Some `Part`!"), "some-part");
+  assert.equal(slugify("A & B"), "a--b");
 });
 
 test("embedded HTML shows its text, code-like angle brackets stay", () => {
@@ -106,11 +141,13 @@ test("embedded HTML shows its text, code-like angle brackets stay", () => {
   assert.equal(html("a<br/>b <kbd>K</kbd>"), "<p>a<br>b K</p>");
   assert.equal(html("a Vec<String> <!-- note -->"), "<p>a Vec&lt;String&gt; &lt;!-- note --&gt;</p>");
   assert.equal(html('<div class="x">\n</div>'), "");
+  assert.equal(html("<table><tr><td>a</td><td>b</td></tr>\n<tr><td>c</td></tr></table>"), "<p>a b<br>c</p>");
   assert.match(html('<a href="https://e.org">[x](https://e.org/y)</a>'), /href="https:\/\/e\.org\/y"/);
 });
 
 test("entities show as their character and can never become markup", () => {
   assert.equal(html("a &amp; b &lt;b&gt; `&amp;`"), "<p>a &amp; b &lt;b&gt; <code>&amp;amp;</code></p>");
+  assert.equal(html("&copy; &rarr; &#65; &#x1F600; &nope; &#0; &#x202E;"), "<p>© → A 😀 &amp;nope; &amp;#0; &amp;#x202E;</p>");
   assert.match(html("[x](https://e.org/?a=1&amp;b=2)"), /href="https:\/\/e\.org\/\?a=1&amp;b=2"/);
 });
 
@@ -137,6 +174,10 @@ test("hostile nesting and long lines stay fast and bounded", () => {
   render("`".repeat(99999) + "a");
   render("<https://".repeat(20000));
   render("<p ".repeat(30000));
+  render(`a${" ".repeat(80000)}b`);
+  render(`# a${" ".repeat(80000)}b`);
+  render(`# a${" #".repeat(40000)} b`);
+  render("[a]: b\n".repeat(5000) + "[a]".repeat(5000));
   assert.ok(performance.now() - start < 2000);
 });
 

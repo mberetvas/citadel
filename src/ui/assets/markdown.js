@@ -5,8 +5,11 @@
 
   // Deeper quotes or lists than this render as plain text, so hostile nesting stays cheap.
   const MAX_DEPTH = 10;
+  // Short rows are padded to the header's width, so a small hostile table could become millions
+  // of cells: past this many, the rest shows as text.
+  const MAX_TABLE_CELLS = 10000;
 
-  const FENCE = /^(\s*)(`{3,}|~{3,})\s*([^`]*)$/;
+  const FENCE = /^(\s*)(`{3,}|~{3,})([^`]*)$/;
   const HEADING = /^\s{0,3}(#{1,6})\s+(.+)$/;
   const RULE = /^\s{0,3}(?:-(?:\s*-){2,}|\*(?:\s*\*){2,}|_(?:\s*_){2,})\s*$/;
   const QUOTE = /^\s{0,3}(?:>|->)\s?(.*)$/;
@@ -18,9 +21,22 @@
   const HTML_TAG =
     /<(\/?)(a|abbr|b|big|br|center|code|dd|del|details|div|dl|dt|em|figcaption|figure|font|h[1-6]|hr|i|img|ins|kbd|li|ol|p|picture|pre|s|small|source|span|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|tr|u|ul|video)(\s[^<>]*|\/)?>/gi;
 
-  const ENTITY = /&(amp|lt|gt|quot|apos|nbsp|#39);/g;
-  const ENTITY_TEXT = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0", "#39": "'" };
-  const decodeEntities = (text) => text.replace(ENTITY, (_, name) => ENTITY_TEXT[name]);
+  const ENTITY = /&(?:#(\d{1,7})|#[xX]([\da-fA-F]{1,6})|([a-zA-Z]{2,6}));/g;
+  const ENTITY_TEXT = {
+    amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0", copy: "©", reg: "®", trade: "™",
+    mdash: "—", ndash: "–", hellip: "…", rarr: "→", larr: "←", uarr: "↑", darr: "↓", harr: "↔",
+    times: "×", middot: "·", bull: "•", laquo: "«", raquo: "»", lsquo: "‘", rsquo: "’", ldquo: "“",
+    rdquo: "”", deg: "°", plusmn: "±", para: "¶", sect: "§", euro: "€", ne: "≠", le: "≤", ge: "≥",
+  };
+
+  // Unknown names and invisible characters (controls, direction overrides) stay as written.
+  const decodeEntities = (text) =>
+    text.replace(ENTITY, (all, decimal, hex, name) => {
+      if (name) return ENTITY_TEXT[name] ?? all;
+      const code = decimal ? Number.parseInt(decimal, 10) : Number.parseInt(hex, 16);
+      const char = code <= 0x10ffff ? String.fromCodePoint(code) : "";
+      return !char || /\p{C}/u.test(char) ? all : char;
+    });
 
   function escapeHtml(value) {
     return String(value ?? "")
@@ -36,7 +52,7 @@
       .trim()
       .toLowerCase()
       .replace(/[^\p{L}\p{N}\s_-]/gu, "")
-      .replace(/\s+/g, "-");
+      .replace(/\s/g, "-");
   }
 
   // An absolute http(s) URL, or "" for anything that must not become a link. Relative URLs
@@ -98,8 +114,12 @@
       }
       const href = sanitizeHref(target, ctx.baseUrl);
       if (!href) {
+        // A path inside a local Source: a link when that Page is stored, plain text when not.
+        const inVault = ctx.resolveLink(target);
         return stash(
-          `<span class="md-dead-link" title="${escapeHtml(target)}">${label}</span>`,
+          inVault
+            ? `<a href="${escapeHtml(inVault)}">${label}</a>`
+            : `<span title="${escapeHtml(target)}">${label}</span>`,
           source
         );
       }
@@ -108,6 +128,10 @@
         source
       );
     };
+
+    // An image inside a link shows as its text: a link cannot hold a link.
+    const labelHtml = (label) =>
+      expand(emphasis(label), "html").replace(/<\/?(?:a|span)\b[^>]*>/g, "");
 
     const DEST = String.raw`\(\s*<?([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)`;
     const working = text
@@ -121,7 +145,9 @@
           const alt = (attributes || "").match(/\salt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
           return stash(escapeHtml(alt ? decodeEntities(expand(alt[1] ?? alt[2], "source")) : ""), all);
         }
-        return stash(closing && /^(?:t[dhr]|li|p|div|d[dt]|summary|h\d)$/.test(tag) ? " " : "", all);
+        if (!closing) return stash("", all);
+        if (/^(?:tr|li|p|div|d[dt]|summary|h\d)$/.test(tag)) return stash("<br>", all);
+        return stash(/^t[dh]$/.test(tag) ? " " : "", all);
       })
       .replace(ENTITY, (all) => stash(escapeHtml(decodeEntities(all)), decodeEntities(all)))
       .replace(/\\([!-/:-@[-`{-~])/g, (_, char) => stash(escapeHtml(char), char))
@@ -129,10 +155,12 @@
         const name = expand(alt, "source").trim();
         return link(escapeHtml(name ? `Image: ${name}` : "Image"), url, all);
       })
-      .replace(new RegExp(String.raw`\[([^\[\]\n]+)\]${DEST}`, "g"), (all, label, url) => {
-        // A link cannot hold a link: an image inside one shows as its text.
-        const inner = expand(emphasis(label), "html").replace(/<\/?(?:a|span)\b[^>]*>/g, "");
-        return link(inner, url, all);
+      .replace(new RegExp(String.raw`\[([^\[\]\n]+)\]${DEST}`, "g"), (all, label, url) =>
+        link(labelHtml(label), url, all)
+      )
+      .replace(/\[([^\[\]\n]+)\](?:\[([^\[\]\n]*)\])?/g, (all, label, name) => {
+        const url = ctx.refs.get(expand(name || label, "source").trim().toLowerCase());
+        return url === undefined ? all : link(labelHtml(label), url, all);
       })
       .replace(/<(https?:\/\/[^\s<>]+)>/g, (all, url) => link(escapeHtml(url), url, all))
       .replace(/(?<![\w/])https?:\/\/[^\s<>"'`\u0000]*[^\s<>"'`\u0000.,;:!?)\]*_]/g, (url) =>
@@ -181,14 +209,20 @@
     const headHtml = head
       .map((cell, c) => `<th scope="col"${align[c]}>${renderInline(cell, ctx)}</th>`)
       .join("");
+    const shown = 2 + Math.floor(MAX_TABLE_CELLS / head.length);
     const bodyHtml = rows
-      .slice(2)
+      .slice(2, shown)
       .map((row) => {
         const cells = splitRow(row);
         return `<tr>${head.map((_, c) => `<td${align[c]}>${renderInline(cells[c] || "", ctx)}</td>`).join("")}</tr>`;
       })
       .join("");
-    return `<div class="md-table-wrap" tabindex="0" role="region" aria-label="Table: ${escapeHtml(label)}"><table><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`;
+    const rest = rows.length - shown;
+    const restHtml =
+      rest > 0
+        ? `<p>${rest.toLocaleString()} more rows as text:</p>${renderCode("", rows.slice(shown).join("\n"))}`
+        : "";
+    return `<div class="md-table-wrap" tabindex="0" role="region" aria-label="Table: ${escapeHtml(label)}"><table><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>${restHtml}`;
   }
 
   function renderCode(lang, code) {
@@ -197,7 +231,9 @@
 
   // The page title is the h2 above the text, so a Markdown h1 is an h3 that looks like an h1.
   function renderHeading(level, raw, ctx) {
-    const text = raw.replace(/\s+#+\s*$/, "").trim();
+    let text = raw.trim();
+    const marks = text.length - text.replace(/#+$/, "").length;
+    if (marks && /\s/.test(text[text.length - marks - 1] ?? "")) text = text.slice(0, -marks).trimEnd();
     const html = renderInline(text, ctx);
     const slug = slugify(html.replace(/<[^>]*>/g, "").replace(/&[a-z#0-9]+;/g, ""));
     const tag = `h${Math.min(6, level + 2)}`;
@@ -259,6 +295,12 @@
     return { html: `${open}${body}</${ordered ? "ol" : "ul"}>`, next: i };
   }
 
+  // Inside a paragraph, "2024. A good year" is a wrapped sentence: only "1." starts a list.
+  function startsList(line, inParagraph) {
+    const item = line.match(ITEM);
+    return Boolean(item) && !(inParagraph && /\d/.test(item[2]) && Number.parseInt(item[2], 10) !== 1);
+  }
+
   function startsBlock(lines, i) {
     const line = lines[i];
     return (
@@ -266,7 +308,7 @@
       HEADING.test(line) ||
       RULE.test(line) ||
       QUOTE.test(line) ||
-      ITEM.test(line) ||
+      startsList(line, true) ||
       isTableStart(lines, i)
     );
   }
@@ -277,9 +319,18 @@
     let para = [];
     const flush = () => {
       if (para.length) {
-        const text = para.map((l) => l.trimStart().replace(/(?: {2,}|\\)$/, "\n").replace(/ $/, ""));
+        const text = para.map((l) => {
+          const line = l.trim();
+          if (line.endsWith("\\")) return `${line.slice(0, -1)}\n`;
+          return l.endsWith("  ") ? `${line}\n` : line;
+        });
         const joined = text.join(" ").trim();
-        const html = renderInline(joined, ctx).replace(/\n ?/g, "<br>").trim();
+        const html = renderInline(joined, ctx)
+          .replace(/\n/g, "<br>")
+          .replace(/ {2,}/g, " ")
+          .replace(/ ?<br> ?(?:<br> ?)*/g, "<br>")
+          .replace(/^<br>|<br>$/g, "")
+          .trim();
         if (html) out.push(`<p>${html}</p>`);
       }
       para = [];
@@ -351,11 +402,18 @@
         continue;
       }
 
-      if (ITEM.test(line)) {
+      if (startsList(line, para.length > 0)) {
         flush();
         const list = takeList(lines, i, ctx, depth);
         out.push(list.html);
         i = list.next;
+        continue;
+      }
+
+      if (!para.length && indentOf(line) >= 4) {
+        const code = [];
+        for (; i < lines.length && (!lines[i].trim() || indentOf(lines[i]) >= 4); i += 1) code.push(lines[i].slice(4));
+        out.push(renderCode("", code.join("\n").trimEnd()));
         continue;
       }
 
@@ -382,11 +440,39 @@
     });
   }
 
-  // `baseUrl` is the web page's own URL; leave it out for a local file.
-  function render(md, { baseUrl = "" } = {}) {
+  // `[name]: url` lines name a target for `[text][name]`; they are not text themselves.
+  function takeReferences(lines) {
+    const refs = new Map();
+    let open = "";
+    const kept = lines.filter((line) => {
+      const mark = line.match(FENCE)?.[2] || "";
+      if (open) {
+        const close = line.trim();
+        if (close.length >= open.length && close === open[0].repeat(close.length)) open = "";
+        return true;
+      }
+      if (mark) {
+        open = mark;
+        return true;
+      }
+      const ref = line.match(/^ {0,3}\[([^\[\]^][^\[\]]*)\]:\s*<?([^\s<>]+)>?(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*$/);
+      if (!ref) return true;
+      const name = ref[1].trim().toLowerCase();
+      if (!refs.has(name)) refs.set(name, ref[2]);
+      return false;
+    });
+    return { refs, kept };
+  }
+
+  // `baseUrl` is the web page's own URL; leave it out for a local file. `resolveLink` turns a
+  // link without a web address into an in-app link, or "" when it leads nowhere.
+  function render(md, { baseUrl = "", resolveLink = () => "", context = "" } = {}) {
     const normalized = String(md || "").replace(/\r\n?/g, "\n");
     if (!normalized.trim()) return '<div class="empty-state">This section has no text.</div>';
-    return `<div class="md-prose">${renderBlocks(expandIndent(normalized.split("\n")), { baseUrl }, 0)}</div>`;
+    const { refs, kept } = takeReferences(expandIndent(normalized.split("\n")));
+    // A section may use a reference another section of its page defines.
+    if (context) takeReferences(context.split("\n")).refs.forEach((url, name) => refs.has(name) || refs.set(name, url));
+    return `<div class="md-prose">${renderBlocks(kept, { baseUrl, resolveLink, refs }, 0)}</div>`;
   }
 
   globalThis.CitadelMarkdown = { render, escapeHtml, slugify };
