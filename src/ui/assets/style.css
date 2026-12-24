@@ -472,6 +472,7 @@ h4 {
 .kpi-grid {
   display: flex;
   flex-wrap: wrap;
+  align-items: baseline;
   gap: var(--space-2) var(--space-6);
   margin-bottom: var(--space-4);
 }
@@ -497,6 +498,24 @@ h4 {
 }
 
 .kpi-card.has-problems .kpi-label {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.kpi-failing {
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  color: var(--err-text);
+  cursor: pointer;
+}
+
+.kpi-failing .kpi-value {
+  color: inherit;
+}
+
+.kpi-failing .kpi-label {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -901,6 +920,72 @@ h4 {
   font-size: var(--text-xs);
   color: var(--err-text);
   overflow-wrap: anywhere;
+}
+
+.source-note {
+  margin: 6px 0 0;
+  font-size: var(--text-xs);
+  color: var(--warn);
+}
+
+.failing-panel {
+  margin-bottom: var(--space-4);
+}
+
+.failing-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.failing-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--border);
+}
+
+.failing-list li:first-child {
+  border-top: none;
+}
+
+.failing-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.list-end {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.diff-cut {
+  margin: var(--space-3);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+}
+
+.sync-hint {
+  margin: calc(-1 * var(--space-2)) 0 0;
+}
+
+.edit-origin {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+#browser-source-select {
+  max-width: 280px;
 }
 
 .change-select {
@@ -1614,7 +1699,7 @@ h4 {
 .md-prose ul,
 .md-prose ol {
   margin: 0 0 12px;
-  padding-left: 22px;
+  padding-inline-start: 22px;
 }
 
 .md-prose li {
@@ -1622,15 +1707,16 @@ h4 {
 }
 
 .md-prose ol {
-  padding-left: 28px;
+  padding-inline-start: 28px;
 }
 
 .md-prose blockquote {
   margin: 0 0 12px;
   padding: 8px 14px;
-  border-left: 3px solid var(--accent);
+  border-inline-start: 3px solid var(--accent);
   background: var(--surface-subtle);
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  border-start-end-radius: var(--radius-sm);
+  border-end-end-radius: var(--radius-sm);
   color: var(--text-muted);
 }
 
@@ -1650,6 +1736,7 @@ h4 {
 }
 
 .md-prose code {
+  unicode-bidi: isolate;
   font-family: var(--font-mono);
   font-size: max(var(--text-xs), 0.875em);
   padding: 1px 5px;
@@ -1664,7 +1751,7 @@ h4 {
 
 .md-prose .md-task {
   list-style: none;
-  margin-left: -22px;
+  margin-inline-start: -22px;
 }
 
 .md-table-wrap {
@@ -1684,7 +1771,7 @@ h4 {
 .md-table-wrap :is(th, td) {
   min-width: 80px;
   padding: 7px 12px;
-  text-align: left;
+  text-align: start;
   vertical-align: top;
   border-bottom: 1px solid var(--border);
 }
@@ -2596,4 +2683,21 @@ h4 {
 .size-breakdown-total td {
   border-top: 1px solid var(--border);
   font-weight: 600;
+}
+
+/* Forced colors drop backgrounds, so a selected state needs a system color of its own. */
+@media (forced-colors: active) {
+  .nav-tab.active,
+  .segmented-btn.active,
+  .kpi-failing[aria-pressed="true"],
+  .btn[aria-pressed="true"] {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  .page-item.selected,
+  .row-selected td:first-child {
+    border-inline-start: 6px solid Highlight;
+  }
 }

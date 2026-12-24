@@ -10,6 +10,10 @@
   const MAX_POLL_MS = 15000;
   // "Sync all" starts this many Syncs at a time, so a large vault does not crawl every site at once.
   const MAX_PARALLEL_SYNCS = 3;
+  // "Sync all" polls faster: each Sync that ends makes room for the next one.
+  const BATCH_POLL_MS = 600;
+  const MAX_CHANGES = 200;
+  const MAX_MATCHES = 1000;
   const { render: renderMarkdownText, newBudget, escapeHtml, slugify } = globalThis.CitadelMarkdown;
 
   const SQL_PRESETS = [
@@ -43,6 +47,9 @@
     sourceRows: null,
     pollTimer: null,
     syncQueue: [],
+    // The "Sync all" in progress: the Sources not done yet, how many there were and failed.
+    syncBatch: null,
+    onlyFailing: false,
     queueBusy: false,
     // Syncs started here: a short one can end before the first poll sees it running.
     syncsStarted: new Set(),
@@ -62,12 +69,14 @@
     returnToHealthPage: null,
     pendingDeleteSource: null,
     browserPages: [],
+    browserTruncated: false,
     selectedPageId: null,
     currentPageDetail: null,
     detailMode: "sections",
     renderFormat: "rendered",
     changesRows: [],
     selectedChangePageId: null,
+    changeSeq: 0,
     currentDiffText: "",
     // Long lines wrap by default where sideways scrolling is awkward.
     diffWrap: window.matchMedia("(max-width: 767px)").matches,
@@ -203,6 +212,7 @@
       .replace(/^(?:validation error|invalid query|already running|not found): /i, "")
       .replace(/ ?\(os error \d+\)/, "");
     if (/^local origin directory .*No such file or directory/i.test(text)) return "This folder does not exist.";
+    if (/^local origin directory .*Permission denied/i.test(text)) return "Citadel is not allowed to read this folder.";
     if (/^invalid origin URL/i.test(text)) return "This is not a valid web address.";
     return text.charAt(0).toUpperCase() + text.slice(1);
   }
@@ -552,9 +562,7 @@
     renderSourcesKpis(state.sources);
     renderSourcesTable(state.sources);
     showSourcesPanels(state.sources.length > 0);
-    const syncAll = el("btn-sync-all");
-    syncAll.hidden = state.sources.length < 2;
-    syncAll.disabled = state.syncQueue.length > 0;
+    updateSyncAll();
     void loadVaultTotals(state.sources);
   }
 
@@ -580,7 +588,7 @@
     }
     // A queue goes on in a hidden tab, or "Sync all" would stop half-way.
     if (document.hidden && !queued) return;
-    state.pollDelay = Math.min(MAX_POLL_MS, Math.max(POLL_MS, state.pollDelay * 1.15));
+    state.pollDelay = queued ? BATCH_POLL_MS : Math.min(MAX_POLL_MS, Math.max(POLL_MS, state.pollDelay * 1.15));
     state.pollTimer = window.setTimeout(() => void pollSources(), state.pollDelay);
   }
 
@@ -596,8 +604,18 @@
         // The next poll or the user's next action reports a lost server.
       }
       schedulePoll();
+      if (state.view === "changes") renderFailingSources();
     }
-    void startQueuedSyncs();
+    void startQueuedSyncs().then(updateSyncAll);
+  }
+
+  // A Sync can succeed and still store nothing to read: say so, and what to do about it.
+  function emptySyncNote(s) {
+    if (s.status !== "ok" || !s.last_synced_at) return "";
+    const pages = Number(s.active_pages) + Number(s.stale_pages) + Number(s.error_pages);
+    if (!pages) return s.kind === "web" ? "The last Sync found no Pages." : "No Markdown files found in this folder.";
+    if (Number(s.total_words) || s.kind !== "web") return "";
+    return s.render_js ? "The stored Pages have no text." : "The stored Pages have no text. Turn on Render JavaScript under Edit, then Sync.";
   }
 
   function describeRun(run) {
@@ -618,17 +636,26 @@
     // A Source removed during its Sync has no result, and must not hold a place in the queue.
     state.syncsStarted.forEach((id) => now.some((s) => s.id === id) || state.syncsStarted.delete(id));
     const finished = now.filter((s) => (running.has(s.id) || state.syncsStarted.has(s.id)) && !isSyncing(s));
+    finished.forEach((s) => state.syncsStarted.delete(s.id));
+    const batch = state.syncBatch;
+    if (batch) {
+      now.forEach((s) => s.status === "error" && finished.includes(s) && batch.left.has(s.id) && (batch.failed += 1));
+      finished.forEach((s) => batch.left.delete(s.id));
+      batch.left.forEach((id) => now.some((s) => s.id === id) || batch.left.delete(id));
+      updateSyncAll();
+      // One summary at the end instead of a message for every Source.
+      return;
+    }
     await Promise.all(
       finished.map(async (s) => {
-        state.syncsStarted.delete(s.id);
         try {
           const detail = await apiRequest(`/api/sources/${s.id}`);
           const run = (detail.sync_runs || [])[0];
           if (!run) return;
           if (run.status === "error") {
-            showToast(`Sync of ${s.name} failed: ${run.error_message || s.last_error || "no reason recorded"}`, true, s.id);
+            showToast(`Sync of ${s.name} failed: ${plainMessage(run.error_message || s.last_error || "no reason recorded")}`, true, s.id);
           } else {
-            showToast(`Synced ${s.name}: ${describeRun(run)}`, false, s.id);
+            showToast(`Synced ${s.name}: ${emptySyncNote(s) || describeRun(run)}`, false, s.id);
           }
         } catch {
           // The Source was removed in the meantime.
@@ -646,7 +673,11 @@
       state.pollDelay = 0;
       return true;
     } catch (err) {
-      if (err.status !== 409) showToast(`${name}: ${err.message}`, true);
+      if (err.status !== 409) {
+        const batch = state.syncBatch;
+        if (batch?.left.delete(id)) batch.failed += 1;
+        showToast(`${name}: ${err.message}`, true, id);
+      }
       else if (!quietIfRunning) showToast(`${name} is already syncing`);
       return false;
     }
@@ -675,11 +706,35 @@
   }
 
   async function syncAllSources() {
+    if (state.syncBatch) return;
     state.syncQueue = state.sources.map((s) => s.id);
-    showToast(`Syncing ${formatNumber(state.syncQueue.length)} Sources`);
+    state.syncBatch = { left: new Set(state.syncQueue), total: state.syncQueue.length, failed: 0 };
     renderSourcesTable(state.sources);
-    el("btn-sync-all").disabled = true;
+    updateSyncAll();
     await startQueuedSyncs();
+    updateSyncAll();
+  }
+
+  // The button shows how far "Sync all" is; the end is announced once.
+  function updateSyncAll() {
+    const button = el("btn-sync-all");
+    const batch = state.syncBatch;
+    if (batch && !state.syncQueue.length && !state.syncsStarted.size && !state.sources.some(isSyncing)) {
+      state.syncBatch = null;
+      const ok = formatNumber(batch.total - batch.failed);
+      showToast(
+        batch.failed
+          ? `Synced ${ok} of ${formatNumber(batch.total)} Sources; ${formatNumber(batch.failed)} failed`
+          : `Synced all ${ok} Sources`,
+        batch.failed > 0
+      );
+    }
+    button.hidden = state.sources.length < 2;
+    // Not `disabled`: that would drop the keyboard focus.
+    button.setAttribute("aria-disabled", String(Boolean(state.syncBatch)));
+    button.textContent = state.syncBatch
+      ? `Synced ${formatNumber(batch.total - batch.left.size)} of ${formatNumber(batch.total)}`
+      : "Sync all";
   }
 
   // Hide the total line and drop any /api/totals response still in flight.
@@ -720,6 +775,14 @@
       0
     );
     const totalWords = sources.reduce((acc, s) => acc + Number(s.total_words || 0), 0);
+
+    const failing = sources.filter((s) => s.status === "error").length;
+    if (!sources.some(needsAttention)) state.onlyFailing = false;
+    const failingBtn = el("kpi-failing");
+    failingBtn.hidden = !failing && !state.onlyFailing;
+    failingBtn.setAttribute("aria-pressed", String(state.onlyFailing));
+    el("kpi-failing-count").textContent = formatNumber(failing);
+    el("kpi-failing-label").textContent = `${failing === 1 ? "Source" : "Sources"} failing${state.onlyFailing ? " (show all)" : ""}`;
 
     el("kpi-sources").textContent = formatNumber(sources.length);
     el("kpi-active-pages").textContent = formatNumber(activePages);
@@ -912,8 +975,8 @@
       : "";
     const errorHtml =
       s.status === "error" && s.last_error
-        ? `<p class="source-error"><strong>Last Sync failed:</strong> ${escapeHtml(s.last_error)}</p>`
-        : "";
+        ? `<p class="source-error"><strong>Last Sync failed:</strong> ${escapeHtml(plainMessage(s.last_error))}</p>`
+        : emptySyncNote(s) && `<p class="source-note">${emptySyncNote(s)}</p>`;
     const name = escapeHtml(s.name);
     const syncing = isSyncing(s);
     const queued = state.syncQueue.includes(s.id);
@@ -942,9 +1005,15 @@
 
   // Replaces only the rows that changed, and gives focus back to the same control, so a
   // poll during a Sync never throws a keyboard user out of the table.
-  function renderSourcesTable(sources) {
+  // Under "Sources failing" a Source stays listed while its new Sync runs.
+  function needsAttention(s) {
+    return s.status === "error" || isSyncing(s) || state.syncQueue.includes(s.id);
+  }
+
+  function renderSourcesTable(all) {
     const tbody = el("sources-tbody");
     if (!tbody) return;
+    const sources = state.onlyFailing ? all.filter(needsAttention) : all;
     const rows = sources.map((s) => ({ id: s.id, html: renderSourceRow(s) }));
     const known = state.sourceRows;
     const sameRows = known && known.length === rows.length && known.every((r, i) => r.id === rows[i].id);
@@ -1126,7 +1195,10 @@
   // The origin as the server wants it, or why it cannot be one.
   function checkOrigin(kind, raw) {
     if (kind === "local") {
-      return /^https?:\/\//i.test(raw) ? { error: "This is a web address. Choose Website above." } : { origin: raw };
+      if (/^https?:\/\//i.test(raw)) return { error: "This is a web address. Choose Website above." };
+      // Finder and shells copy a path with quotes.
+      const origin = raw.replace(/^(["'])(.*)\1$/, "$2");
+      return /^(\/|[a-z]:[\\/])/i.test(origin) ? { origin } : { error: "Enter the full path of the folder, starting with /." };
     }
     if (/^(\/|~|\.{1,2}\/|[a-z]:\\)/i.test(raw)) {
       return { error: "This is a folder path. Choose Local folder above." };
@@ -1251,6 +1323,7 @@
       if (Number.isFinite(maxDepthVal) && maxDepthVal > 0) {
         payload.max_depth = maxDepthVal;
       }
+      payload.render_js = el("add-render-js").value === "true";
     }
 
     const saveBtn = el("btn-save-add-source");
@@ -1313,6 +1386,7 @@
       const s = detail.source;
       state.editingSource = s;
       el("edit-source-name").textContent = s.name;
+      el("edit-origin").textContent = s.origin;
       el("edit-safety-level").value = s.safety_level;
       showSafetyHint("edit");
       el("edit-tags").value = (s.tags || []).join(", ");
@@ -1504,6 +1578,7 @@
       const sameList = state.browserFilter === filter;
       state.browserFilter = filter;
       state.browserPages = list.pages;
+      state.browserTruncated = list.truncated;
       countEl.textContent = formatPageCount(list);
       el("browser-announce").textContent = `${formatPageCount(list)} Pages found`;
       renderBrowserPageList(params);
@@ -1549,12 +1624,16 @@
         const badge = p.status === "active" ? "" : renderStatusBadge(p.status);
         const source = params.source ? "" : `<span class="page-item-source">${escapeHtml(p.source_name)}</span>`;
         return `<li><a class="page-item" data-page-id="${p.id}" href="${escapeHtml(browserHash({ ...params, page: p.id, at: "" }))}">
-          <span class="page-item-title">${title}</span>
+          <span class="page-item-title" dir="auto">${title}</span>
           <span class="page-item-uri" title="${escapeHtml(p.uri)}">${escapeHtml(p.uri)}</span>
           <span class="page-item-meta">${badge}${http}${source}<span>${formatNumber(p.word_count)} words</span></span>
         </a></li>`;
       })
-      .join("")}</ul>`;
+      .join("")}</ul>${
+      state.browserTruncated
+        ? `<p class="list-end">Showing the first ${formatNumber(state.browserPages.length)} Pages. Search or pick a Source to see the others.</p>`
+        : ""
+    }`;
   }
 
   // Marks the open Page in place: the list is not rebuilt, so focus and scroll stay.
@@ -1790,6 +1869,13 @@
       html = sections.map((sec, i) => renderSection(sec, page, i)).join("");
     }
     el("detail-body").innerHTML = html;
+    // Each block takes the reading direction of its own text. `dir="auto"` would not do for a
+    // quote or list: it skips the text of children that have a direction themselves.
+    el("detail-body").querySelectorAll("p, h3, h4, h5, h6, ul, ol, blockquote, table").forEach((block) => {
+      const letter = /\p{L}/u.exec(block.textContent)?.[0];
+      if (letter && /[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}]/u.test(letter)) block.dir = "rtl";
+      else if (block.parentElement.closest("[dir=rtl]")) block.dir = "ltr";
+    });
     renderOutline(page);
     markMatches(readBrowserParams().q);
   }
@@ -1831,12 +1917,13 @@
       const walker = document.createTreeWalker(el("detail-body"), NodeFilter.SHOW_TEXT, (node) =>
         node.parentElement.closest(added) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
       );
-      while (walker.nextNode() && state.matches.length < 1000) {
+      while (walker.nextNode() && state.matches.length < MAX_MATCHES) {
         for (const match of walker.currentNode.data.matchAll(pattern)) {
           const range = document.createRange();
           range.setStart(walker.currentNode, match.index);
           range.setEnd(walker.currentNode, match.index + match[0].length);
           state.matches.push(range);
+          if (state.matches.length === MAX_MATCHES) break;
         }
       }
     }
@@ -1845,8 +1932,14 @@
       CSS.highlights.set("search", new Highlight(...state.matches));
     }
     el("match-nav").hidden = !state.matches.length;
-    el("match-count").innerHTML = `${formatNumber(state.matches.length)}<span class="match-word"> ${state.matches.length === 1 ? "match" : "matches"}</span>`;
+    el("match-count").innerHTML = `${formatMatchTotal()}<span class="match-word"> ${state.matches.length === 1 ? "match" : "matches"}</span>`;
     updateReadingBar();
+  }
+
+  // Marking stops at a limit: a "+" then says that there are more.
+  function formatMatchTotal() {
+    const total = state.matches.length;
+    return `${formatNumber(total)}${total === MAX_MATCHES ? "+" : ""}`;
   }
 
   function stepMatch(step) {
@@ -1859,7 +1952,7 @@
     const box = range.startContainer.parentElement.closest(".md-code-pre, .md-table-wrap");
     if (box) box.scrollLeft += range.getBoundingClientRect().left - box.getBoundingClientRect().left - box.clientWidth / 3;
     window.scrollBy(0, range.getBoundingClientRect().top - window.innerHeight / 3);
-    el("match-count").textContent = `${formatNumber(state.matchIdx + 1)} of ${formatNumber(total)}`;
+    el("match-count").textContent = `${formatNumber(state.matchIdx + 1)} of ${formatMatchTotal()}`;
   }
 
   // Shown only when it has something to offer; on a phone the way back is always there.
@@ -1937,16 +2030,39 @@
 
   // View 3: Changes & Health
   async function loadChangesView() {
-    if (!state.sourcesLoaded) {
-      try {
-        await fetchSources();
-      } catch {
-        // The two lists below report a lost server.
-      }
+    try {
+      await fetchSources();
+      renderFailingSources();
+      schedulePoll();
+    } catch {
+      // The two lists below report a lost server.
     }
     const loaded = await Promise.all([loadRecentChanges(), loadHealthPages()]);
     restoreScroll();
     return loaded.every(Boolean);
+  }
+
+  // A Source whose Sync failed may have no Error Page at all, so it gets its own list.
+  function renderFailingSources() {
+    const box = el("failing-sources");
+    const failing = state.sources.filter((s) => s.status === "error");
+    box.hidden = !failing.length;
+    const focusedId = box.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+    const html = failing
+      .map((s) => {
+        const name = escapeHtml(s.name);
+        return `<li>
+          <div class="failing-text">
+            <a class="source-name" href="${browserHash({ source: s.id })}">${name}</a>
+            <span>${escapeHtml(plainMessage(s.last_error || "No reason recorded"))}</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="sync" data-id="${s.id}" aria-label="Sync ${name}">Sync</button>
+        </li>`;
+      })
+      .join("");
+    el("failing-count").textContent = formatNumber(failing.length);
+    el("failing-list").innerHTML = html;
+    if (focusedId) (box.querySelector(`[data-id="${focusedId}"]`) || el("btn-refresh-changes")).focus();
   }
 
   async function loadRecentChanges() {
@@ -1960,8 +2076,9 @@
       const res = await apiRequest("/api/query", {
         method: "POST",
         body: {
-          sql: "SELECT page_id, source_name, uri, title, changed_at, unified_diff FROM v_recent_changes LIMIT 50",
-          limit: 50,
+          // Without the diffs: they would fill the answer's size limit after a few large Pages.
+          sql: `SELECT page_id, source_name, uri, title, changed_at, (SELECT COUNT(*) FROM page_revisions) FROM v_recent_changes LIMIT ${MAX_CHANGES}`,
+          limit: MAX_CHANGES,
         },
       });
       const rows = (res && Array.isArray(res.rows) ? res.rows : []).map((r) => ({
@@ -1970,11 +2087,11 @@
         uri: r[2],
         title: r[3],
         changed_at: r[4],
-        unified_diff: r[5],
       }));
+      const total = rows.length ? Number(res.rows[0][5]) : 0;
 
       state.changesRows = rows;
-      countEl.textContent = String(rows.length);
+      countEl.textContent = formatNumber(total);
 
       if (!rows.length) {
         state.currentDiffText = "";
@@ -1994,18 +2111,19 @@
         ? state.selectedChangePageId
         : rows[0].page_id;
 
-      renderChangesTable();
+      renderChangesTable(total);
       const selected = rows.find((r) => r.page_id === state.selectedChangePageId);
-      if (selected) {
-        renderUnifiedDiff(selected);
-      }
-      return true;
+      return selected ? await showChange(selected) : true;
     } catch (err) {
       tbody.innerHTML = `<tr><td colspan="3" class="empty-cell">${errorBlock(err.message, "changes")}</td></tr>`;
     }
   }
 
-  function renderChangesTable() {
+  function renderChangesTable(total) {
+    const rest =
+      total > state.changesRows.length
+        ? `<tr><td colspan="3" class="list-end">Showing the latest ${formatNumber(state.changesRows.length)} of ${formatNumber(total)} changes. The SQL Explorer reaches the others.</td></tr>`
+        : "";
     el("changes-tbody").innerHTML = state.changesRows
       .map(
         (row) => `<tr class="clickable" data-change-page-id="${row.page_id}">
@@ -2017,7 +2135,7 @@
           <td class="nowrap" data-label="Changed">${renderTimeCellContent(row.changed_at)}</td>
         </tr>`
       )
-      .join("");
+      .join("") + rest;
     markSelectedChange();
   }
 
@@ -2027,6 +2145,25 @@
       row.classList.toggle("row-selected", selected);
       row.querySelector(".change-select").setAttribute("aria-pressed", String(selected));
     });
+  }
+
+  async function showChange(change) {
+    const seq = ++state.changeSeq;
+    const viewer = el("diff-viewer");
+    viewer.setAttribute("aria-busy", "true");
+    try {
+      const diff = await apiRequest(`/api/pages/${change.page_id}/diff`);
+      if (seq !== state.changeSeq) return true;
+      renderUnifiedDiff({ ...change, unified_diff: diff.unified_diff });
+      return true;
+    } catch (err) {
+      if (seq !== state.changeSeq) return true;
+      renderUnifiedDiff({ ...change, unified_diff: "" });
+      viewer.innerHTML = errorBlock(err.message, "changes");
+      return false;
+    } finally {
+      if (seq === state.changeSeq) viewer.removeAttribute("aria-busy");
+    }
   }
 
   function renderUnifiedDiff(change) {
@@ -2040,17 +2177,20 @@
     diffMeta.textContent = metaLabel;
     diffMeta.title = metaLabel;
 
-    const raw = String(change.unified_diff || "");
-    state.currentDiffText = raw;
+    const stored = String(change.unified_diff || "");
+    const raw = stored.replace(/\n\.\.\. \[truncated at 64 KB\]$/, "");
+    const cutNote =
+      raw === stored ? "" : '<p class="alert alert-warn diff-cut">This change is larger than 64 KB. Only its first part is stored.</p>';
+    state.currentDiffText = stored;
     if (copyBtn) copyBtn.disabled = !raw.trim();
 
     if (!raw.trim()) {
-      diffViewer.innerHTML = '<div class="empty-state">Empty diff payload.</div>';
+      diffViewer.innerHTML = '<div class="empty-state">No difference is stored for this change.</div>';
       return;
     }
 
     const lines = raw.split("\n");
-    diffViewer.innerHTML = lines
+    diffViewer.innerHTML = cutNote + lines
       .map((line, idx) => {
         let cls = "diff-line";
         if (line.startsWith("+++") || line.startsWith("---")) {
@@ -2403,6 +2543,20 @@
   function initEvents() {
     el("btn-refresh-sources").addEventListener("click", (e) => void refreshWithFeedback(e.currentTarget, loadSourcesView));
     el("btn-sync-all").addEventListener("click", () => void syncAllSources());
+    el("kpi-failing").addEventListener("click", () => {
+      state.onlyFailing = !state.onlyFailing;
+      renderSourcesKpis(state.sources);
+      renderSourcesTable(state.sources);
+      if (focusIsLost()) el("btn-refresh-sources").focus();
+    });
+    el("failing-sources").addEventListener("click", async (event) => {
+      const btn = event.target.closest("button[data-action='sync']");
+      if (!btn) return;
+      const id = Number(btn.dataset.id);
+      const { name } = state.sources.find((s) => s.id === id);
+      if (await startSync(id, name)) showToast(`Sync of ${name} started`, false, id);
+      await pollSources();
+    });
     el("btn-open-add-source").addEventListener("click", openAddSourceModal);
     el("btn-first-run-add").addEventListener("click", openAddSourceModal);
     document.addEventListener("click", (event) => {
@@ -2582,20 +2736,26 @@
     });
 
     // Changes & Health events
-    function selectChangeRow(row) {
+    async function selectChangeRow(row) {
       if (!row) return;
       const pageId = Number(row.getAttribute("data-change-page-id"));
       const found = state.changesRows.find((r) => r.page_id === pageId);
       if (found) {
         state.selectedChangePageId = found.page_id;
         markSelectedChange();
-        renderUnifiedDiff(found);
+        await showChange(found);
+        // Stacked under the list, the difference would open out of sight.
+        const panel = el("diff-viewer").closest(".panel");
+        const list = el("changes-tbody").closest(".panel");
+        if (panel.offsetTop > list.offsetTop && panel.getBoundingClientRect().top > window.innerHeight / 2) {
+          panel.scrollIntoView({ block: "start" });
+        }
       }
     }
 
     el("btn-refresh-changes").addEventListener("click", (e) => void refreshWithFeedback(e.currentTarget, loadChangesView));
     el("changes-tbody").addEventListener("click", (event) => {
-      selectChangeRow(event.target.closest("tr[data-change-page-id]"));
+      void selectChangeRow(event.target.closest("tr[data-change-page-id]"));
     });
     const diffWrapBtn = el("btn-toggle-diff-wrap");
     if (diffWrapBtn) {

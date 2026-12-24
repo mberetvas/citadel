@@ -119,19 +119,20 @@
         <div class="kpi-grid" id="sources-kpis">
           <span class="kpi-card"><strong class="kpi-value" id="kpi-sources">&ndash;</strong><span class="kpi-label">Sources</span></span>
           <span class="kpi-card"><strong class="kpi-value" id="kpi-active-pages">&ndash;</strong><span class="kpi-label">active Pages</span></span>
+          <button type="button" class="kpi-card kpi-failing" id="kpi-failing" aria-pressed="false" hidden><strong class="kpi-value" id="kpi-failing-count">0</strong><span class="kpi-label" id="kpi-failing-label">Sources failing</span></button>
           <a class="kpi-card" id="kpi-problem-card" href="#changes"><strong class="kpi-value" id="kpi-problem-pages">&ndash;</strong><span class="kpi-label">Stale or Error Pages</span></a>
           <span class="kpi-card"><strong class="kpi-value" id="kpi-total-words">&ndash;</strong><span class="kpi-label">words</span></span>
         </div>
 
         <div id="sources-first-run" class="panel first-run" hidden>
           <h2>Add your first Source</h2>
-          <p>Citadel stores documentation on this computer, keeps it up to date, and lets you and your AI agents search it.</p>
+          <p>Citadel stores documentation on this computer and lets you and your AI agents search it.</p>
           <ul class="first-run-kinds">
             <li><strong>A website:</strong> give a documentation URL and Citadel stores its pages.</li>
             <li><strong>A local folder:</strong> give the path of a folder with Markdown files.</li>
           </ul>
           <button type="button" id="btn-first-run-add" class="btn btn-primary">Add Source</button>
-          <p class="first-run-next">Then run <code>citadel setup</code> in a terminal to connect Claude Code, Antigravity or Codex.</p>
+          <p class="first-run-next">Then, in a terminal, run <code>citadel setup</code> to connect Claude Code, Antigravity or Codex, and <code>citadel daemon install</code> to keep Sources up to date in the background.</p>
         </div>
 
         <div class="panel" id="sources-panel">
@@ -235,6 +236,14 @@
               <span>Refresh</span>
             </button>
           </div>
+        </div>
+
+        <div class="panel failing-panel" id="failing-sources" hidden>
+          <div class="panel-header">
+            <h2 class="panel-title">Failing Sources</h2>
+            <span id="failing-count" class="count-pill">0</span>
+          </div>
+          <ul id="failing-list" class="failing-list"></ul>
         </div>
 
         <div class="changes-grid">
@@ -449,6 +458,7 @@
             <input type="number" id="add-interval-secs" class="input" min="1" step="1" disabled>
           </label>
         </div>
+        <p class="field-hint sync-hint">Automatic Syncs need the background service: <code>citadel daemon install</code> or <code>citadel serve</code>.</p>
 
         <details class="advanced" id="add-advanced">
           <summary>Limits and safety</summary>
@@ -460,6 +470,13 @@
           <label class="form-field" for="add-max-depth">
             <span class="field-label">Link depth</span>
             <input type="number" id="add-max-depth" class="input" required min="1" max="20" value="5">
+          </label>
+          <label class="form-field" for="add-render-js">
+            <span class="field-label">Render JavaScript</span>
+            <select id="add-render-js" class="input select-input">
+              <option value="false">Off</option>
+              <option value="true">On</option>
+            </select>
           </label>
           </div>
         <label class="form-field" for="add-safety-level">
@@ -501,6 +518,12 @@
       </div>
 
       <div class="modal-body">
+        <div class="form-field">
+          <span class="field-label">Address</span>
+          <span class="edit-origin" id="edit-origin"></span>
+          <span class="field-hint">To change the address, remove this Source and add it again.</span>
+        </div>
+
         <label class="form-field" for="edit-safety-level">
           <span class="field-label">Safety level</span>
           <select id="edit-safety-level" class="input select-input" autofocus>
@@ -534,6 +557,7 @@
             <input type="number" id="edit-interval-secs" class="input" min="1" step="1" disabled>
           </label>
         </div>
+        <p class="field-hint sync-hint">Automatic Syncs need the background service: <code>citadel daemon install</code> or <code>citadel serve</code>.</p>
 
         <div class="form-row edit-web-only">
           <label class="form-field" for="edit-max-pages">
