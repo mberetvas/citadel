@@ -888,7 +888,7 @@ The `Makefile` drives Docker by default (`RUNTIME ?= docker`); Apple's macOS OCI
   - `test` (Ubuntu): `cargo test --locked`, after lifting the AppArmor user-namespace limit for Chrome's sandbox.
   - `test-lite` (Ubuntu): `cargo test --locked --no-default-features`.
   - `test-macos` (`macos-latest`): both clippy runs and `cargo test --locked`. It covers the `target_os = "macos"` code; macOS runners queue longest, so this job does only that.
-- `changes` runs first. A PR whose files all match `Docs/`, `CONTEXT.md`, `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` skips the Rust jobs; README.md, the Dockerfile, the Makefile, `src/skill/SKILL.md` and the workflows are read by tests or compiled in, so they never skip. A push to `main` always runs every job.
+- `changes` runs first. A PR whose files are all prose (`CONTEXT.md`, `REVIEW.md`, `AGENTS.md`, `CLAUDE.md` and the files and folders of `Docs/` that `DOCS_ONLY` names) skips the Rust jobs; README.md, this file, the Dockerfile, the Makefile, `src/skill/SKILL.md` and the workflows are read by tests or compiled in, so they never skip. A push to `main` always runs every job.
 - `ci-ok` needs every job, always runs, and fails when one failed or was cancelled. It is the only required status check on `main`: a skipped required check would count as passed, and the job layout can change without touching the ruleset.
 - Caches (`Swatinem/rust-cache`) are saved only on `main`; PRs restore from it. `CARGO_PROFILE_DEV_DEBUG=line-tables-only` keeps `target/` small while panics keep file:line.
 

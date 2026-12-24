@@ -1,5 +1,7 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use regex::Regex;
 
 fn read_repo_file(rel: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
@@ -66,8 +68,26 @@ fn ci_workflow_keeps_the_cache_small() {
     );
 }
 
-/// A PR that only touches prose skips the Rust jobs. The list stays narrow: README.md, the
-/// Dockerfile, the Makefile, src/skill/SKILL.md and the workflows are read by tests or compiled in.
+/// The `.rs` files below `dir`, tests included.
+fn rust_files(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| entry.expect("entry").path())
+        .flat_map(|path| {
+            if path.is_dir() {
+                rust_files(&path)
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                vec![path]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
+/// A PR that only touches prose skips the Rust jobs. The list names the prose, so a new file
+/// under `Docs/` runs them until it is added. README.md, Docs/SPEC.md, the Dockerfile, the
+/// Makefile, src/skill/SKILL.md and the workflows are read by tests or compiled in.
 #[test]
 fn ci_workflow_skips_rust_jobs_only_for_prose_only_prs() {
     let ci = read_repo_file(".github/workflows/ci.yml");
@@ -75,14 +95,59 @@ fn ci_workflow_skips_rust_jobs_only_for_prose_only_prs() {
         .lines()
         .find_map(|l| l.split_once("DOCS_ONLY: ").map(|(_, p)| p.trim()))
         .expect("ci.yml must define the DOCS_ONLY path pattern");
-    assert_eq!(
-        pattern,
-        r"'^(Docs/|CONTEXT\.md$|REVIEW\.md$|AGENTS\.md$|CLAUDE\.md$)'"
-    );
+    let prose = Regex::new(pattern.trim_matches('\'')).expect("DOCS_ONLY pattern");
+
+    for path in [
+        "Docs/PRD.md",
+        "Docs/adr/0001-database-sync-claim.md",
+        "Docs/assets/logo/README.md",
+        "AGENTS.md",
+        "CONTEXT.md",
+    ] {
+        assert!(prose.is_match(path), "{path} is prose");
+    }
+    for path in [
+        "Docs/SPEC.md",
+        "Docs/a-new-file.md",
+        "README.md",
+        "Dockerfile",
+        "Makefile",
+        "src/skill/SKILL.md",
+        "src/skill/AGENTS.md",
+        ".github/workflows/ci.yml",
+    ] {
+        assert!(!prose.is_match(path), "{path} must run the Rust jobs");
+    }
     assert!(
         !ci.contains("paths-ignore"),
         "paths-ignore leaves required checks pending forever"
     );
+
+    // No file the code or a test embeds counts as prose.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .expect("repo root");
+    let embed = Regex::new(r#"include_(?:str|bytes)!\("([^"]+)"\)"#).expect("embed pattern");
+    let mut embedded = 0;
+    for file in ["src", "tests"]
+        .iter()
+        .flat_map(|dir| rust_files(&root.join(dir)))
+    {
+        let code = fs::read_to_string(&file).expect("read source");
+        for found in embed.captures_iter(&code) {
+            let path = file.parent().expect("parent").join(&found[1]);
+            let path = path.canonicalize().expect("embedded file");
+            let path = path.strip_prefix(&root).expect("a file of the repo");
+            let path = path.to_string_lossy().replace('\\', "/");
+            assert!(
+                !prose.is_match(&path),
+                "{path} is embedded in {}",
+                file.display()
+            );
+            embedded += 1;
+        }
+    }
+    assert!(embedded > 0, "no embedded file found");
 }
 
 #[test]
