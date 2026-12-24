@@ -74,6 +74,7 @@
     sqlSeq: 0,
     addSeq: 0,
     returnToHealthPage: null,
+    returnToChange: false,
     pendingDeleteSource: null,
     browserPages: [],
     browserTruncated: false,
@@ -536,6 +537,8 @@
     state.sourcesLoaded = true;
     const failing = state.sources.filter((s) => s.status === "error" || (isSyncing(s) && state.failingIds.has(s.id)));
     state.failingIds = new Set(failing.map((s) => s.id));
+    // Nothing fails any more: neither should the last summary say so.
+    if (!failing.length) document.querySelector('.toast-error[data-about="batch"]')?.remove();
     populateBrowserSourceSelect();
   }
 
@@ -758,7 +761,8 @@
   function updateSyncAll() {
     const button = el("btn-sync-all");
     const batch = state.syncBatch;
-    if (batch && !state.syncQueue.length && !state.syncsStarted.size && !state.sources.some(isSyncing)) {
+    const nothingRuns = !state.syncQueue.length && !state.syncsStarted.size && !state.sources.some(isSyncing);
+    if (batch && (!batch.left.size || nothingRuns)) {
       state.syncBatch = null;
       const ok = formatNumber(batch.total - batch.failed);
       showToast(
@@ -773,8 +777,10 @@
     // Not `disabled`: that would drop the keyboard focus.
     button.setAttribute("aria-disabled", String(Boolean(state.syncBatch)));
     button.textContent = state.syncBatch
-      ? `${formatNumber(batch.total - batch.left.size)} of ${formatNumber(batch.total)} done`
+      ? `${formatNumber(batch.total - batch.left.size)} of ${formatNumber(batch.total)}`
       : "Sync all";
+    if (state.syncBatch) button.setAttribute("aria-label", `Sync all: ${button.textContent} done`);
+    else button.removeAttribute("aria-label");
   }
 
   // Hide the total line and drop any /api/totals response still in flight.
@@ -827,6 +833,7 @@
     if (hadFocus && !failing) el("btn-refresh-sources").focus();
 
     el("kpi-sources").textContent = formatNumber(sources.length);
+    el("kpi-sources-label").textContent = sources.length === 1 ? "Source" : "Sources";
     el("kpi-active-pages").textContent = formatNumber(activePages);
     el("kpi-problem-pages").textContent = formatNumber(problemPages);
     el("kpi-total-words").textContent = formatNumber(totalWords);
@@ -1128,9 +1135,11 @@
     if (confirmBtn) confirmBtn.disabled = true;
     try {
       const removed = await apiRequest(`/api/sources/${target.id}`, { method: "DELETE" });
-      const index = state.sources.findIndex((s) => s.id === target.id);
+      const index = (state.sourceRows || []).findIndex((r) => r.id === target.id);
       closeConfirmDeleteModal();
-      showToast(`Removed ${removed.name} and its ${formatNumber(removed.pages_deleted)} Pages`);
+      const pages = Number(removed.pages_deleted);
+      const what = pages ? ` and its ${pages === 1 ? "Page" : `${formatNumber(pages)} Pages`}` : "";
+      showToast(`Removed ${removed.name}${what}`);
       await loadSourcesView();
       focusSourceAt(index);
     } catch (err) {
@@ -1379,6 +1388,8 @@
       });
       if (seq === state.addSeq) closeAddSourceModal();
       const { id, name: createdName } = created.source;
+      // The new Source must show, also when only the failing ones were listed.
+      state.onlyFailing = false;
       const started = syncNow && (await startSync(id, createdName));
       showToast(started ? `Added ${createdName}; its first Sync is running` : `Added ${createdName}`, false, id);
       await loadSourcesView();
@@ -1951,7 +1962,7 @@
     const heading = findHeading(slug);
     if (!heading) return;
     heading.tabIndex = -1;
-    heading.scrollIntoView();
+    (heading.closest(".section-head") || heading).scrollIntoView();
     heading.focus({ preventScroll: true });
   }
 
@@ -1984,7 +1995,7 @@
       CSS.highlights.set("search", new Highlight(...state.matches));
     }
     el("match-nav").hidden = !state.matches.length;
-    el("match-count").innerHTML = `${formatMatchTotal()}<span class="match-word"> ${state.matches.length === 1 ? "match" : "matches"}</span>`;
+    el("match-count").innerHTML = `<span class="match-zero">0/</span>${formatMatchTotal()}<span class="match-word"> ${state.matches.length === 1 ? "match" : "matches"}</span>`;
     updateReadingBar();
   }
 
@@ -1996,8 +2007,18 @@
 
   function stepMatch(step) {
     const total = state.matches.length;
-    // Before the first step there is no current match: Previous then starts at the last one.
-    state.matchIdx = state.matchIdx < 0 && step < 0 ? total - 1 : (state.matchIdx + step + total) % total;
+    const top = el("reading-bar").getBoundingClientRect().bottom;
+    const place = (range) => range.getBoundingClientRect().top;
+    const current = state.matches[state.matchIdx];
+    // Go on from the current match while it is in view, else from where the reader is.
+    if (current && place(current) >= top && place(current) < window.innerHeight) {
+      state.matchIdx = (state.matchIdx + step + total) % total;
+    } else if (step > 0) {
+      state.matchIdx = Math.max(0, state.matches.findIndex((range) => place(range) >= top));
+    } else {
+      const above = state.matches.findLastIndex((range) => place(range) < top);
+      state.matchIdx = above < 0 ? total - 1 : above;
+    }
     const range = state.matches[state.matchIdx];
     if (window.CSS?.highlights && window.Highlight) CSS.highlights.set("search-current", new Highlight(range));
     // Code and tables scroll sideways on their own.
@@ -2092,6 +2113,10 @@
       // The two lists below report a lost server.
     }
     const loaded = await Promise.all([loadRecentChanges(), loadHealthPages()]);
+    if (state.returnToChange && focusIsLost()) {
+      el("changes-tbody").querySelector(".row-selected .change-select")?.focus();
+    }
+    state.returnToChange = false;
     restoreScroll();
     return loaded.every(Boolean);
   }
@@ -2350,7 +2375,7 @@
       .map((p) => {
         const status = p.status || "stale";
         const httpStatus =
-          p.http_status === null || p.http_status === undefined ? "—" : String(p.http_status);
+          p.http_status === null || p.http_status === undefined ? "–" : String(p.http_status);
         const errMsg = p.error_message
           ? escapeHtml(p.error_message)
           : '<span class="null-val">–</span>';
@@ -2821,6 +2846,9 @@
       }
     }
 
+    el("diff-open-page").addEventListener("click", () => {
+      state.returnToChange = true;
+    });
     el("btn-refresh-changes").addEventListener("click", (e) => void refreshWithFeedback(e.currentTarget, loadChangesView));
     el("changes-tbody").addEventListener("click", (event) => {
       void selectChangeRow(event.target.closest("tr[data-change-page-id]"));
