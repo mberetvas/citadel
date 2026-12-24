@@ -14,19 +14,19 @@
 
   const SQL_PRESETS = [
     {
-      label: "v_sources overview",
+      label: "Sources overview",
       sql: "SELECT id, name, kind, status, active_pages, stale_pages, error_pages, total_words, last_synced_at\nFROM v_sources\nORDER BY name",
     },
     {
-      label: "FTS5 search sections",
+      label: "Search sections",
       sql: "SELECT s.name AS source, p.uri, sec.heading_path, snippet(sections_fts, 1, '[', ']', '...', 18) AS excerpt\nFROM sections_fts\nJOIN sections sec ON sec.id = sections_fts.rowid\nJOIN pages p ON p.id = sec.page_id\nJOIN sources s ON s.id = p.source_id\nWHERE sections_fts MATCH 'vault OR doc OR guide'\nLIMIT 25",
     },
     {
-      label: "Recent diffs",
+      label: "Recent changes",
       sql: "SELECT page_id, source_name, uri, title, changed_at\nFROM v_recent_changes\nLIMIT 25",
     },
     {
-      label: "Stale & error pages",
+      label: "Stale and Error Pages",
       sql: "SELECT s.name AS source, p.uri, p.status, p.http_status, p.error_message, p.last_checked_at\nFROM pages p\nJOIN sources s ON s.id = p.source_id\nWHERE p.status IN ('stale', 'error')\nORDER BY p.last_checked_at DESC\nLIMIT 50",
     },
     {
@@ -167,11 +167,16 @@
   }
 
   // Success messages fade; an error stays until it is dismissed.
-  function showToast(message, isError = false) {
+  function showToast(message, isError = false, about = null) {
     const region = el(isError ? "toast-region-errors" : "toast-region");
     if (!region) return;
     const node = document.createElement("div");
     node.className = isError ? "toast toast-error" : "toast";
+    // News about a Source replaces what was said about it before.
+    if (about !== null) {
+      document.querySelectorAll(`.toast[data-about="${about}"]`).forEach((old) => old.remove());
+      node.dataset.about = String(about);
+    }
     const text = document.createElement("span");
     text.textContent = message;
     const close = document.createElement("button");
@@ -619,9 +624,9 @@
           const run = (detail.sync_runs || [])[0];
           if (!run) return;
           if (run.status === "error") {
-            showToast(`Sync of ${s.name} failed: ${run.error_message || s.last_error || "no reason recorded"}`, true);
+            showToast(`Sync of ${s.name} failed: ${run.error_message || s.last_error || "no reason recorded"}`, true, s.id);
           } else {
-            showToast(`Synced ${s.name}: ${describeRun(run)}`);
+            showToast(`Synced ${s.name}: ${describeRun(run)}`, false, s.id);
           }
         } catch {
           // The Source was removed in the meantime.
@@ -1049,7 +1054,7 @@
     if (action === "sync") {
       if (btn.getAttribute("aria-disabled") === "true") return;
       const name = btn.getAttribute("data-name") || String(id);
-      if (await startSync(id, name)) showToast(`Sync of ${name} started`);
+      if (await startSync(id, name)) showToast(`Sync of ${name} started`, false, id);
       await loadSourcesView();
       return;
     }
@@ -1131,6 +1136,18 @@
     return valid ? { origin } : { error: "Enter a full web address, such as https://docs.example.com/guide." };
   }
 
+  const SAFETY_HINTS = {
+    none: "Stores Pages as they were fetched.",
+    low: "Removes covert characters, comments and dangerous links.",
+    medium: "Also removes hidden and raw HTML, and external images.",
+    high: "Strictest; also cuts Pages at 256 KiB.",
+  };
+
+  function showSafetyHint(prefix) {
+    const level = el(`${prefix}-safety-level`).value || (state.addSourceKind === "local" ? "low" : "medium");
+    el(`${prefix}-safety-hint`).textContent = SAFETY_HINTS[level];
+  }
+
   function showAddError(message, onOrigin) {
     const box = el("add-source-error");
     box.textContent = message || "";
@@ -1152,6 +1169,8 @@
       b.classList.toggle("active", active);
       b.setAttribute("aria-pressed", String(active));
     });
+    el("add-safety-default").textContent = `Default (${state.addSourceKind === "local" ? "Low" : "Medium"})`;
+    showSafetyHint("add");
     const label = el("add-origin-label");
     const input = el("add-origin");
     if (state.addSourceKind === "local") {
@@ -1246,7 +1265,7 @@
       if (seq === state.addSeq) closeAddSourceModal();
       const { id, name: createdName } = created.source;
       const started = syncNow && (await startSync(id, createdName));
-      showToast(started ? `Added ${createdName}; its first Sync is running` : `Added ${createdName}`);
+      showToast(started ? `Added ${createdName}; its first Sync is running` : `Added ${createdName}`, false, id);
       await loadSourcesView();
       // The first Source replaces the first-run panel, and with it the button that had focus.
       if (focusIsLost()) {
@@ -1293,6 +1312,7 @@
       state.editingSource = s;
       el("edit-source-name").textContent = s.name;
       el("edit-safety-level").value = s.safety_level;
+      showSafetyHint("edit");
       el("edit-tags").value = (s.tags || []).join(", ");
       setIntervalField("edit", s.refresh_interval_secs);
       el("edit-max-pages").value = String(s.max_pages);
@@ -1374,7 +1394,7 @@
       closeEditSourceModal();
       if (result && result.status === "syncing") {
         state.syncsStarted.add(s.id);
-        showToast(`Saved ${s.name}; Sync started`);
+        showToast(`Saved ${s.name}; Sync started`, false, s.id);
       } else if (result && result.notice) {
         showToast(result.notice);
       } else if (result && result.replayed_pages > 0) {
@@ -1398,7 +1418,7 @@
     const select = el("browser-source-select");
     if (!select) return;
     const previous = select.value;
-    const options = ['<option value="">All sources</option>'].concat(
+    const options = ['<option value="">All Sources</option>'].concat(
       state.sources.map(
         (s) =>
           `<option value="${s.id}">${escapeHtml(s.name)} (${escapeHtml(s.kind)})</option>`
@@ -1487,7 +1507,7 @@
       countEl.textContent = "–";
       listEl.innerHTML = errorBlock(err.message, "browser");
       state.currentPageDetail = null;
-      el("browser-detail").innerHTML = "";
+      el("browser-detail").innerHTML = '<div class="empty-state">Pick a Page to read it here.</div>';
       return false;
     } finally {
       if (seq === state.browserSearchSeq) listEl.removeAttribute("aria-busy");
@@ -1535,6 +1555,15 @@
       item.classList.toggle("selected", selected);
       if (selected) item.setAttribute("aria-current", "true");
       else item.removeAttribute("aria-current");
+    });
+    const items = el("browser-page-list");
+    setPageTabStop(items.querySelector(".selected") || items.querySelector(".page-item"));
+  }
+
+  // One Tab stop for the whole list, so the Page is one Tab away; the arrow keys move inside it.
+  function setPageTabStop(item) {
+    el("browser-page-list").querySelectorAll(".page-item").forEach((other) => {
+      other.tabIndex = other === item ? 0 : -1;
     });
   }
 
@@ -1588,7 +1617,7 @@
       if (seq !== state.detailSeq) return;
       state.currentPageDetail = null;
       const gone = err.status === 404;
-      detailEl.innerHTML = `${backToListLink()}${
+      detailEl.innerHTML = `<div class="reading-bar is-empty">${backToListLink()}</div>${
         gone
           ? '<div class="empty-state"><p>This Page is no longer in the vault. Its Source may have been removed or synced since.</p></div>'
           : errorBlock(err.message, "browser")
@@ -1630,7 +1659,7 @@
   }
 
   function backToListLink() {
-    return `<a class="back-to-list btn btn-ghost btn-sm" href="${escapeHtml(browserHash({ ...readBrowserParams(), page: null }))}"><span aria-hidden="true">‹</span> All results</a>`;
+    return `<a class="back-to-list btn btn-ghost btn-sm" href="${escapeHtml(browserHash({ ...readBrowserParams(), page: null }))}"><span aria-hidden="true">‹</span> Results</a>`;
   }
 
   // An Error page is one whose `pages.status` is "error", the same rule as the
@@ -1674,10 +1703,12 @@
     // The first section mostly repeats the Page title, which is right above it.
     const repeated = index === 0 && title === page.title ? " sr-only" : "";
     const parentHtml = parents ? `<span class="section-path">${escapeHtml(parents)}</span>` : "";
-    return `<section class="doc-section">
+    const level = Math.min(6, Math.max(1, Number(sec.level) || 1));
+    const group = body.trim() ? "" : " doc-section-group";
+    return `<section class="doc-section${group}">
         <header class="section-head${repeated}">
           ${parentHtml}
-          <h3 class="section-title" data-md-slug="${escapeHtml(slugify(title))}">${escapeHtml(title)}</h3>
+          <h3 class="section-title section-title-${level}" data-level="${level}" data-md-slug="${escapeHtml(slugify(title))}">${escapeHtml(title)}</h3>
           ${words ? `<span class="section-words">${formatNumber(words)} words</span>` : ""}
         </header>
         ${body.trim() ? renderSectionBody(body, page) : ""}
@@ -1696,12 +1727,19 @@
 
   function renderPageDetail(page) {
     const detailEl = el("browser-detail");
-    const sections = Array.isArray(page.sections) ? page.sections : [];
     const isWeb = /^https?:\/\//i.test(page.uri);
     const uri = escapeHtml(page.uri);
 
     detailEl.innerHTML = `
-      ${backToListLink()}
+      <div class="reading-bar" id="reading-bar">
+        ${backToListLink()}
+        <details class="outline" id="page-outline" hidden></details>
+        <div class="match-nav" id="match-nav" role="group" aria-label="Search matches" hidden>
+          <span id="match-count" role="status"></span>
+          <button type="button" class="btn btn-secondary btn-xs" data-match-step="-1" aria-label="Previous match" title="Previous match">↑</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-match-step="1" aria-label="Next match" title="Next match">↓</button>
+        </div>
+      </div>
       <div class="detail-header">
         <h2 class="detail-title" tabindex="-1">${escapeHtml(page.title || page.uri)}</h2>
         <div class="source-origin">${isWeb ? `<a href="${uri}" target="_blank" rel="noopener noreferrer">${uri}</a>` : uri}</div>
@@ -1711,14 +1749,13 @@
           <span>${formatNumber(page.word_count)} words</span>
           <span title="${escapeHtml(formatTimestamp(page.last_changed_at))}">Changed ${escapeHtml(formatRelativeTime(page.last_changed_at))}</span>
           <span title="${escapeHtml(formatTimestamp(page.last_checked_at))}">Checked ${escapeHtml(formatRelativeTime(page.last_checked_at))}</span>
+          <div class="safety-panel" id="page-safety-panel" hidden></div>
         </div>
         ${renderPageStatusBanner(page)}
-        <div class="safety-panel" id="page-safety-panel" hidden></div>
         <div class="detail-controls">
           ${renderToggle("Text format", "data-render-format", state.renderFormat, [["rendered", "Rendered"], ["raw", "Markdown"]])}
-          ${renderToggle("Page layout", "data-detail-mode", state.detailMode, [["sections", `Sections (${sections.length})`], ["full", "Full Page"]])}
+          ${renderToggle("Page layout", "data-detail-mode", state.detailMode, [["sections", "Sections"], ["full", "Full Page"]])}
           <button type="button" class="btn btn-ghost btn-sm" data-action="copy-page-md">Copy Markdown</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-action="next-match" id="btn-next-match" hidden></button>
         </div>
         <details class="outline" id="page-outline" hidden></details>
       </div>
@@ -1775,8 +1812,12 @@
     state.matches = [];
     state.matchIdx = -1;
     if (stems.length) {
-      const pattern = new RegExp(`(?<![\\p{L}\\p{N}])(?:${stems.join("|")})`, "giu");
-      const walker = document.createTreeWalker(el("detail-body"), NodeFilter.SHOW_TEXT);
+      const pattern = new RegExp(`(?<![\\p{L}\\p{N}])(?:${stems.join("|")})[\\p{L}\\p{N}_]*`, "giu");
+      // Only the Page's own text: not the paths, counts and labels added around it.
+      const added = ".sr-only, .section-path, .section-words, .md-code-header";
+      const walker = document.createTreeWalker(el("detail-body"), NodeFilter.SHOW_TEXT, (node) =>
+        node.parentElement.closest(added) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+      );
       while (walker.nextNode() && state.matches.length < 1000) {
         for (const match of walker.currentNode.data.matchAll(pattern)) {
           const range = document.createRange();
@@ -1790,18 +1831,27 @@
       CSS.highlights.delete("search-current");
       CSS.highlights.set("search", new Highlight(...state.matches));
     }
-    const button = el("btn-next-match");
-    button.hidden = !state.matches.length;
-    button.textContent = `${formatNumber(state.matches.length)} ${state.matches.length === 1 ? "match" : "matches"}: go to first`;
+    el("match-nav").hidden = !state.matches.length;
+    el("match-count").innerHTML = `${formatNumber(state.matches.length)}<span class="match-word"> ${state.matches.length === 1 ? "match" : "matches"}</span>`;
+    updateReadingBar();
   }
 
-  function showNextMatch() {
-    state.matchIdx = (state.matchIdx + 1) % state.matches.length;
+  function stepMatch(step) {
+    const total = state.matches.length;
+    // Before the first step there is no current match: Previous then starts at the last one.
+    state.matchIdx = state.matchIdx < 0 && step < 0 ? total - 1 : (state.matchIdx + step + total) % total;
     const range = state.matches[state.matchIdx];
     if (window.CSS?.highlights && window.Highlight) CSS.highlights.set("search-current", new Highlight(range));
-    range.startContainer.parentElement.closest("details:not([open])")?.setAttribute("open", "");
+    // Code and tables scroll sideways on their own.
+    const box = range.startContainer.parentElement.closest(".md-code-pre, .md-table-wrap");
+    if (box) box.scrollLeft += range.getBoundingClientRect().left - box.getBoundingClientRect().left - box.clientWidth / 3;
     window.scrollBy(0, range.getBoundingClientRect().top - window.innerHeight / 3);
-    el("btn-next-match").textContent = `Match ${formatNumber(state.matchIdx + 1)} of ${formatNumber(state.matches.length)}: go to next`;
+    el("match-count").textContent = `${formatNumber(state.matchIdx + 1)} of ${formatNumber(total)}`;
+  }
+
+  // Shown only when it has something to offer; on a phone the way back is always there.
+  function updateReadingBar() {
+    el("reading-bar").classList.toggle("is-empty", el("page-outline").hidden && el("match-nav").hidden);
   }
 
   // What the Page contains, for one that is long enough to get lost in.
@@ -1810,16 +1860,19 @@
     const outline = el("page-outline");
     outline.hidden = headings.length < 4;
     if (outline.hidden) return;
+    const levels = headings.map((h) => Number(h.dataset.level));
+    const top = Math.min(...levels);
     const seen = new Map();
-    const items = headings.map((heading) => {
+    const items = headings.map((heading, i) => {
       const base = heading.dataset.mdSlug;
       const count = seen.get(base) || 0;
       seen.set(base, count + 1);
       const at = count ? `${base}-${count}` : base;
       const href = escapeHtml(browserHash({ ...readBrowserParams(), page: page.id, at }));
-      return `<li><a href="${href}" data-md-anchor="${escapeHtml(at)}">${escapeHtml(heading.textContent)}</a></li>`;
+      const depth = Math.min(3, levels[i] - top);
+      return `<li class="outline-${depth}"><a href="${href}" data-md-anchor="${escapeHtml(at)}">${escapeHtml(heading.textContent)}</a></li>`;
     });
-    outline.innerHTML = `<summary>Contents (${headings.length})</summary><ul>${items.join("")}</ul>`;
+    outline.innerHTML = `<summary>Contents</summary><ul>${items.join("")}</ul>`;
   }
 
   function setDetailToggle(attribute, value) {
@@ -2008,7 +2061,7 @@
     const uniqueSources = Array.from(
       new Set(rows.map((r) => r.source_name).filter(Boolean))
     ).sort();
-    select.innerHTML = ['<option value="">All sources</option>']
+    select.innerHTML = ['<option value="">All Sources</option>']
       .concat(
         uniqueSources.map(
           (name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`
@@ -2085,7 +2138,7 @@
           <td data-label="Error">${errMsg}</td>
           <td data-label="Checked">${renderTimeCellContent(p.last_checked_at)}</td>
           <td class="actions-col" data-label="Actions">
-            <button type="button" class="btn btn-secondary btn-xs" data-action="inspect-health-page" data-source-id="${p.source_id}" data-source-name="${escapeHtml(p.source_name)}" data-status="${escapeHtml(status)}" data-page-id="${p.id}">Inspect</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-action="inspect-health-page" data-source-id="${p.source_id}" data-source-name="${escapeHtml(p.source_name)}" data-status="${escapeHtml(status)}" data-page-id="${p.id}">Open Page</button>
           </td>
         </tr>`;
       })
@@ -2391,6 +2444,7 @@
     }, true);
     el("add-origin").addEventListener("input", () => showAddError(""));
     ["add", "edit"].forEach((prefix) => {
+      el(`${prefix}-safety-level`).addEventListener("change", () => showSafetyHint(prefix));
       el(`${prefix}-interval`).addEventListener("change", () => {
         showCustomInterval(prefix);
         if (el(`${prefix}-interval`).value === "custom") el(`${prefix}-interval-secs`).focus();
@@ -2435,13 +2489,14 @@
 
     // The Page links work with Tab and Enter; the arrow keys step through them faster.
     el("browser-page-list").addEventListener("keydown", (event) => {
-      const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
       const item = event.target.closest(".page-item");
-      if (!step || !item) return;
+      if (!item) return;
       const items = [...el("browser-page-list").querySelectorAll(".page-item")];
-      const next = items[items.indexOf(item) + step];
+      const at = items.indexOf(item);
+      const next = { ArrowDown: items[at + 1], ArrowUp: items[at - 1], Home: items[0], End: items[items.length - 1] }[event.key];
       if (!next) return;
       event.preventDefault();
+      setPageTabStop(next);
       next.focus();
     });
 
@@ -2471,12 +2526,14 @@
         const hash = browserHash({ ...readBrowserParams(), page: state.currentPageDetail.id, at });
         if (hash !== window.location.hash) window.history.pushState(null, "", hash);
         state.lastBrowserHash = hash;
+        el("page-outline").open = false;
         scrollToHeading(at);
         return;
       }
 
-      if (event.target.closest("button[data-action='next-match']")) {
-        showNextMatch();
+      const step = event.target.closest("button[data-match-step]");
+      if (step) {
+        stepMatch(Number(step.dataset.matchStep));
         return;
       }
 
@@ -2497,6 +2554,18 @@
           void copyTextToClipboard(codeEl.textContent || "", "Copied code snippet");
         }
       }
+    });
+
+    // The outline is a menu over the text: it closes like one.
+    document.addEventListener("click", (event) => {
+      const outline = el("page-outline");
+      if (outline?.open && !outline.contains(event.target)) outline.open = false;
+    });
+    el("browser-detail").addEventListener("keydown", (event) => {
+      const outline = el("page-outline");
+      if (event.key !== "Escape" || !outline?.open) return;
+      outline.open = false;
+      outline.querySelector("summary").focus();
     });
 
     // Changes & Health events

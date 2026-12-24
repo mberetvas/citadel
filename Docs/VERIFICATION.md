@@ -73,6 +73,13 @@ curl -sf -X POST http://127.0.0.1:4317/mcp \
 
 Uses standard **Google Chrome or Chromium in headless mode** (user-space, zero admin rights, works identically on macOS and Linux for any contributor).
 
+The Markdown renderer (`src/ui/assets/markdown.js`) has its own tests, which need only Node; CI runs them in the `lint` job:
+```bash
+node --test tests/ui/*.test.mjs
+```
+
+A debug build reads the assets from `src/ui/assets/` at run time: after an edit, reload the page; no rebuild is needed.
+
 ### Step 1 — Resolve Chrome/Chromium Binary
 ```bash
 CHROME="${CHROME_BIN:-$(command -v google-chrome || command -v chromium || command -v chromium-browser || echo '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')}"

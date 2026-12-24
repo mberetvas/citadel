@@ -152,7 +152,7 @@
               </thead>
               <tbody id="sources-tbody">
                 <tr>
-                  <td colspan="9" class="empty-cell">Loading sources&hellip;</td>
+                  <td colspan="9" class="empty-cell">Loading Sources&hellip;</td>
                 </tr>
               </tbody>
             </table>
@@ -174,7 +174,7 @@
           <label class="field-inline" for="browser-source-select">
             <span class="field-label">Source</span>
             <select id="browser-source-select" class="input select-input">
-              <option value="">All sources</option>
+              <option value="">All Sources</option>
             </select>
           </label>
           <label class="field-inline" for="browser-status-select">
@@ -287,14 +287,14 @@
             </div>
             <div class="health-filter-bar">
               <select id="health-source-select" class="input select-input input-sm" aria-label="Filter health pages by source">
-                <option value="">All sources</option>
+                <option value="">All Sources</option>
               </select>
               <select id="health-status-select" class="input select-input input-sm" aria-label="Filter health pages by status">
                 <option value="">Stale and Error</option>
                 <option value="error">Error only</option>
                 <option value="stale">Stale only</option>
               </select>
-              <input type="search" id="health-search-input" class="input input-sm health-search-input" placeholder="Filter URI or error&hellip;" aria-label="Filter URI or error message">
+              <input type="search" id="health-search-input" class="input input-sm health-search-input" placeholder="Filter by address or error" aria-label="Filter by address or error">
             </div>
           </div>
           <div class="table-wrap" tabindex="0" role="region" aria-label="Stale and error pages">
@@ -434,7 +434,7 @@
 
         <div class="form-row">
           <label class="form-field" for="add-interval">
-            <span class="field-label">Refresh</span>
+            <span class="field-label">Sync automatically</span>
             <select id="add-interval" class="input select-input">
               <option value="3600">Every hour</option>
               <option value="21600">Every 6 hours</option>
@@ -445,7 +445,7 @@
             </select>
           </label>
           <label class="form-field" for="add-interval-secs" id="add-interval-custom" hidden>
-            <span class="field-label">Seconds between refreshes</span>
+            <span class="field-label">Seconds between Syncs</span>
             <input type="number" id="add-interval-secs" class="input" min="1" step="1" disabled>
           </label>
         </div>
@@ -465,12 +465,13 @@
         <label class="form-field" for="add-safety-level">
           <span class="field-label">Safety level</span>
           <select id="add-safety-level" class="input select-input">
-            <option value="">Default (Medium for a website, Low for a folder)</option>
-              <option value="none">None: store as fetched</option>
-              <option value="low">Low: covert characters, comments, dangerous links</option>
-              <option value="medium">Medium: also hidden HTML, raw HTML, external images</option>
-              <option value="high">High: strictest, 256 KiB page cap</option>
+            <option value="" id="add-safety-default">Default (Medium)</option>
+              <option value="none">None</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
           </select>
+          <span class="field-hint" id="add-safety-hint"></span>
         </label>
         </details>
 
@@ -503,12 +504,13 @@
         <label class="form-field" for="edit-safety-level">
           <span class="field-label">Safety level</span>
           <select id="edit-safety-level" class="input select-input" autofocus>
-              <option value="none">None: store as fetched</option>
-              <option value="low">Low: covert characters, comments, dangerous links</option>
-              <option value="medium">Medium: also hidden HTML, raw HTML, external images</option>
-              <option value="high">High: strictest, 256 KiB page cap</option>
+              <option value="none">None</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
           </select>
-          <span class="field-hint">Raising it re-sanitizes stored pages now; lowering it needs a Sync to restore stripped content.</span>
+          <span class="field-hint" id="edit-safety-hint"></span>
+          <span class="field-hint">A higher level cleans the stored Pages at once. A lower one needs a Sync to bring removed text back.</span>
         </label>
 
         <div class="form-row">
@@ -517,7 +519,7 @@
             <input type="text" id="edit-tags" class="input" placeholder="docs, reference">
           </label>
           <label class="form-field" for="edit-interval">
-            <span class="field-label">Refresh</span>
+            <span class="field-label">Sync automatically</span>
             <select id="edit-interval" class="input select-input">
               <option value="3600">Every hour</option>
               <option value="21600">Every 6 hours</option>
@@ -528,7 +530,7 @@
             </select>
           </label>
           <label class="form-field" for="edit-interval-secs" id="edit-interval-custom" hidden>
-            <span class="field-label">Seconds between refreshes</span>
+            <span class="field-label">Seconds between Syncs</span>
             <input type="number" id="edit-interval-secs" class="input" min="1" step="1" disabled>
           </label>
         </div>
@@ -545,8 +547,8 @@
           <label class="form-field" for="edit-render-js">
             <span class="field-label">Render JavaScript</span>
             <select id="edit-render-js" class="input select-input">
-              <option value="false">off</option>
-              <option value="true">on</option>
+              <option value="false">Off</option>
+              <option value="true">On</option>
             </select>
           </label>
         </div>

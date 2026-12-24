@@ -815,10 +815,20 @@ Page lists come from `ingest::read` (`src/ingest/read.rs`), which the CLI (`list
 - **Blocking:** every UI read runs in `spawn_blocking`, so a slow query does not hold an async worker that `serve` shares with `/mcp` and the scheduler. Reads open the vault read-only and skip the schema batch.
 
 ### UI Views (Lightweight Vanilla JS / Minimal CSS)
-1. **Sources:** Table of web + local sources, status badges, a Safety column (level badge, plus a `N pending` badge while pages wait for re-sanitization), last-synced time, a Size column with the total line from `GET /api/totals` under the table (clicking a size opens a dialog with its four parts from `GET /api/sources/:id`), quick Add modal with a safety level select (default per kind), an Edit dialog (`PATCH`: level, tags, limits, patterns, interval, "Save & Sync"), Sync/Delete actions (with a subtle header badge when `GET /api/version` reports an update available).
-2. **Knowledge Browser:** Filter by source (or All sources), status or search through `GET /api/pages` (a count of `1000+` means the list was cut; a superseded search's response is dropped), inspect rendered/raw Markdown and heading sections; a page's safety panel shows its applied levels and per-rule removal counts.
-3. **Changes & Health:** Recent diffs (`v_recent_changes`) with colored unified diff viewer + list of `stale`/`error` pages (`GET /api/pages?status=stale,error&order=checked`, newest check first).
-4. **SQL Explorer:** Interactive read-only query box using the exact same `query` engine as the MCP server.
+Assets: `index.html`, `style.css`, `app.js` (views, state, requests) and `markdown.js` (the Markdown renderer, tested with `node --test tests/ui/*.test.mjs`).
+
+1. **Sources:** Vault totals in one line (the Stale and Error count links to Changes & Health), and a table of web + local Sources: status, Safety level (plus an `N pending` badge while pages wait for re-sanitization), page counts, last-synced time, and a Size column with the total line from `GET /api/totals` under the table (clicking a size opens its four parts from `GET /api/sources/:id`). Below 1020 px of table width each row becomes a card. Actions: Sync, Edit (`PATCH`: level, tags, limits, patterns, refresh interval, "Save & Sync"), Remove, Add Source, Sync all. An empty vault shows how to add a first Source. A header badge appears when `GET /api/version` reports an update.
+2. **Knowledge Browser:** Filter by Source, status or search through `GET /api/pages` (a count of `1000+` means the list was cut), then read a Page as rendered or raw Markdown, by section or whole, with an outline, marked search matches, its Safety level and per-rule removal counts. Below 768 px it shows either the list or the open Page.
+3. **Changes & Health:** Recent diffs (`v_recent_changes`) with a colored unified diff viewer + list of `stale`/`error` pages (`GET /api/pages?status=stale,error&order=checked`, newest check first).
+4. **SQL Explorer:** Interactive read-only query box using the exact same `query` engine as the MCP server; the draft survives a reload (`sessionStorage`).
+
+Behavior the views share:
+- **Sync progress:** while a Source is `syncing` (whoever started it) the UI re-reads the Sources every 2 s, slowing to 15 s, and reports each result from `sync_runs`; otherwise it sends no requests of its own. It stops while the tab is hidden, except for a running "Sync all". The Sync button stays usable during a Sync, because the server takes over one that a crash cut off and refuses (`409`) a live one.
+- **Add Source** creates the Source with `sync_now: false` and starts the Sync with its own request, because `POST /api/sources` with `sync_now` answers only when the Sync ends.
+- **Sync all** starts at most three Syncs at a time. The queue lives in the page: closing the tab drops what has not started.
+- **URL state:** `#browser?source=&status=&q=&page=&at=` holds the filters, the open Page and the section; each history entry keeps its scroll position.
+- **Late responses:** a response to a superseded Source list, search, Page or query is dropped.
+- **Rendered Markdown:** every character of a Page is escaped; only `http(s)` URLs, stored Pages of the same local Source and headings of the same Page become links; images are links and never load; presentational HTML tags are dropped and their text kept, and other tags show as text. Nesting depth and table cells are capped, so a hostile Page cannot freeze the tab.
 
 ---
 

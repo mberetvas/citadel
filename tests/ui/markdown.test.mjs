@@ -56,8 +56,8 @@ test("task list items show their state", () => {
 });
 
 test("all six heading levels render below the page title", () => {
-  assert.match(html("# T"), /^<h3 class="md-h1" data-md-slug="t">T<\/h3>$/);
-  assert.match(html("###### Deep ##"), /^<h6 class="md-h6" data-md-slug="deep">Deep<\/h6>$/);
+  assert.match(html("# T"), /^<h3 class="md-h1" data-level="1" data-md-slug="t">T<\/h3>$/);
+  assert.match(html("###### Deep ##"), /^<h6 class="md-h6" data-level="6" data-md-slug="deep">Deep<\/h6>$/);
   assert.match(html("Title\n====="), /class="md-h1"/);
 });
 

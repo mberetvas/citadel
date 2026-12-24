@@ -237,7 +237,7 @@
     const html = renderInline(text, ctx);
     const slug = slugify(html.replace(/<[^>]*>/g, "").replace(/&[a-z#0-9]+;/g, ""));
     const tag = `h${Math.min(6, level + 2)}`;
-    return `<${tag} class="md-h${level}" data-md-slug="${escapeHtml(slug)}">${html}</${tag}>`;
+    return `<${tag} class="md-h${level}" data-level="${level}" data-md-slug="${escapeHtml(slug)}">${html}</${tag}>`;
   }
 
   const indentOf = (line) => line.length - line.trimStart().length;
