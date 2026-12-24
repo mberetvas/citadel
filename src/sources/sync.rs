@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -287,7 +287,10 @@ fn write(
     lifecycle.probe.at(Stage::Writing);
     let report = report.started();
     let stopped_early = pages.stopped_early.take();
-    let written = conn.transaction().map_err(VaultError::from).and_then(|tx| {
+    // The write reads before it writes. Taking the write lock up front makes parallel Syncs wait
+    // for each other (`busy_timeout`); SQLite refuses a later upgrade at once, as "locked".
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate);
+    let written = tx.map_err(VaultError::from).and_then(|tx| {
         let summary = write_pages(
             &tx,
             source.id,

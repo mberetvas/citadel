@@ -5,7 +5,7 @@
 //! writes the pages, or [`SyncRun::fail`]. Only crash recovery (`claim::reset_interrupted_sync`) writes runs
 //! otherwise.
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use crate::error::Result;
 use crate::ingest::SyncSummary;
@@ -20,7 +20,7 @@ pub(crate) struct SyncRun {
 impl SyncRun {
     /// Mark the Source `'syncing'` and insert its `'running'` run.
     pub(crate) fn open(conn: &Connection, source_id: i64) -> Result<Self> {
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE sources SET status = 'syncing', last_error = NULL WHERE id = ?1",
             [source_id],
@@ -101,7 +101,7 @@ impl SyncRun {
 
     /// Close the run as `'error'` and mark the Source errored with `message`.
     pub(crate) fn fail(self, conn: &Connection, message: &str) -> Result<()> {
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE sync_runs
              SET finished_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
