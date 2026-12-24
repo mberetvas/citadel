@@ -243,7 +243,7 @@
             <h2 class="panel-title">Failing Sources</h2>
             <span id="failing-count" class="count-pill">0</span>
           </div>
-          <ul id="failing-list" class="failing-list"></ul>
+          <ul id="failing-list" class="failing-list" tabindex="0" aria-label="Failing Sources"></ul>
         </div>
 
         <div class="changes-grid">
@@ -282,7 +282,7 @@
                 <button type="button" id="btn-copy-diff" class="btn btn-secondary btn-xs" disabled>Copy diff</button>
               </div>
             </div>
-            <div id="diff-viewer" class="diff-viewer">
+            <div id="diff-viewer" class="diff-viewer" tabindex="0" role="region" aria-label="What changed">
               <div class="empty-state">No revision selected.</div>
             </div>
           </div>

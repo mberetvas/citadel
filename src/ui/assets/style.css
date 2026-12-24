@@ -464,6 +464,7 @@ h4 {
 
 .view-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
 }
@@ -520,6 +521,17 @@ h4 {
   text-underline-offset: 3px;
 }
 
+.kpi-failing[aria-pressed="true"] {
+  margin: -4px -10px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--err-bg);
+}
+
+.kpi-failing[aria-pressed="true"]::after {
+  content: "×" / "";
+}
+
 /* Panels */
 .panel {
   min-width: 0;
@@ -532,6 +544,7 @@ h4 {
 }
 
 .panel-header {
+  min-height: 50px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -933,6 +946,8 @@ h4 {
 }
 
 .failing-list {
+  max-height: 330px;
+  overflow-y: auto;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -959,6 +974,13 @@ h4 {
   overflow-wrap: anywhere;
   font-size: var(--text-sm);
   color: var(--text-muted);
+}
+
+.failing-reason {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
 }
 
 .list-end {
@@ -2683,6 +2705,36 @@ h4 {
 .size-breakdown-total td {
   border-top: 1px solid var(--border);
   font-weight: 600;
+}
+
+/* At the narrowest the reading bar keeps every control, with shorter labels. */
+@media (max-width: 767px) {
+  .outline summary {
+    white-space: nowrap;
+  }
+
+  .match-of {
+    font-size: 0;
+  }
+
+  .match-of::after {
+    content: "/";
+    font-size: var(--text-sm);
+  }
+}
+
+@media (max-width: 380px) {
+  .reading-bar {
+    gap: var(--space-2);
+  }
+
+  .back-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
 }
 
 /* Forced colors drop backgrounds, so a selected state needs a system color of its own. */

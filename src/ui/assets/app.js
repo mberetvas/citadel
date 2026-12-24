@@ -12,6 +12,8 @@
   const MAX_PARALLEL_SYNCS = 3;
   // "Sync all" polls faster: each Sync that ends makes room for the next one.
   const BATCH_POLL_MS = 600;
+  // A crash leaves a Source on "syncing": after this long, ask the server to sync it again.
+  const RECHECK_SYNC_MS = 60000;
   const MAX_CHANGES = 200;
   const MAX_MATCHES = 1000;
   const { render: renderMarkdownText, newBudget, escapeHtml, slugify } = globalThis.CitadelMarkdown;
@@ -50,9 +52,14 @@
     // The "Sync all" in progress: the Sources not done yet, how many there were and failed.
     syncBatch: null,
     onlyFailing: false,
+    failingHtml: "",
     queueBusy: false,
     // Syncs started here: a short one can end before the first poll sees it running.
-    syncsStarted: new Set(),
+    // By Source id, with the time the server last confirmed it.
+    syncsStarted: new Map(),
+    connectionLost: false,
+    // Sources whose last Sync failed; one stays here while its next Sync runs.
+    failingIds: new Set(),
     browserFilter: null,
     searchTimer: null,
     lastBrowserHash: "#browser",
@@ -232,6 +239,7 @@
       resp = await fetch(path, init);
       text = await resp.text();
     } catch {
+      state.connectionLost = true;
       throw new Error("Can’t reach Citadel. Check that it is still running, then try again.");
     }
     let payload = null;
@@ -526,6 +534,8 @@
   function setSources(sources) {
     state.sources = Array.isArray(sources) ? sources : [];
     state.sourcesLoaded = true;
+    const failing = state.sources.filter((s) => s.status === "error" || (isSyncing(s) && state.failingIds.has(s.id)));
+    state.failingIds = new Set(failing.map((s) => s.id));
     populateBrowserSourceSelect();
   }
 
@@ -588,7 +598,7 @@
     }
     // A queue goes on in a hidden tab, or "Sync all" would stop half-way.
     if (document.hidden && !queued) return;
-    state.pollDelay = queued ? BATCH_POLL_MS : Math.min(MAX_POLL_MS, Math.max(POLL_MS, state.pollDelay * 1.15));
+    state.pollDelay = queued && !state.connectionLost ? BATCH_POLL_MS : Math.min(MAX_POLL_MS, Math.max(POLL_MS, state.pollDelay * 1.15));
     state.pollTimer = window.setTimeout(() => void pollSources(), state.pollDelay);
   }
 
@@ -612,8 +622,11 @@
   // A Sync can succeed and still store nothing to read: say so, and what to do about it.
   function emptySyncNote(s) {
     if (s.status !== "ok" || !s.last_synced_at) return "";
-    const pages = Number(s.active_pages) + Number(s.stale_pages) + Number(s.error_pages);
-    if (!pages) return s.kind === "web" ? "The last Sync found no Pages." : "No Markdown files found in this folder.";
+    const readable = Number(s.active_pages) + Number(s.stale_pages);
+    if (!readable && Number(s.error_pages)) {
+      return `${s.kind === "web" ? "No Page could be fetched. Check the address; the" : "No file could be read. The"} reason is in Changes & Health.`;
+    }
+    if (!readable) return s.kind === "web" ? "The last Sync found no Pages." : "No Markdown files found in this folder.";
     if (Number(s.total_words) || s.kind !== "web") return "";
     return s.render_js ? "The stored Pages have no text." : "The stored Pages have no text. Turn on Render JavaScript under Edit, then Sync.";
   }
@@ -634,20 +647,28 @@
   async function reportFinishedSyncs(before, now) {
     const running = new Set(before.filter(isSyncing).map((s) => s.id));
     // A Source removed during its Sync has no result, and must not hold a place in the queue.
-    state.syncsStarted.forEach((id) => now.some((s) => s.id === id) || state.syncsStarted.delete(id));
+    [...state.syncsStarted.keys()].forEach((id) => now.some((s) => s.id === id) || state.syncsStarted.delete(id));
     const finished = now.filter((s) => (running.has(s.id) || state.syncsStarted.has(s.id)) && !isSyncing(s));
     finished.forEach((s) => state.syncsStarted.delete(s.id));
+    resumeInterruptedSyncs();
+    let own = finished;
     const batch = state.syncBatch;
     if (batch) {
-      now.forEach((s) => s.status === "error" && finished.includes(s) && batch.left.has(s.id) && (batch.failed += 1));
-      finished.forEach((s) => batch.left.delete(s.id));
-      batch.left.forEach((id) => now.some((s) => s.id === id) || batch.left.delete(id));
+      // One summary at the end stands for the Sources of "Sync all"; other Syncs still report.
+      own = finished.filter((s) => !batch.left.delete(s.id));
+      batch.failed += finished.filter((s) => s.status === "error" && !own.includes(s)).length;
+      batch.left.forEach((id) => {
+        if (now.some((s) => s.id === id)) return;
+        batch.left.delete(id);
+        batch.total -= 1;
+      });
       updateSyncAll();
-      // One summary at the end instead of a message for every Source.
-      return;
+    }
+    if (finished.length && !state.syncBatch && state.view === "changes") {
+      void Promise.all([loadRecentChanges(), loadHealthPages()]);
     }
     await Promise.all(
-      finished.map(async (s) => {
+      own.map(async (s) => {
         try {
           const detail = await apiRequest(`/api/sources/${s.id}`);
           const run = (detail.sync_runs || [])[0];
@@ -669,10 +690,12 @@
   async function startSync(id, name, quietIfRunning = false) {
     try {
       await apiRequest(`/api/sources/${id}/sync`, { method: "POST" });
-      state.syncsStarted.add(id);
+      state.syncsStarted.set(id, Date.now());
       state.pollDelay = 0;
       return true;
     } catch (err) {
+      // Without a server "Sync all" waits for it instead of failing every Source.
+      if (!err.status && quietIfRunning) return false;
       if (err.status !== 409) {
         const batch = state.syncBatch;
         if (batch?.left.delete(id)) batch.failed += 1;
@@ -681,6 +704,18 @@
       else if (!quietIfRunning) showToast(`${name} is already syncing`);
       return false;
     }
+  }
+
+  // The server answers 409 for a Sync that still runs, and takes over one that a crash cut off.
+  function resumeInterruptedSyncs() {
+    const now = Date.now();
+    const lost = state.connectionLost;
+    state.connectionLost = false;
+    state.syncsStarted.forEach((confirmed, id) => {
+      if (!lost && now - confirmed < RECHECK_SYNC_MS) return;
+      state.syncsStarted.set(id, now);
+      void startSync(id, state.sources.find((s) => s.id === id).name, true);
+    });
   }
 
   async function startQueuedSyncs() {
@@ -695,6 +730,9 @@
         if (!source) continue;
         if (await startSync(id, source.name, true)) {
           running += 1;
+        } else if (state.connectionLost) {
+          state.syncQueue.unshift(id);
+          break;
         }
       }
       // Also when none could start: their rows must not stay "Queued".
@@ -710,6 +748,7 @@
     state.syncQueue = state.sources.map((s) => s.id);
     state.syncBatch = { left: new Set(state.syncQueue), total: state.syncQueue.length, failed: 0 };
     renderSourcesTable(state.sources);
+    showToast(`Syncing ${formatNumber(state.syncBatch.total)} Sources`, false, "batch");
     updateSyncAll();
     await startQueuedSyncs();
     updateSyncAll();
@@ -726,14 +765,15 @@
         batch.failed
           ? `Synced ${ok} of ${formatNumber(batch.total)} Sources; ${formatNumber(batch.failed)} failed`
           : `Synced all ${ok} Sources`,
-        batch.failed > 0
+        batch.failed > 0,
+        "batch"
       );
     }
     button.hidden = state.sources.length < 2;
     // Not `disabled`: that would drop the keyboard focus.
     button.setAttribute("aria-disabled", String(Boolean(state.syncBatch)));
     button.textContent = state.syncBatch
-      ? `Synced ${formatNumber(batch.total - batch.left.size)} of ${formatNumber(batch.total)}`
+      ? `${formatNumber(batch.total - batch.left.size)} of ${formatNumber(batch.total)} done`
       : "Sync all";
   }
 
@@ -776,13 +816,15 @@
     );
     const totalWords = sources.reduce((acc, s) => acc + Number(s.total_words || 0), 0);
 
-    const failing = sources.filter((s) => s.status === "error").length;
-    if (!sources.some(needsAttention)) state.onlyFailing = false;
+    const failing = state.failingIds.size;
+    if (!failing) state.onlyFailing = false;
     const failingBtn = el("kpi-failing");
-    failingBtn.hidden = !failing && !state.onlyFailing;
+    const hadFocus = document.activeElement === failingBtn;
+    failingBtn.hidden = !failing;
     failingBtn.setAttribute("aria-pressed", String(state.onlyFailing));
     el("kpi-failing-count").textContent = formatNumber(failing);
-    el("kpi-failing-label").textContent = `${failing === 1 ? "Source" : "Sources"} failing${state.onlyFailing ? " (show all)" : ""}`;
+    el("kpi-failing-label").textContent = failing === 1 ? "Source failing" : "Sources failing";
+    if (hadFocus && !failing) el("btn-refresh-sources").focus();
 
     el("kpi-sources").textContent = formatNumber(sources.length);
     el("kpi-active-pages").textContent = formatNumber(activePages);
@@ -976,7 +1018,7 @@
     const errorHtml =
       s.status === "error" && s.last_error
         ? `<p class="source-error"><strong>Last Sync failed:</strong> ${escapeHtml(plainMessage(s.last_error))}</p>`
-        : emptySyncNote(s) && `<p class="source-note">${emptySyncNote(s)}</p>`;
+        : emptySyncNote(s) && `<p class="source-note">${escapeHtml(emptySyncNote(s))}</p>`;
     const name = escapeHtml(s.name);
     const syncing = isSyncing(s);
     const queued = state.syncQueue.includes(s.id);
@@ -1005,15 +1047,10 @@
 
   // Replaces only the rows that changed, and gives focus back to the same control, so a
   // poll during a Sync never throws a keyboard user out of the table.
-  // Under "Sources failing" a Source stays listed while its new Sync runs.
-  function needsAttention(s) {
-    return s.status === "error" || isSyncing(s) || state.syncQueue.includes(s.id);
-  }
-
   function renderSourcesTable(all) {
     const tbody = el("sources-tbody");
     if (!tbody) return;
-    const sources = state.onlyFailing ? all.filter(needsAttention) : all;
+    const sources = state.onlyFailing ? all.filter((s) => state.failingIds.has(s.id)) : all;
     const rows = sources.map((s) => ({ id: s.id, html: renderSourceRow(s) }));
     const known = state.sourceRows;
     const sameRows = known && known.length === rows.length && known.every((r, i) => r.id === rows[i].id);
@@ -1037,11 +1074,14 @@
     state.sourceRows = rows;
 
     if (focusKey && !document.contains(focused)) {
+      const at = (known || []).findIndex((r) => String(r.id) === focusKey.id);
       const row = tbody.querySelector(`tr[data-source-id="${focusKey.id}"]`);
       const target = row && [...row.querySelectorAll("a, button")].find(
         (n) => n.getAttribute("data-action") === focusKey.action && n.getAttribute("data-status") === focusKey.status
       );
-      (target || row?.querySelector("a"))?.focus({ preventScroll: true });
+      // The row is gone, as when a failing Source is fixed under the filter: take its neighbour.
+      const near = row || tbody.children[Math.min(at, rows.length - 1)];
+      (target || near?.querySelector("a") || el("btn-refresh-sources")).focus({ preventScroll: true });
     }
   }
 
@@ -1469,7 +1509,7 @@
       });
       closeEditSourceModal();
       if (result && result.status === "syncing") {
-        state.syncsStarted.add(s.id);
+        state.syncsStarted.set(s.id, Date.now());
         showToast(`Saved ${s.name}; Sync started`, false, s.id);
       } else if (result && result.notice) {
         showToast(result.notice);
@@ -1645,14 +1685,26 @@
       else item.removeAttribute("aria-current");
     });
     const items = el("browser-page-list");
-    setPageTabStop(items.querySelector(".selected") || items.querySelector(".page-item"));
+    setTabStop(el("browser-page-list"), ".page-item", items.querySelector(".selected") || items.querySelector(".page-item"));
   }
 
   // One Tab stop for the whole list, so the Page is one Tab away; the arrow keys move inside it.
-  function setPageTabStop(item) {
-    el("browser-page-list").querySelectorAll(".page-item").forEach((other) => {
+  function setTabStop(list, selector, item) {
+    list.querySelectorAll(selector).forEach((other) => {
       other.tabIndex = other === item ? 0 : -1;
     });
+  }
+
+  function moveInList(event, list, selector) {
+    const item = event.target.closest(selector);
+    if (!item) return;
+    const items = [...list.querySelectorAll(selector)];
+    const at = items.indexOf(item);
+    const next = { ArrowDown: items[at + 1], ArrowUp: items[at - 1], Home: items[0], End: items[items.length - 1] }[event.key];
+    if (!next) return;
+    event.preventDefault();
+    setTabStop(list, selector, next);
+    next.focus();
   }
 
   const narrowBrowser = window.matchMedia("(max-width: 767px)");
@@ -1751,7 +1803,7 @@
   }
 
   function backToListLink() {
-    return `<a class="back-to-list btn btn-ghost btn-sm" href="${escapeHtml(browserHash({ ...readBrowserParams(), page: null }))}"><span aria-hidden="true">‹</span> Results</a>`;
+    return `<a class="back-to-list btn btn-ghost btn-sm" href="${escapeHtml(browserHash({ ...readBrowserParams(), page: null }))}"><span aria-hidden="true">‹</span> <span class="back-label">Results</span></a>`;
   }
 
   // An Error page is one whose `pages.status` is "error", the same rule as the
@@ -1952,7 +2004,7 @@
     const box = range.startContainer.parentElement.closest(".md-code-pre, .md-table-wrap");
     if (box) box.scrollLeft += range.getBoundingClientRect().left - box.getBoundingClientRect().left - box.clientWidth / 3;
     window.scrollBy(0, range.getBoundingClientRect().top - window.innerHeight / 3);
-    el("match-count").textContent = `${formatNumber(state.matchIdx + 1)} of ${formatMatchTotal()}`;
+    el("match-count").innerHTML = `${formatNumber(state.matchIdx + 1)}<span class="match-of"> of </span>${formatMatchTotal()}`;
   }
 
   // Shown only when it has something to offer; on a phone the way back is always there.
@@ -2031,8 +2083,10 @@
   // View 3: Changes & Health
   async function loadChangesView() {
     try {
+      const before = state.sources;
       await fetchSources();
       renderFailingSources();
+      void reportFinishedSyncs(before, state.sources);
       schedulePoll();
     } catch {
       // The two lists below report a lost server.
@@ -2044,25 +2098,38 @@
 
   // A Source whose Sync failed may have no Error Page at all, so it gets its own list.
   function renderFailingSources() {
-    const box = el("failing-sources");
-    const failing = state.sources.filter((s) => s.status === "error");
-    box.hidden = !failing.length;
-    const focusedId = box.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+    const failing = state.sources.filter((s) => state.failingIds.has(s.id));
     const html = failing
       .map((s) => {
         const name = escapeHtml(s.name);
+        const syncing = isSyncing(s);
+        const reason = escapeHtml(syncing ? "Syncing…" : plainMessage(s.last_error || "No reason recorded"));
         return `<li>
           <div class="failing-text">
             <a class="source-name" href="${browserHash({ source: s.id })}">${name}</a>
-            <span>${escapeHtml(plainMessage(s.last_error || "No reason recorded"))}</span>
+            <span class="failing-reason" title="${reason}">${reason}</span>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" data-action="sync" data-id="${s.id}" aria-label="Sync ${name}">Sync</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="sync" data-id="${s.id}" aria-label="${syncing ? "Syncing" : "Sync"} ${name}"${syncing ? ' aria-disabled="true"' : ""}>Sync</button>
         </li>`;
       })
       .join("");
+    if (html === state.failingHtml) return;
+    state.failingHtml = html;
     el("failing-count").textContent = formatNumber(failing.length);
-    el("failing-list").innerHTML = html;
-    if (focusedId) (box.querySelector(`[data-id="${focusedId}"]`) || el("btn-refresh-changes")).focus();
+    keepFocus(el("failing-list"), "btn-refresh-changes", () => {
+      el("failing-list").innerHTML = html;
+      el("failing-sources").hidden = !failing.length;
+    });
+  }
+
+  // Re-render a list without losing the keyboard focus: the control at the same place takes it.
+  function keepFocus(container, fallbackId, render) {
+    const controls = () => [...container.querySelectorAll("a, button")];
+    const at = controls().indexOf(document.activeElement);
+    render();
+    if (at < 0) return;
+    const now = controls();
+    (now[Math.min(at, now.length - 1)] || el(fallbackId)).focus({ preventScroll: true });
   }
 
   async function loadRecentChanges() {
@@ -2124,7 +2191,7 @@
       total > state.changesRows.length
         ? `<tr><td colspan="3" class="list-end">Showing the latest ${formatNumber(state.changesRows.length)} of ${formatNumber(total)} changes. The SQL Explorer reaches the others.</td></tr>`
         : "";
-    el("changes-tbody").innerHTML = state.changesRows
+    const html = state.changesRows
       .map(
         (row) => `<tr class="clickable" data-change-page-id="${row.page_id}">
           <td class="cell-primary">
@@ -2135,7 +2202,10 @@
           <td class="nowrap" data-label="Changed">${renderTimeCellContent(row.changed_at)}</td>
         </tr>`
       )
-      .join("") + rest;
+      .join("");
+    keepFocus(el("changes-tbody"), "btn-refresh-changes", () => {
+      el("changes-tbody").innerHTML = html + rest;
+    });
     markSelectedChange();
   }
 
@@ -2144,6 +2214,7 @@
       const selected = Number(row.dataset.changePageId) === state.selectedChangePageId;
       row.classList.toggle("row-selected", selected);
       row.querySelector(".change-select").setAttribute("aria-pressed", String(selected));
+      if (selected) setTabStop(el("changes-tbody"), ".change-select", row.querySelector(".change-select"));
     });
   }
 
@@ -2551,7 +2622,7 @@
     });
     el("failing-sources").addEventListener("click", async (event) => {
       const btn = event.target.closest("button[data-action='sync']");
-      if (!btn) return;
+      if (!btn || btn.getAttribute("aria-disabled") === "true") return;
       const id = Number(btn.dataset.id);
       const { name } = state.sources.find((s) => s.id === id);
       if (await startSync(id, name)) showToast(`Sync of ${name} started`, false, id);
@@ -2564,6 +2635,10 @@
       if (retry === "sources") void loadSourcesView();
       if (retry === "browser") void loadBrowserView({ refresh: true });
       if (retry === "changes") void loadChangesView();
+    });
+    // The queue of "Sync all" lives in this page.
+    window.addEventListener("beforeunload", (event) => {
+      if (state.syncQueue.length) event.preventDefault();
     });
     // Come back to a tab: catch up once, and go on polling if a Sync still runs.
     document.addEventListener("visibilitychange", () => {
@@ -2655,16 +2730,8 @@
     });
 
     // The Page links work with Tab and Enter; the arrow keys step through them faster.
-    el("browser-page-list").addEventListener("keydown", (event) => {
-      const item = event.target.closest(".page-item");
-      if (!item) return;
-      const items = [...el("browser-page-list").querySelectorAll(".page-item")];
-      const at = items.indexOf(item);
-      const next = { ArrowDown: items[at + 1], ArrowUp: items[at - 1], Home: items[0], End: items[items.length - 1] }[event.key];
-      if (!next) return;
-      event.preventDefault();
-      setPageTabStop(next);
-      next.focus();
+    [["browser-page-list", ".page-item"], ["changes-tbody", ".change-select"]].forEach(([id, selector]) => {
+      el(id).addEventListener("keydown", (event) => moveInList(event, el(id), selector));
     });
 
     el("browser-detail").addEventListener("click", (event) => {
@@ -2749,6 +2816,7 @@
         const list = el("changes-tbody").closest(".panel");
         if (panel.offsetTop > list.offsetTop && panel.getBoundingClientRect().top > window.innerHeight / 2) {
           panel.scrollIntoView({ block: "start" });
+          el("diff-viewer").focus({ preventScroll: true });
         }
       }
     }
