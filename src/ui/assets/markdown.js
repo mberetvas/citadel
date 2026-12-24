@@ -5,16 +5,18 @@
 
   // Deeper quotes or lists than this render as plain text, so hostile nesting stays cheap.
   const MAX_DEPTH = 10;
-  // Short rows are padded to the header's width, so a small hostile table could become millions
-  // of cells: past this many, the rest shows as text.
-  const MAX_TABLE_CELLS = 10000;
+  // What one Page may add beyond its own text. Short table rows are padded to the header's width
+  // and a reference repeats its URL, so a small hostile Page could become gigabytes of HTML.
+  // Past the limit, table rows show as text and references as written.
+  const newBudget = () => ({ cells: 20000, referenceChars: 500000 });
+  const MAX_REFERENCE_URL = 2000;
 
   const FENCE = /^(\s*)(`{3,}|~{3,})([^`]*)$/;
   const HEADING = /^\s{0,3}(#{1,6})\s+(.+)$/;
   const RULE = /^\s{0,3}(?:-(?:\s*-){2,}|\*(?:\s*\*){2,}|_(?:\s*_){2,})\s*$/;
   const QUOTE = /^\s{0,3}(?:>|->)\s?(.*)$/;
   const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(\s+)(.*)$/;
-  const TABLE_RULE = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+  const TABLE_RULE = /^\|?\s{0,99}:?-+:?\s{0,99}(?:\|\s{0,99}:?-+:?\s{0,99})*\|?$/;
 
   // Presentational HTML inside Markdown: the tags are dropped and their text stays. Any other
   // `<...>` is shown as written, since it may be code (`Vec<String>`), and so are comments.
@@ -133,7 +135,7 @@
     const labelHtml = (label) =>
       expand(emphasis(label), "html").replace(/<\/?(?:a|span)\b[^>]*>/g, "");
 
-    const DEST = String.raw`\(\s*<?([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)`;
+    const DEST = String.raw`\(\s{0,20}<?([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)>?(?:\s{1,20}(?:"[^"\n]*"|'[^'\n]*'))?\s{0,20}\)`;
     const working = text
       .replace(/(?<!`)(`{1,3})(?!`)([^`\n]+)\1(?!`)/g, (all, _ticks, code) =>
         stash(`<code>${escapeHtml(code.trim() || code)}</code>`, all)
@@ -160,7 +162,9 @@
       )
       .replace(/\[([^\[\]\n]+)\](?:\[([^\[\]\n]*)\])?/g, (all, label, name) => {
         const url = ctx.refs.get(expand(name || label, "source").trim().toLowerCase());
-        return url === undefined ? all : link(labelHtml(label), url, all);
+        if (url === undefined || ctx.budget.referenceChars < url.length) return all;
+        ctx.budget.referenceChars -= url.length;
+        return link(labelHtml(label), url, all);
       })
       .replace(/<(https?:\/\/[^\s<>]+)>/g, (all, url) => link(escapeHtml(url), url, all))
       .replace(/(?<![\w/])https?:\/\/[^\s<>"'`\u0000]*[^\s<>"'`\u0000.,;:!?)\]*_]/g, (url) =>
@@ -194,7 +198,7 @@
       lines[i].includes("|") &&
       i + 1 < lines.length &&
       lines[i + 1].includes("-") &&
-      TABLE_RULE.test(lines[i + 1]) &&
+      TABLE_RULE.test(lines[i + 1].trim()) &&
       splitRow(lines[i]).length === splitRow(lines[i + 1]).length
     );
   }
@@ -209,7 +213,8 @@
     const headHtml = head
       .map((cell, c) => `<th scope="col"${align[c]}>${renderInline(cell, ctx)}</th>`)
       .join("");
-    const shown = 2 + Math.floor(MAX_TABLE_CELLS / head.length);
+    const shown = Math.min(rows.length, 2 + Math.floor(ctx.budget.cells / head.length));
+    ctx.budget.cells -= (shown - 2) * head.length;
     const bodyHtml = rows
       .slice(2, shown)
       .map((row) => {
@@ -232,7 +237,8 @@
   // The page title is the h2 above the text, so a Markdown h1 is an h3 that looks like an h1.
   function renderHeading(level, raw, ctx) {
     let text = raw.trim();
-    const marks = text.length - text.replace(/#+$/, "").length;
+    let marks = 0;
+    while (text[text.length - marks - 1] === "#") marks += 1;
     if (marks && /\s/.test(text[text.length - marks - 1] ?? "")) text = text.slice(0, -marks).trimEnd();
     const html = renderInline(text, ctx);
     const slug = slugify(html.replace(/<[^>]*>/g, "").replace(/&[a-z#0-9]+;/g, ""));
@@ -456,7 +462,7 @@
         return true;
       }
       const ref = line.match(/^ {0,3}\[([^\[\]^][^\[\]]*)\]:\s*<?([^\s<>]+)>?(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*$/);
-      if (!ref) return true;
+      if (!ref || ref[2].length > MAX_REFERENCE_URL) return true;
       const name = ref[1].trim().toLowerCase();
       if (!refs.has(name)) refs.set(name, ref[2]);
       return false;
@@ -465,15 +471,16 @@
   }
 
   // `baseUrl` is the web page's own URL; leave it out for a local file. `resolveLink` turns a
-  // link without a web address into an in-app link, or "" when it leads nowhere.
-  function render(md, { baseUrl = "", resolveLink = () => "", context = "" } = {}) {
+  // link without a web address into an in-app link, or "" when it leads nowhere. Pass one
+  // `budget` to every section of a Page.
+  function render(md, { baseUrl = "", resolveLink = () => "", context = "", budget = newBudget() } = {}) {
     const normalized = String(md || "").replace(/\r\n?/g, "\n");
     if (!normalized.trim()) return '<div class="empty-state">This section has no text.</div>';
     const { refs, kept } = takeReferences(expandIndent(normalized.split("\n")));
     // A section may use a reference another section of its page defines.
     if (context) takeReferences(context.split("\n")).refs.forEach((url, name) => refs.has(name) || refs.set(name, url));
-    return `<div class="md-prose">${renderBlocks(kept, { baseUrl, resolveLink, refs }, 0)}</div>`;
+    return `<div class="md-prose">${renderBlocks(kept, { baseUrl, resolveLink, refs, budget }, 0)}</div>`;
   }
 
-  globalThis.CitadelMarkdown = { render, escapeHtml, slugify };
+  globalThis.CitadelMarkdown = { render, newBudget, escapeHtml, slugify };
 })();

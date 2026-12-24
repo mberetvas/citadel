@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "../../src/ui/assets/markdown.js";
 
-const { render, slugify } = globalThis.CitadelMarkdown;
+const { render, newBudget, slugify } = globalThis.CitadelMarkdown;
 const html = (md, opts) => render(md, opts).replace(/^<div class="md-prose">|<\/div>$/g, "");
 
 test("a pipe table renders as a scrollable table with alignment", () => {
@@ -126,6 +126,18 @@ test("a table that would explode is cut, not padded", () => {
   assert.ok(performance.now() - start < 1500);
 });
 
+test("one budget holds for all tables and references of a Page", () => {
+  const table = `${"|a".repeat(70)}|\n${"|-".repeat(70)}|\n${"|\n".repeat(150)}\n`;
+  assert.ok(render(table.repeat(200)).length < 2_000_000);
+  const budget = newBudget();
+  const total = Array.from({ length: 200 }, () => render(table, { budget }).length).reduce((a, b) => a + b);
+  assert.ok(total < 2_000_000);
+  const url = `https://e.org/${"x".repeat(1900)}`;
+  assert.ok(render(`[a]: ${url}\n\n${"[a] ".repeat(8000)}`).length < 2_000_000);
+  // A definition that long is ordinary text, so only its own address is a link.
+  assert.equal(render(`[a]: https://e.org/${"x".repeat(3000)}\n\n[a] [a]`).match(/href/g).length, 1);
+});
+
 test("an in-page link never touches the app's own hash routes", () => {
   const out = html("[x](#Some-Part)", { baseUrl: "https://e.org/" });
   assert.match(out, /<a href="#browser" data-md-anchor="some-part">x<\/a>/);
@@ -177,6 +189,10 @@ test("hostile nesting and long lines stay fast and bounded", () => {
   render(`a${" ".repeat(80000)}b`);
   render(`# a${" ".repeat(80000)}b`);
   render(`# a${" #".repeat(40000)} b`);
+  render(`# ${"#".repeat(80000)}x`);
+  render(`[a](${" ".repeat(40000)}x y`);
+  render(`a|b\n${" ".repeat(40000)}-x`);
+  render(`${"a | b\n".repeat(3000)}`);
   render("[a]: b\n".repeat(5000) + "[a]".repeat(5000));
   assert.ok(performance.now() - start < 2000);
 });

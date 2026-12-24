@@ -823,12 +823,12 @@ Assets: `index.html`, `style.css`, `app.js` (views, state, requests) and `markdo
 4. **SQL Explorer:** Interactive read-only query box using the exact same `query` engine as the MCP server; the draft survives a reload (`sessionStorage`).
 
 Behavior the views share:
-- **Sync progress:** while a Source is `syncing` (whoever started it) the UI re-reads the Sources every 2 s, slowing to 15 s, and reports each result from `sync_runs`; otherwise it sends no requests of its own. It stops while the tab is hidden, except for a running "Sync all". The Sync button stays usable during a Sync, because the server takes over one that a crash cut off and refuses (`409`) a live one.
+- **Sync progress:** while a Source is `syncing` (whoever started it) the UI re-reads the Sources every 2 s, slowing to 15 s, and reports each result from `sync_runs`; otherwise it only re-reads them when its tab or window comes back to the front. It stops while the tab is hidden, except for a running "Sync all". The Sync button stays usable during a Sync, because the server takes over one that a crash cut off and refuses (`409`) a live one.
 - **Add Source** creates the Source with `sync_now: false` and starts the Sync with its own request, because `POST /api/sources` with `sync_now` answers only when the Sync ends.
 - **Sync all** starts at most three Syncs at a time. The queue lives in the page: closing the tab drops what has not started.
 - **URL state:** `#browser?source=&status=&q=&page=&at=` holds the filters, the open Page and the section; each history entry keeps its scroll position.
 - **Late responses:** a response to a superseded Source list, search, Page or query is dropped.
-- **Rendered Markdown:** every character of a Page is escaped; only `http(s)` URLs, stored Pages of the same local Source and headings of the same Page become links; images are links and never load; presentational HTML tags are dropped and their text kept, and other tags show as text. Nesting depth and table cells are capped, so a hostile Page cannot freeze the tab.
+- **Rendered Markdown:** every character of a Page is escaped; only `http(s)` URLs, stored Pages of the same local Source and headings of the same Page become links; images are links and never load; presentational HTML tags are dropped and their text kept, and other tags show as text. Nesting depth is capped, and one budget per Page limits padded table cells and repeated reference URLs, so a hostile Page cannot freeze the tab.
 
 ---
 

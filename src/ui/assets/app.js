@@ -10,7 +10,7 @@
   const MAX_POLL_MS = 15000;
   // "Sync all" starts this many Syncs at a time, so a large vault does not crawl every site at once.
   const MAX_PARALLEL_SYNCS = 3;
-  const { render: renderMarkdownText, escapeHtml, slugify } = globalThis.CitadelMarkdown;
+  const { render: renderMarkdownText, newBudget, escapeHtml, slugify } = globalThis.CitadelMarkdown;
 
   const SQL_PRESETS = [
     {
@@ -47,8 +47,9 @@
     // Syncs started here: a short one can end before the first poll sees it running.
     syncsStarted: new Set(),
     browserFilter: null,
+    searchTimer: null,
     lastBrowserHash: "#browser",
-    // Pages of local Sources by address, dropped when the Sources are read again.
+    // Pages of local Sources by address, dropped when the Browser is entered again.
     localPages: new Map(),
     // Scroll position to go back to, from the history entry the user returned to.
     restoreY: null,
@@ -258,9 +259,10 @@
 
   // Rendering lives in markdown.js; a web Page resolves its relative links against its own URL.
   function renderMarkdown(md, page) {
-    if (isWebPage(page)) return renderMarkdownText(md, { baseUrl: page.uri, context: page.content_md });
+    if (isWebPage(page)) return renderMarkdownText(md, { baseUrl: page.uri, context: page.content_md, budget: state.renderBudget });
     return renderMarkdownText(md, {
       context: page.content_md,
+      budget: state.renderBudget,
       resolveLink: (target) => localPageHash(page, target),
     });
   }
@@ -440,7 +442,7 @@
 
     updateDocumentTitle();
     if (shouldLoad) {
-      void loadActiveView();
+      void loadActiveView(changed);
     }
   }
 
@@ -455,12 +457,13 @@
     document.title = `${detail || VIEW_TITLES[state.view]} · Citadel`;
   }
 
-  async function loadActiveView() {
+  async function loadActiveView(entering) {
     if (state.view === "sources") {
       await loadSourcesView();
       restoreScroll();
     } else if (state.view === "browser") {
-      await loadBrowserView();
+      // A Sync or a removal may have changed the Pages since the last visit.
+      await loadBrowserView({ refresh: entering });
     } else if (state.view === "changes") {
       await loadChangesView();
     } else if (state.view === "sql") {
@@ -513,7 +516,6 @@
   function setSources(sources) {
     state.sources = Array.isArray(sources) ? sources : [];
     state.sourcesLoaded = true;
-    state.localPages.clear();
     populateBrowserSourceSelect();
   }
 
@@ -654,18 +656,18 @@
     if (state.queueBusy) return;
     state.queueBusy = true;
     try {
+      const waiting = state.syncQueue.length;
       let running = state.syncsStarted.size;
-      let started = 0;
       while (state.syncQueue.length && running < MAX_PARALLEL_SYNCS) {
         const id = state.syncQueue.shift();
         const source = state.sources.find((s) => s.id === id);
         if (!source) continue;
         if (await startSync(id, source.name, true)) {
           running += 1;
-          started += 1;
         }
       }
-      if (started && state.view === "sources") await loadSourcesView();
+      // Also when none could start: their rows must not stay "Queued".
+      if (state.syncQueue.length < waiting && state.view === "sources") await loadSourcesView();
       else schedulePoll();
     } finally {
       state.queueBusy = false;
@@ -1451,13 +1453,18 @@
     el("btn-clear-browser-search").hidden = !input.value;
 
     const filter = JSON.stringify([params.source, params.status, params.q]);
+    if (refresh) state.localPages.clear();
     if (refresh || filter !== state.browserFilter) {
       if (!(await searchBrowserPages(params, filter))) return;
+    } else {
+      // Back to the list on screen: a search still on its way must not replace it.
+      state.browserSearchSeq += 1;
+      el("browser-page-list").removeAttribute("aria-busy");
     }
     const now = readBrowserParams();
     if (state.view !== "browser") return;
     state.lastBrowserHash = window.location.hash;
-    await showBrowserPage(now.page);
+    await showBrowserPage(now.page, refresh);
     if (!restoreScroll() && now.at) scrollToHeading(now.at);
   }
 
@@ -1481,6 +1488,7 @@
     const countEl = el("browser-page-count");
     // Only the latest search may render: a slower, superseded response is dropped.
     const seq = ++state.browserSearchSeq;
+    const { scrollTop } = listEl;
     listEl.setAttribute("aria-busy", "true");
     if (!state.browserPages.length) listEl.innerHTML = '<div class="empty-state">Loading Pages…</div>';
 
@@ -1493,12 +1501,13 @@
       const list = await fetchPageList(`/api/pages${qs ? `?${qs}` : ""}`);
       if (seq !== state.browserSearchSeq) return false;
 
+      const sameList = state.browserFilter === filter;
       state.browserFilter = filter;
       state.browserPages = list.pages;
       countEl.textContent = formatPageCount(list);
       el("browser-announce").textContent = `${formatPageCount(list)} Pages found`;
       renderBrowserPageList(params);
-      listEl.scrollTop = 0;
+      listEl.scrollTop = sameList ? scrollTop : 0;
       return true;
     } catch (err) {
       if (seq !== state.browserSearchSeq) return false;
@@ -1570,7 +1579,7 @@
   const narrowBrowser = window.matchMedia("(max-width: 767px)");
 
   // Wide screens show the first Page when the hash names none; a narrow one shows the list.
-  async function showBrowserPage(requested) {
+  async function showBrowserPage(requested, refresh = false) {
     const split = el("browser-split");
     const cameFrom = split.classList.contains("shows-page") ? state.selectedPageId : null;
     split.classList.toggle("shows-page", requested !== null);
@@ -1588,7 +1597,11 @@
       updateDocumentTitle();
       return;
     }
-    if (state.currentPageDetail?.id === pageId) {
+    if (!refresh && state.currentPageDetail?.id === pageId) {
+      // Back to the Page on screen: one still loading must not replace it.
+      state.detailSeq += 1;
+      state.selectedPageId = pageId;
+      el("browser-detail").removeAttribute("aria-busy");
       markSelectedPage(pageId);
       markMatches(readBrowserParams().q);
       updateDocumentTitle(state.currentPageDetail.title || state.currentPageDetail.uri);
@@ -1757,7 +1770,6 @@
           ${renderToggle("Page layout", "data-detail-mode", state.detailMode, [["sections", "Sections"], ["full", "Full Page"]])}
           <button type="button" class="btn btn-ghost btn-sm" data-action="copy-page-md">Copy Markdown</button>
         </div>
-        <details class="outline" id="page-outline" hidden></details>
       </div>
       <div class="detail-body" id="detail-body"></div>
     `;
@@ -1768,6 +1780,7 @@
   // Only the text: switching format or layout keeps the header, and so the focused toggle.
   function renderDetailBody(page) {
     const sections = Array.isArray(page.sections) ? page.sections : [];
+    state.renderBudget = newBudget();
     let html;
     if (!String(page.content_md || "").trim()) {
       html = '<div class="empty-state">No text is stored for this Page.</div>';
@@ -2400,7 +2413,8 @@
     });
     // Come back to a tab: catch up once, and go on polling if a Sync still runs.
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) window.clearTimeout(state.pollTimer);
+      // Hidden: `schedulePoll` stops the polling, unless "Sync all" still has Sources to start.
+      if (document.hidden) schedulePoll();
       else if (state.view === "sources") void loadSourcesView();
       else schedulePoll();
     });
@@ -2459,13 +2473,12 @@
     el("sources-tbody").addEventListener("click", (e) => void handleSourcesTableClick(e));
 
     // Knowledge Browser events & debounced live search
-    let searchTimer = null;
     const searchInput = el("browser-search-input");
     const clearSearchBtn = el("btn-clear-browser-search");
 
     el("browser-filter-form").addEventListener("submit", (e) => {
       e.preventDefault();
-      window.clearTimeout(searchTimer);
+      window.clearTimeout(state.searchTimer);
       applyBrowserFilters(true);
     });
     el("browser-source-select").addEventListener("change", () => applyBrowserFilters(false));
@@ -2473,11 +2486,11 @@
 
     searchInput.addEventListener("input", () => {
       clearSearchBtn.hidden = !searchInput.value;
-      window.clearTimeout(searchTimer);
-      searchTimer = window.setTimeout(() => applyBrowserFilters(true), 220);
+      window.clearTimeout(state.searchTimer);
+      state.searchTimer = window.setTimeout(() => applyBrowserFilters(true), 220);
     });
     clearSearchBtn.addEventListener("click", () => {
-      window.clearTimeout(searchTimer);
+      window.clearTimeout(state.searchTimer);
       searchInput.value = "";
       clearSearchBtn.hidden = true;
       searchInput.focus();
@@ -2650,14 +2663,24 @@
     // Each history entry remembers how far the user had read.
     window.history.scrollRestoration = "manual";
     let scrollTimer = null;
+    const saveScroll = () => {
+      window.clearTimeout(scrollTimer);
+      if (state.restoreY !== null) return;
+      window.history.replaceState({ ...window.history.state, y: Math.round(window.scrollY) }, "");
+    };
     window.addEventListener("scroll", () => {
       window.clearTimeout(scrollTimer);
       const hash = window.location.hash;
       scrollTimer = window.setTimeout(() => {
-        if (hash !== window.location.hash || state.restoreY !== null) return;
-        window.history.replaceState({ ...window.history.state, y: Math.round(window.scrollY) }, "");
+        if (hash === window.location.hash) saveScroll();
       }, 120);
     }, { passive: true });
+    // Leaving through a link: save now, and drop a search typed just before.
+    document.addEventListener("click", (event) => {
+      if (!event.target.closest('a[href^="#"]')) return;
+      saveScroll();
+      window.clearTimeout(state.searchTimer);
+    }, true);
     window.addEventListener("popstate", (event) => {
       state.restoreY = event.state?.y ?? null;
     });
@@ -2667,6 +2690,8 @@
     });
 
     window.addEventListener("hashchange", () => {
+      // The user moved on: a search typed just before must not pull them back.
+      window.clearTimeout(state.searchTimer);
       setActiveView(parseHashView(), true);
     });
   }
