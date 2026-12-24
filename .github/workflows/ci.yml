@@ -60,6 +60,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The runner image ships Node; the Web UI's Markdown renderer has no other dependency.
+      - run: node --test tests/ui/*.test.mjs
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       # Lite build (make install-lite / build-lite) must keep compiling and passing.

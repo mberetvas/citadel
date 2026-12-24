@@ -22,7 +22,7 @@
             <path fill="var(--accent)" d="M128,71 A17,17 0 1 0 128,105 A17,17 0 1 0 128,71 Z"/>
           </svg>
           <span class="brand-name">Citadel</span>
-          <span id="app-version" class="version-pill">v0.7.0</span>
+          <span id="app-version" class="version-pill"></span>
         </a>
 
         <nav class="nav-tabs" aria-label="Primary views">
@@ -90,7 +90,10 @@
       </div>
     </header>
 
-    <div id="toast-region" class="toast-region" aria-live="polite"></div>
+    <div class="toast-region">
+      <div id="toast-region-errors" class="toast-stack" role="alert"></div>
+      <div id="toast-region" class="toast-stack" role="status"></div>
+    </div>
 
     <main id="main-content" class="main-content" tabindex="-1">
       <!-- View 1: Sources -->
@@ -108,7 +111,8 @@
               </svg>
               <span>Refresh</span>
             </button>
-            <button type="button" id="btn-open-add-source" class="btn btn-primary">+ Add Source</button>
+            <button type="button" id="btn-sync-all" class="btn btn-secondary" hidden>Sync all</button>
+            <button type="button" id="btn-open-add-source" class="btn btn-primary">Add Source</button>
           </div>
         </div>
 
@@ -131,8 +135,19 @@
           </div>
         </div>
 
-        <div class="panel">
-          <div class="table-wrap" tabindex="0" role="region" aria-label="Indexed sources">
+        <div id="sources-first-run" class="panel first-run" hidden>
+          <h2>Add your first Source</h2>
+          <p>Citadel stores documentation on this computer, keeps it up to date, and lets you and your AI agents search it.</p>
+          <ul class="first-run-kinds">
+            <li><strong>A website:</strong> give a documentation URL and Citadel stores its pages.</li>
+            <li><strong>A local folder:</strong> give the path of a folder with Markdown files.</li>
+          </ul>
+          <button type="button" id="btn-first-run-add" class="btn btn-primary">Add Source</button>
+          <p class="first-run-next">Then run <code>citadel setup</code> in a terminal to connect Claude Code, Antigravity or Codex.</p>
+        </div>
+
+        <div class="panel" id="sources-panel">
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Sources">
             <table class="data-table data-table-responsive" id="sources-table">
               <thead>
                 <tr>
@@ -197,19 +212,22 @@
           <button type="submit" class="btn btn-primary">Search</button>
         </form>
 
-        <div class="browser-split">
+        <div id="browser-source-missing" class="alert alert-warn browser-notice" role="status" hidden>The Source in this link is no longer in the vault. Showing every Source instead.</div>
+        <p id="browser-announce" class="sr-only" role="status"></p>
+
+        <div class="browser-split" id="browser-split">
           <aside class="panel browser-list-panel">
             <div class="panel-header">
               <span class="panel-title">Pages</span>
-              <span id="browser-page-count" class="count-pill">0</span>
+              <span id="browser-page-count" class="count-pill">–</span>
             </div>
-            <div id="browser-page-list" class="page-list" role="listbox" aria-label="Indexed pages">
-              <div class="empty-state">Select a source or search to browse pages.</div>
+            <div id="browser-page-list" class="page-list" role="region" aria-label="Pages">
+              <div class="empty-state">Loading Pages…</div>
             </div>
           </aside>
 
           <article class="panel browser-detail-panel" id="browser-detail">
-            <div class="empty-state">Select a page from the list to inspect its Markdown and sections.</div>
+            <div class="empty-state">Pick a Page to read it here.</div>
           </article>
         </div>
       </section>
@@ -236,7 +254,7 @@
           <div class="panel">
             <div class="panel-header">
               <span class="panel-title">Recent Changes</span>
-              <span id="changes-count" class="count-pill">0</span>
+              <span id="changes-count" class="count-pill">–</span>
             </div>
             <div class="table-wrap changes-table-wrap" tabindex="0" role="region" aria-label="Recent content changes">
               <table class="data-table">
@@ -277,7 +295,7 @@
           <div class="panel-header health-panel-header">
             <div class="health-title-group">
               <span class="panel-title">Stale &amp; Error Pages</span>
-              <span id="health-count" class="count-pill">0</span>
+              <span id="health-count" class="count-pill">–</span>
             </div>
             <div class="health-filter-bar">
               <select id="health-source-select" class="input select-input input-sm" aria-label="Filter health pages by source">
@@ -392,7 +410,7 @@
   <div id="pages-tooltip" class="pages-tooltip" popover="hint" role="tooltip"></div>
 
   <!-- Add Source Modal -->
-  <dialog id="add-source-dialog" class="modal" closedby="any" aria-labelledby="add-source-title">
+  <dialog id="add-source-dialog" class="modal" closedby="closerequest" aria-labelledby="add-source-title">
     <form id="add-source-form" class="modal-card" method="dialog">
       <div class="modal-header">
         <h2 id="add-source-title">Add Source</h2>
@@ -406,18 +424,18 @@
 
       <div class="modal-body">
         <div class="segmented" role="group" aria-label="Source kind">
-          <button type="button" class="segmented-btn active" data-kind="web" aria-pressed="true">Web URL</button>
-          <button type="button" class="segmented-btn" data-kind="local" aria-pressed="false">Local Folder</button>
+          <button type="button" class="segmented-btn active" data-kind="web" aria-pressed="true">Website</button>
+          <button type="button" class="segmented-btn" data-kind="local" aria-pressed="false">Local folder</button>
         </div>
 
         <label class="form-field" for="add-origin">
-          <span class="field-label" id="add-origin-label">Documentation URL</span>
-          <input type="text" id="add-origin" class="input" required placeholder="docs.example.com/guide (include scheme)">
+          <span class="field-label" id="add-origin-label">Web address</span>
+          <input type="text" id="add-origin" class="input" required autofocus autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="add-source-error" placeholder="https://docs.example.com/guide">
         </label>
 
         <div class="form-row">
           <label class="form-field" for="add-name">
-            <span class="field-label">Slug Name (optional)</span>
+            <span class="field-label">Name (optional)</span>
             <input type="text" id="add-name" class="input" placeholder="e.g. rust-book">
           </label>
           <label class="form-field" for="add-tags">
@@ -428,16 +446,27 @@
 
         <div class="form-row">
           <label class="form-field" for="add-interval">
-            <span class="field-label">Refresh Interval (secs)</span>
-            <input type="number" id="add-interval" class="input" min="0" value="86400">
+            <span class="field-label">Refresh</span>
+            <select id="add-interval" class="input select-input">
+              <option value="3600">Every hour</option>
+              <option value="21600">Every 6 hours</option>
+              <option value="86400">Every day</option>
+              <option value="604800">Every week</option>
+              <option value="0">Only when I sync</option>
+              <option value="custom">Custom…</option>
+            </select>
+          </label>
+          <label class="form-field" for="add-interval-secs" id="add-interval-custom" hidden>
+            <span class="field-label">Seconds between refreshes</span>
+            <input type="number" id="add-interval-secs" class="input" min="1" step="1" disabled>
           </label>
           <label class="form-field web-only-field" for="add-max-pages">
             <span class="field-label">Max Pages</span>
-            <input type="number" id="add-max-pages" class="input" min="1" max="5000" value="500">
+            <input type="number" id="add-max-pages" class="input" required min="1" max="5000" value="500">
           </label>
           <label class="form-field web-only-field" for="add-max-depth">
             <span class="field-label">Max Depth</span>
-            <input type="number" id="add-max-depth" class="input" min="1" max="20" value="5">
+            <input type="number" id="add-max-depth" class="input" required min="1" max="20" value="5">
           </label>
         </div>
 
@@ -465,7 +494,7 @@
   </dialog>
 
   <!-- Edit Source Modal -->
-  <dialog id="edit-source-dialog" class="modal" closedby="any" aria-labelledby="edit-source-title">
+  <dialog id="edit-source-dialog" class="modal" closedby="closerequest" aria-labelledby="edit-source-title">
     <form id="edit-source-form" class="modal-card" method="dialog">
       <div class="modal-header">
         <h2 id="edit-source-title">Edit <span id="edit-source-name"></span></h2>
@@ -480,7 +509,7 @@
       <div class="modal-body">
         <label class="form-field" for="edit-safety-level">
           <span class="field-label">Safety Level</span>
-          <select id="edit-safety-level" class="input select-input">
+          <select id="edit-safety-level" class="input select-input" autofocus>
               <option value="none">none: store as fetched</option>
               <option value="low">low: covert characters, comments, dangerous links</option>
               <option value="medium">medium: also hidden HTML, raw HTML, external images</option>
@@ -495,19 +524,30 @@
             <input type="text" id="edit-tags" class="input" placeholder="docs, reference">
           </label>
           <label class="form-field" for="edit-interval">
-            <span class="field-label">Refresh Interval (secs, 0 = manual)</span>
-            <input type="number" id="edit-interval" class="input" min="0">
+            <span class="field-label">Refresh</span>
+            <select id="edit-interval" class="input select-input">
+              <option value="3600">Every hour</option>
+              <option value="21600">Every 6 hours</option>
+              <option value="86400">Every day</option>
+              <option value="604800">Every week</option>
+              <option value="0">Only when I sync</option>
+              <option value="custom">Custom…</option>
+            </select>
+          </label>
+          <label class="form-field" for="edit-interval-secs" id="edit-interval-custom" hidden>
+            <span class="field-label">Seconds between refreshes</span>
+            <input type="number" id="edit-interval-secs" class="input" min="1" step="1" disabled>
           </label>
         </div>
 
         <div class="form-row edit-web-only">
           <label class="form-field" for="edit-max-pages">
             <span class="field-label">Max Pages</span>
-            <input type="number" id="edit-max-pages" class="input" min="1" max="5000">
+            <input type="number" id="edit-max-pages" class="input" required min="1" max="5000">
           </label>
           <label class="form-field" for="edit-max-depth">
             <span class="field-label">Max Depth</span>
-            <input type="number" id="edit-max-depth" class="input" min="1" max="20">
+            <input type="number" id="edit-max-depth" class="input" required min="1" max="20">
           </label>
           <label class="form-field" for="edit-render-js">
             <span class="field-label">Render JavaScript</span>
@@ -553,10 +593,11 @@
         </button>
       </div>
       <div class="modal-body">
-        <p class="confirm-body-text">Remove <strong id="confirm-delete-name"></strong> and all of its indexed pages and revisions from this vault?</p>
+        <p class="confirm-body-text">Remove <strong id="confirm-delete-name"></strong> and all its stored Pages from this vault? This cannot be undone.</p>
+        <div id="confirm-delete-error" class="alert alert-error" role="alert" hidden></div>
       </div>
       <div class="modal-footer">
-        <button type="button" id="btn-cancel-confirm-delete" class="btn btn-secondary">Cancel</button>
+        <button type="button" id="btn-cancel-confirm-delete" class="btn btn-secondary" autofocus>Cancel</button>
         <button type="button" id="btn-confirm-delete-source" class="btn btn-danger-solid">Remove Source</button>
       </div>
     </div>
@@ -581,6 +622,7 @@
     </div>
   </dialog>
 
+  <script src="/markdown.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>

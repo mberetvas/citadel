@@ -1239,6 +1239,7 @@ mod tests {
             ("/index.html", "text/html"),
             ("/style.css", "text/css"),
             ("/app.js", "application/javascript"),
+            ("/markdown.js", "application/javascript"),
             ("/favicon.svg", "image/svg+xml"),
         ];
 
@@ -1456,7 +1457,7 @@ mod tests {
         let vault_dir = tempdir().expect("vault tempdir");
         let app = build_router(VaultConfig::new(vault_dir.path()));
 
-        for uri in ["/", "/style.css", "/app.js"] {
+        for uri in ["/", "/style.css", "/app.js", "/markdown.js"] {
             let resp = app
                 .clone()
                 .oneshot(
@@ -2090,7 +2091,7 @@ mod safety_ui_tests {
 
     #[test]
     fn assets_neutralize_nul_placeholders_and_protocol_relative_links() {
-        let js = asset("app.js");
+        let js = asset("markdown.js");
         let nul = js
             .find("\\u0000/g, \"\\uFFFD\"")
             .expect("NUL bytes replaced with U+FFFD");
@@ -2130,7 +2131,12 @@ mod safety_ui_tests {
     fn assets_carry_safety_controls_with_classes_only() {
         let html = asset("index.html");
         let js = asset("app.js");
-        for (name, text) in [("index.html", &html), ("app.js", &js)] {
+        let markdown = asset("markdown.js");
+        for (name, text) in [
+            ("index.html", &html),
+            ("app.js", &js),
+            ("markdown.js", &markdown),
+        ] {
             assert!(!text.contains("style=\""), "inline style in {name}");
             assert!(!text.contains("style='"), "inline style in {name}");
         }
@@ -2161,6 +2167,51 @@ mod safety_ui_tests {
         ] {
             assert!(css.contains(class), "style.css missing {class}");
         }
-        assert!(html.contains("id=\"app-version\" class=\"version-pill\">v0.7.0<"));
+        // The version comes from `/api/version`: no placeholder that looks like a real one.
+        assert!(html.contains("id=\"app-version\" class=\"version-pill\"><"));
+    }
+
+    #[test]
+    fn assets_drop_late_responses_and_poll_only_during_a_sync() {
+        let js = asset("app.js");
+        for guard in ["sourcesSeq", "browserSearchSeq", "detailSeq", "sqlSeq"] {
+            assert!(
+                js.contains(&format!("!== state.{guard}")),
+                "app.js never compares {guard}"
+            );
+        }
+        assert!(
+            !js.contains("window.setInterval"),
+            "no unconditional polling"
+        );
+        assert!(js.contains("if (!active || document.hidden) return;"));
+    }
+
+    #[test]
+    fn add_dialog_never_waits_for_a_whole_sync() {
+        let js = asset("app.js");
+        assert!(!js.contains("sync_now: syncNow"));
+        assert!(js.contains("sync_now: false"));
+    }
+
+    #[test]
+    fn browser_state_lives_in_the_hash() {
+        let js = asset("app.js");
+        for key in ["source", "status", "q", "page"] {
+            assert!(
+                js.contains(&format!("params.set(\"{key}\"")),
+                "hash misses {key}"
+            );
+        }
+        assert!(js.contains("aria-current"));
+        assert!(!asset("index.html").contains("role=\"listbox\""));
+    }
+
+    #[test]
+    fn markdown_renderer_loads_before_the_app() {
+        let html = asset("index.html");
+        let markdown = html.find("/markdown.js").expect("markdown.js script");
+        let app = html.find("/app.js").expect("app.js script");
+        assert!(markdown < app);
     }
 }

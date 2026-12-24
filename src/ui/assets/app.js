@@ -3,7 +3,13 @@
 
   const VALID_VIEWS = ["sources", "browser", "changes", "sql"];
   const THEME_STORAGE_KEY = "citadel-theme";
+  const SQL_DRAFT_KEY = "citadel-sql-draft";
   const HEALTH_PAGE_SIZE = 50;
+  // Only while a Source is syncing: an idle UI sends no requests.
+  const POLL_MS = 2000;
+  // "Sync all" starts this many Syncs at a time, so a large vault does not crawl every site at once.
+  const MAX_PARALLEL_SYNCS = 3;
+  const { render: renderMarkdownText, escapeHtml, slugify } = globalThis.CitadelMarkdown;
 
   const SQL_PRESETS = [
     {
@@ -31,6 +37,19 @@
   const state = {
     view: "sources",
     sources: [],
+    sourcesLoaded: false,
+    sourcesSeq: 0,
+    sourceRows: null,
+    pollTimer: null,
+    syncQueue: [],
+    queueBusy: false,
+    // Syncs started here: a short one can end before the first poll sees it running.
+    syncsStarted: new Set(),
+    browserFilter: null,
+    detailSeq: 0,
+    sqlSeq: 0,
+    addSeq: 0,
+    returnToHealthPage: null,
     pendingDeleteSource: null,
     browserPages: [],
     selectedPageId: null,
@@ -55,15 +74,6 @@
 
   function el(id) {
     return document.getElementById(id);
-  }
-
-  function escapeHtml(value) {
-    return String(value ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
   }
 
   function formatNumber(n) {
@@ -137,16 +147,29 @@
     return `<span class="badge badge-${escapeHtml(clean)}">${svg}<span>${escapeHtml(clean)}</span></span>`;
   }
 
+  // Success messages fade; an error stays until it is dismissed.
   function showToast(message, isError = false) {
-    const region = el("toast-region");
+    const region = el(isError ? "toast-region-errors" : "toast-region");
     if (!region) return;
     const node = document.createElement("div");
     node.className = isError ? "toast toast-error" : "toast";
-    node.textContent = message;
+    const text = document.createElement("span");
+    text.textContent = message;
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "toast-close";
+    close.setAttribute("aria-label", "Dismiss message");
+    close.textContent = "×";
+    close.addEventListener("click", () => node.remove());
+    node.append(text, close);
     region.appendChild(node);
-    window.setTimeout(() => {
-      node.remove();
-    }, 3600);
+    while (region.children.length > 3) region.firstElementChild.remove();
+    if (!isError) window.setTimeout(() => node.remove(), 6000);
+  }
+
+  // One look for every failed load: what happened, and a way to try again.
+  function errorBlock(message, retry) {
+    return `<div class="load-error" role="alert"><p>${escapeHtml(message)}</p><button type="button" class="btn btn-secondary btn-sm" data-retry="${retry}">Try again</button></div>`;
   }
 
   async function apiRequest(path, options = {}) {
@@ -158,8 +181,14 @@
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(options.body);
     }
-    const resp = await fetch(path, init);
-    const text = await resp.text();
+    let resp;
+    let text;
+    try {
+      resp = await fetch(path, init);
+      text = await resp.text();
+    } catch {
+      throw new Error("Can’t reach Citadel. Check that it is still running, then try again.");
+    }
     let payload = null;
     if (text) {
       try {
@@ -191,177 +220,10 @@
     return list.truncated ? `${list.pages.length}+` : String(list.pages.length);
   }
 
-  // Zero-dependency XSS-safe Markdown renderer
-  function sanitizeHref(rawUrl) {
-    const trimmed = String(rawUrl || "").trim();
-    if (!trimmed) return "";
-    // `//host` and `/\host` are protocol-relative: they leave this origin.
-    if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) return "";
-    if (trimmed.startsWith("/") || trimmed.startsWith("#")) return trimmed;
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-        return parsed.toString();
-      }
-    } catch {
-      return "";
-    }
-    return "";
-  }
-
-  function renderInlineMarkdown(raw) {
-    // Page text may itself contain NUL bytes (possible at level none): neutralize them first,
-    // so it can never forge a `\u0000TOK<n>\u0000` placeholder and pick rendered HTML.
-    const text = String(raw || "").replace(/\u0000/g, "\uFFFD");
-    const tokens = [];
-    const stash = (html) => {
-      const key = `\u0000TOK${tokens.length}\u0000`;
-      tokens.push(html);
-      return key;
-    };
-
-    let working = text.replace(/`([^`\n]+)`/g, (_, code) =>
-      stash(`<code>${escapeHtml(code)}</code>`)
-    );
-
-    working = working.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
-      const safeHref = escapeHtml(sanitizeHref(url));
-      const safeLabel = escapeHtml(label);
-      if (!safeHref) return safeLabel;
-      const attrs = safeHref.startsWith("#")
-        ? `href="${safeHref}"`
-        : `target="_blank" rel="noopener noreferrer" href="${safeHref}"`;
-      return stash(`<a ${attrs}>${safeLabel}</a>`);
-    });
-
-    let escaped = escapeHtml(working);
-    escaped = escaped.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    escaped = escaped.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
-
-    return escaped.replace(/\u0000TOK(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
-  }
-
-  function renderMarkdownBlocks(segment) {
-    const lines = String(segment || "").split("\n");
-    const out = [];
-    let para = [];
-    let listItems = [];
-    let listTag = null;
-    let quoteLines = [];
-
-    const flushPara = () => {
-      if (!para.length) return;
-      out.push(`<p>${renderInlineMarkdown(para.join(" "))}</p>`);
-      para = [];
-    };
-
-    const flushList = () => {
-      if (!listItems.length || !listTag) return;
-      out.push(`<${listTag}>${listItems.map((item) => `<li>${renderInlineMarkdown(item)}</li>`).join("")}</${listTag}>`);
-      listItems = [];
-      listTag = null;
-    };
-
-    const flushQuote = () => {
-      if (!quoteLines.length) return;
-      out.push(`<blockquote><p>${renderInlineMarkdown(quoteLines.join(" "))}</p></blockquote>`);
-      quoteLines = [];
-    };
-
-    for (const rawLine of lines) {
-      const line = rawLine.trimEnd();
-      const trimmed = line.trim();
-
-      if (!trimmed) {
-        flushPara();
-        flushList();
-        flushQuote();
-        continue;
-      }
-
-      const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
-      if (headingMatch) {
-        flushPara();
-        flushList();
-        flushQuote();
-        const level = Math.min(4, headingMatch[1].length);
-        out.push(`<h${level}>${renderInlineMarkdown(headingMatch[2])}</h${level}>`);
-        continue;
-      }
-
-      if (/^(?:---|\*\*\*|___)$/.test(trimmed)) {
-        flushPara();
-        flushList();
-        flushQuote();
-        out.push("<hr>");
-        continue;
-      }
-
-      const quoteMatch = trimmed.match(/^(?:>|->)\s?(.*)$/);
-      if (quoteMatch) {
-        flushPara();
-        flushList();
-        quoteLines.push(quoteMatch[1]);
-        continue;
-      }
-      flushQuote();
-
-      const ulMatch = line.match(/^\s*[-*+]\s+(.+)$/);
-      if (ulMatch) {
-        flushPara();
-        if (listTag && listTag !== "ul") flushList();
-        listTag = "ul";
-        listItems.push(ulMatch[1]);
-        continue;
-      }
-
-      const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
-      if (olMatch) {
-        flushPara();
-        if (listTag && listTag !== "ol") flushList();
-        listTag = "ol";
-        listItems.push(olMatch[1]);
-        continue;
-      }
-
-      flushList();
-      para.push(trimmed);
-    }
-
-    flushPara();
-    flushList();
-    flushQuote();
-    return out.join("");
-  }
-
-  function renderMarkdown(md) {
-    const normalized = String(md || "").replace(/\r\n?/g, "\n");
-    if (!normalized.trim()) {
-      return '<div class="empty-state">Empty section.</div>';
-    }
-
-    const parts = [];
-    const fenceRe = /```([^\n`]*)\n([\s\S]*?)```/g;
-    let lastIdx = 0;
-    let match;
-
-    while ((match = fenceRe.exec(normalized)) !== null) {
-      if (match.index > lastIdx) {
-        parts.push(renderMarkdownBlocks(normalized.slice(lastIdx, match.index)));
-      }
-      const lang = (match[1] || "").trim() || "code";
-      const code = match[2].replace(/\n$/, "");
-      parts.push(
-        `<div class="md-code-wrap"><div class="md-code-header"><span>${escapeHtml(lang)}</span><button type="button" class="btn btn-ghost btn-xs" data-copy-code="1">Copy</button></div><pre class="md-code-pre"><code>${escapeHtml(code)}</code></pre></div>`
-      );
-      lastIdx = fenceRe.lastIndex;
-    }
-
-    if (lastIdx < normalized.length) {
-      parts.push(renderMarkdownBlocks(normalized.slice(lastIdx)));
-    }
-
-    return `<div class="md-prose">${parts.join("")}</div>`;
+  // Rendering lives in markdown.js; a web Page resolves its relative links against its own URL.
+  function renderMarkdown(md, page) {
+    const baseUrl = /^https?:\/\//i.test(page?.uri || "") ? page.uri : "";
+    return renderMarkdownText(md, { baseUrl });
   }
 
   // Theme management (supports automatic prefers-color-scheme + persisted override)
@@ -402,8 +264,9 @@
       toggle.setAttribute("aria-label", actionLabel);
       toggle.setAttribute("title", actionLabel);
     }
-    if (sun) sun.hidden = !isDark;
-    if (moon) moon.hidden = isDark;
+    // SVG elements have no `hidden` property, only the attribute.
+    if (sun) sun.toggleAttribute("hidden", !isDark);
+    if (moon) moon.toggleAttribute("hidden", isDark);
   }
 
   function initTheme() {
@@ -417,6 +280,7 @@
     } else {
       updateThemeButton();
     }
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateThemeButton);
     const toggle = el("theme-toggle");
     if (toggle) {
       toggle.addEventListener("click", () => {
@@ -432,7 +296,9 @@
   function parseHashView() {
     const raw = (window.location.hash || "").replace(/^#/, "").trim().toLowerCase();
     const view = raw.split("?")[0];
-    return VALID_VIEWS.includes(view) ? view : "sources";
+    if (VALID_VIEWS.includes(view)) return view;
+    // An unknown hash is not a route: stay where the user is.
+    return state.view;
   }
 
   function parseHashParams() {
@@ -441,37 +307,31 @@
     return new URLSearchParams(qIdx >= 0 ? raw.slice(qIdx + 1) : "");
   }
 
-  function navigateToBrowser(sourceId, status, pageId = null) {
-    const cleanSource =
-      sourceId !== null && sourceId !== undefined && sourceId !== ""
-        ? String(sourceId)
-        : "";
-    const cleanStatus = VALID_PAGE_STATUSES.includes(status) ? status : "";
-
-    if (pageId !== null && Number.isFinite(Number(pageId))) {
-      state.selectedPageId = Number(pageId);
-    }
-
-    const sourceSelect = el("browser-source-select");
-    const statusSelect = el("browser-status-select");
-    const searchInput = el("browser-search-input");
-    const clearBtn = el("btn-clear-browser-search");
-    if (sourceSelect) sourceSelect.value = cleanSource;
-    if (statusSelect) statusSelect.value = cleanStatus;
-    if (searchInput) searchInput.value = "";
-    if (clearBtn) clearBtn.hidden = true;
-
+  // The Browser's whole state is in the hash, so Back, reload and a copied link restore it.
+  function browserHash({ source = "", status = "", q = "", page = null }) {
     const params = new URLSearchParams();
-    if (cleanSource) params.set("source", cleanSource);
-    if (cleanStatus) params.set("status", cleanStatus);
+    if (source) params.set("source", String(source));
+    if (VALID_PAGE_STATUSES.includes(status)) params.set("status", status);
+    if (q) params.set("q", q);
+    if (page) params.set("page", String(page));
     const qs = params.toString();
-    const targetHash = qs ? `#browser?${qs}` : "#browser";
+    return qs ? `#browser?${qs}` : "#browser";
+  }
 
-    if (window.location.hash === targetHash) {
-      void loadBrowserView();
-    } else {
-      window.location.hash = targetHash;
-    }
+  function readBrowserParams() {
+    const params = parseHashParams();
+    const status = params.get("status") || "";
+    const page = Number(params.get("page"));
+    return {
+      source: params.get("source") || "",
+      status: VALID_PAGE_STATUSES.includes(status) ? status : "",
+      q: (params.get("q") || "").trim(),
+      page: Number.isInteger(page) && page > 0 ? page : null,
+    };
+  }
+
+  function navigateToBrowser(source, status, page = null) {
+    window.location.hash = browserHash({ source, status, page });
   }
 
   function setActiveView(view, shouldLoad = true) {
@@ -494,9 +354,21 @@
       }
     });
 
+    updateDocumentTitle();
     if (shouldLoad) {
       void loadActiveView();
     }
+  }
+
+  const VIEW_TITLES = {
+    sources: "Sources",
+    browser: "Knowledge Browser",
+    changes: "Changes & Health",
+    sql: "SQL Explorer",
+  };
+
+  function updateDocumentTitle(detail = "") {
+    document.title = `${detail || VIEW_TITLES[state.view]} · Citadel`;
   }
 
   async function loadActiveView() {
@@ -543,25 +415,160 @@
 
   // View 1: Sources
   async function fetchSources() {
-    const sources = await apiRequest("/api/sources");
-    state.sources = Array.isArray(sources) ? sources : [];
-    populateBrowserSourceSelect();
+    setSources(await apiRequest("/api/sources"));
     return state.sources;
   }
 
+  function setSources(sources) {
+    state.sources = Array.isArray(sources) ? sources : [];
+    state.sourcesLoaded = true;
+    populateBrowserSourceSelect();
+  }
+
   async function loadSourcesView() {
-    const tbody = el("sources-tbody");
+    const seq = ++state.sourcesSeq;
     try {
-      const sources = await fetchSources();
-      renderSourcesKpis(sources);
-      renderSourcesTable(sources);
-      void loadVaultTotals(sources);
+      const before = state.sources;
+      const sources = await apiRequest("/api/sources");
+      if (seq !== state.sourcesSeq) return;
+      setSources(sources);
+      renderSourcesView();
+      void reportFinishedSyncs(before, state.sources);
     } catch (err) {
+      if (seq !== state.sourcesSeq) return;
       hideVaultTotals();
-      if (tbody) {
-        tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">Failed to load sources: ${escapeHtml(err.message)}</td></tr>`;
-      }
+      ["sources", "active-pages", "problem-pages", "total-words"].forEach((id) => {
+        el(`kpi-${id}`).textContent = "–";
+      });
+      state.sourceRows = null;
+      el("sources-tbody").innerHTML = `<tr><td colspan="9" class="empty-cell">${errorBlock(err.message, "sources")}</td></tr>`;
+      showSourcesPanels(true);
+    } finally {
+      schedulePoll();
     }
+  }
+
+  function renderSourcesView() {
+    renderSourcesKpis(state.sources);
+    renderSourcesTable(state.sources);
+    showSourcesPanels(state.sources.length > 0);
+    const syncAll = el("btn-sync-all");
+    const busy = state.sources.length > 0 && state.sources.every((s) => isSyncing(s));
+    syncAll.hidden = state.sources.length < 2;
+    syncAll.disabled = busy || state.syncQueue.length > 0;
+    void loadVaultTotals(state.sources);
+  }
+
+  // An empty vault shows how to start instead of four zeros and an empty table.
+  function showSourcesPanels(hasContent) {
+    el("sources-kpis").hidden = !hasContent;
+    el("sources-panel").hidden = !hasContent;
+    el("sources-first-run").hidden = hasContent;
+  }
+
+  // Sync progress: re-read the Sources while one is syncing, whoever started it.
+  function isSyncing(source) {
+    return source.status === "syncing";
+  }
+
+  function schedulePoll() {
+    window.clearTimeout(state.pollTimer);
+    const active = state.sources.some(isSyncing) || state.syncQueue.length > 0;
+    if (!active || document.hidden) return;
+    state.pollTimer = window.setTimeout(() => void pollSources(), POLL_MS);
+  }
+
+  async function pollSources() {
+    if (state.view === "sources") {
+      await loadSourcesView();
+    } else {
+      const before = state.sources;
+      try {
+        await fetchSources();
+        void reportFinishedSyncs(before, state.sources);
+      } catch {
+        // The next poll or the user's next action reports a lost server.
+      }
+      schedulePoll();
+    }
+    void startQueuedSyncs();
+  }
+
+  function describeRun(run) {
+    const parts = [
+      [run.pages_added, "added"],
+      [run.pages_updated, "updated"],
+      [run.pages_stale, "stale"],
+      [run.pages_failed, "failed"],
+    ]
+      .filter(([n]) => Number(n) > 0)
+      .map(([n, word]) => `${formatNumber(n)} ${word}`);
+    return parts.length ? parts.join(", ") : "no changes";
+  }
+
+  // Say how each Sync that was running at the last read ended.
+  async function reportFinishedSyncs(before, now) {
+    const running = new Set(before.filter(isSyncing).map((s) => s.id));
+    const finished = now.filter((s) => (running.has(s.id) || state.syncsStarted.has(s.id)) && !isSyncing(s));
+    await Promise.all(
+      finished.map(async (s) => {
+        state.syncsStarted.delete(s.id);
+        try {
+          const detail = await apiRequest(`/api/sources/${s.id}`);
+          const run = (detail.sync_runs || [])[0];
+          if (!run) return;
+          if (run.status === "error") {
+            showToast(`Sync of ${s.name} failed: ${run.error_message || s.last_error || "no reason recorded"}`, true);
+          } else {
+            showToast(`Synced ${s.name}: ${describeRun(run)}`);
+          }
+        } catch {
+          // The Source was removed in the meantime.
+        }
+      })
+    );
+  }
+
+  // Start one Sync; the server answers once it holds the Sync claim.
+  async function startSync(id, name) {
+    try {
+      await apiRequest(`/api/sources/${id}/sync`, { method: "POST" });
+      state.syncsStarted.add(id);
+      return true;
+    } catch (err) {
+      showToast(`${name}: ${err.message}`, true);
+      return false;
+    }
+  }
+
+  async function startQueuedSyncs() {
+    if (state.queueBusy) return;
+    state.queueBusy = true;
+    try {
+      let running = state.sources.filter(isSyncing).length;
+      let started = 0;
+      while (state.syncQueue.length && running < MAX_PARALLEL_SYNCS) {
+        const id = state.syncQueue.shift();
+        const source = state.sources.find((s) => s.id === id);
+        if (!source || isSyncing(source)) continue;
+        if (await startSync(id, source.name)) {
+          running += 1;
+          started += 1;
+        }
+      }
+      if (started && state.view === "sources") await loadSourcesView();
+      else schedulePoll();
+    } finally {
+      state.queueBusy = false;
+    }
+  }
+
+  async function syncAllSources() {
+    state.syncQueue = state.sources.filter((s) => !isSyncing(s)).map((s) => s.id);
+    showToast(`Syncing ${formatNumber(state.syncQueue.length)} Sources`);
+    renderSourcesTable(state.sources);
+    el("btn-sync-all").disabled = true;
+    await startQueuedSyncs();
   }
 
   // Hide the total line and drop any /api/totals response still in flight.
@@ -631,6 +638,9 @@
     const active = Number(s.active_pages || 0);
     const stale = Number(s.stale_pages || 0);
     const errors = Number(s.error_pages || 0);
+    if (active + stale + errors === 0 && (isSyncing(s) || !s.last_synced_at)) {
+      return '<td class="num pages-cell" data-label="Pages"><span class="null-val">–</span></td>';
+    }
     const breakdown = formatPagesBreakdown(s);
     const descId = `pages-desc-${s.id}`;
 
@@ -784,47 +794,75 @@
     window.addEventListener("resize", hideIfActive);
   }
 
+  function renderSourceRow(s) {
+    const tags = Array.isArray(s.tags) ? s.tags : [];
+    const tagsHtml = tags.length
+      ? `<div class="tag-list">${tags.map((t) => `<span class="tag">${escapeHtml(t)}</span>`).join("")}</div>`
+      : "";
+    const errorHtml =
+      s.status === "error" && s.last_error
+        ? `<p class="source-error"><strong>Last Sync failed:</strong> ${escapeHtml(s.last_error)}</p>`
+        : "";
+    const name = escapeHtml(s.name);
+    const syncing = isSyncing(s);
+    const queued = state.syncQueue.includes(s.id);
+    const syncLabel = syncing ? "Syncing…" : queued ? "Queued" : "Sync";
+
+    return `<td class="cell-primary">
+        <a class="source-name" href="${browserHash({ source: s.id })}">${name}</a>
+        <div class="source-origin" title="${escapeHtml(s.origin)}">${escapeHtml(s.origin)}</div>
+        ${tagsHtml}${errorHtml}
+      </td>
+      <td data-label="Kind"><span class="badge badge-kind">${escapeHtml(s.kind)}</span></td>
+      <td data-label="Status">${renderStatusBadge(s.status)}</td>
+      <td data-label="Safety">${renderSafetyBadges(s)}</td>
+      ${renderPagesCell(s)}
+      <td class="num" data-label="Words">${formatNumber(s.total_words)}</td>
+      <td class="num" data-label="Size"><button type="button" class="pages-count-btn pages-count-active" data-action="size" data-id="${s.id}" data-name="${name}" aria-label="Size of ${name}: ${formatBytes(s.size_bytes)}. Show the breakdown" title="${formatNumber(s.size_bytes)} bytes. Show the breakdown">${formatBytes(s.size_bytes)}</button></td>
+      <td data-label="Last synced">${renderTimeCellContent(s.last_synced_at)}</td>
+      <td class="actions-col" data-label="Actions">
+        <div class="action-group">
+          <button type="button" class="btn btn-secondary btn-sm" data-action="sync" data-id="${s.id}" data-name="${name}" aria-label="${syncLabel} ${name}"${syncing || queued ? ' aria-disabled="true"' : ""}>${syncLabel}</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="edit" data-id="${s.id}" aria-label="Edit ${name}">Edit</button>
+          <button type="button" class="btn btn-danger-ghost btn-sm" data-action="ask-delete" data-id="${s.id}" data-name="${name}" aria-label="Remove ${name}">Remove</button>
+        </div>
+      </td>`;
+  }
+
+  // Replaces only the rows that changed, and gives focus back to the same control, so a
+  // poll during a Sync never throws a keyboard user out of the table.
   function renderSourcesTable(sources) {
-    hidePagesTooltip();
     const tbody = el("sources-tbody");
     if (!tbody) return;
-    if (!sources.length) {
-      tbody.innerHTML =
-        '<tr><td colspan="9" class="empty-cell">No sources indexed yet. Click <strong>+ Add Source</strong> to index a website or local Markdown folder.</td></tr>';
-      return;
+    const rows = sources.map((s) => ({ id: s.id, html: renderSourceRow(s) }));
+    const known = state.sourceRows;
+    const sameRows = known && known.length === rows.length && known.every((r, i) => r.id === rows[i].id);
+    const focused = tbody.contains(document.activeElement) ? document.activeElement : null;
+    const focusKey = focused && {
+      id: focused.closest("tr")?.dataset.sourceId,
+      action: focused.getAttribute("data-action"),
+      status: focused.getAttribute("data-status"),
+    };
+
+    if (sameRows) {
+      rows.forEach((row, i) => {
+        if (known[i].html === row.html) return;
+        hidePagesTooltip();
+        tbody.children[i].innerHTML = row.html;
+      });
+    } else {
+      hidePagesTooltip();
+      tbody.innerHTML = rows.map((row) => `<tr data-source-id="${row.id}">${row.html}</tr>`).join("");
     }
+    state.sourceRows = rows;
 
-    tbody.innerHTML = sources
-      .map((s) => {
-        const tagsHtml =
-          Array.isArray(s.tags) && s.tags.length
-            ? `<div class="tag-list">${s.tags.map((t) => `<span class="tag">${escapeHtml(t)}</span>`).join("")}</div>`
-            : "";
-
-        return `<tr>
-          <td class="cell-primary">
-            <div class="source-name">${escapeHtml(s.name)}</div>
-            <div class="source-origin">${escapeHtml(s.origin)}</div>
-            ${tagsHtml}
-          </td>
-          <td data-label="Kind"><span class="badge badge-kind">${escapeHtml(s.kind)}</span></td>
-          <td data-label="Status">${renderStatusBadge(s.status)}</td>
-          <td data-label="Safety">${renderSafetyBadges(s)}</td>
-          ${renderPagesCell(s)}
-          <td class="num" data-label="Words">${formatNumber(s.total_words)}</td>
-          <td class="num" data-label="Size"><button type="button" class="pages-count-btn pages-count-active" data-action="size" data-id="${s.id}" data-name="${escapeHtml(s.name)}" title="${formatNumber(s.size_bytes)} bytes. Show the breakdown">${formatBytes(s.size_bytes)}</button></td>
-          <td data-label="Last Synced">${renderTimeCellContent(s.last_synced_at)}</td>
-          <td class="actions-col" data-label="Actions">
-            <div class="action-group">
-              <button type="button" class="btn btn-secondary btn-sm" data-action="sync" data-id="${s.id}" data-name="${escapeHtml(s.name)}">Sync</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-action="browse" data-id="${s.id}">Browse</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-action="edit" data-id="${s.id}">Edit</button>
-              <button type="button" class="btn btn-danger-ghost btn-sm" data-action="ask-delete" data-id="${s.id}" data-name="${escapeHtml(s.name)}">Remove</button>
-            </div>
-          </td>
-        </tr>`;
-      })
-      .join("");
+    if (focusKey && !document.contains(focused)) {
+      const row = tbody.querySelector(`tr[data-source-id="${focusKey.id}"]`);
+      const target = row && [...row.querySelectorAll("a, button")].find(
+        (n) => n.getAttribute("data-action") === focusKey.action && n.getAttribute("data-status") === focusKey.status
+      );
+      (target || row?.querySelector("a"))?.focus({ preventScroll: true });
+    }
   }
 
   const SAFETY_LEVELS = ["none", "low", "medium", "high"];
@@ -846,6 +884,7 @@
     state.pendingDeleteSource = { id, name };
     const nameEl = el("confirm-delete-name");
     if (nameEl) nameEl.textContent = name;
+    el("confirm-delete-error").hidden = true;
     const dialog = el("confirm-delete-dialog");
     if (dialog && typeof dialog.showModal === "function") {
       dialog.showModal();
@@ -867,14 +906,25 @@
     if (confirmBtn) confirmBtn.disabled = true;
     try {
       const removed = await apiRequest(`/api/sources/${target.id}`, { method: "DELETE" });
+      const index = state.sources.findIndex((s) => s.id === target.id);
       closeConfirmDeleteModal();
-      showToast(`Removed ${removed.name} (${removed.pages_deleted} pages)`);
+      showToast(`Removed ${removed.name} and its ${formatNumber(removed.pages_deleted)} Pages`);
       await loadSourcesView();
+      focusSourceAt(index);
     } catch (err) {
-      showToast(err.message, true);
+      const errorBox = el("confirm-delete-error");
+      errorBox.textContent = err.message;
+      errorBox.hidden = false;
     } finally {
       if (confirmBtn) confirmBtn.disabled = false;
     }
+  }
+
+  // After a removal the row that had focus is gone: go to its neighbour.
+  function focusSourceAt(index) {
+    const links = el("sources-tbody").querySelectorAll("a.source-name");
+    const target = links[Math.min(Math.max(0, index), links.length - 1)] || el("btn-first-run-add");
+    target?.focus();
   }
 
   async function handleSourcesTableClick(event) {
@@ -884,11 +934,6 @@
     const action = btn.getAttribute("data-action");
     const id = Number(btn.getAttribute("data-id"));
 
-    if (action === "browse") {
-      navigateToBrowser(id, "");
-      return;
-    }
-
     if (action === "browse-status") {
       const status = btn.getAttribute("data-status") || "";
       navigateToBrowser(id, status);
@@ -896,17 +941,12 @@
     }
 
     if (action === "sync") {
+      if (btn.getAttribute("aria-disabled") === "true") return;
       const name = btn.getAttribute("data-name") || String(id);
-      btn.disabled = true;
-      try {
-        await apiRequest(`/api/sources/${id}/sync`, { method: "POST" });
-        showToast(`Sync started for ${name}`);
-        window.setTimeout(() => void loadSourcesView(), 600);
-      } catch (err) {
-        showToast(err.message, true);
-      } finally {
-        btn.disabled = false;
-      }
+      btn.setAttribute("aria-disabled", "true");
+      btn.textContent = "Syncing…";
+      if (await startSync(id, name)) showToast(`Sync of ${name} started`);
+      await loadSourcesView();
       return;
     }
 
@@ -950,6 +990,53 @@
     }
   }
 
+  // Refresh interval: named choices, with seconds only for a value they do not cover.
+  function setIntervalField(prefix, seconds) {
+    const select = el(`${prefix}-interval`);
+    const value = String(seconds);
+    const named = [...select.options].some((o) => o.value === value);
+    select.value = named ? value : "custom";
+    el(`${prefix}-interval-secs`).value = named ? "" : value;
+    showCustomInterval(prefix);
+  }
+
+  function showCustomInterval(prefix) {
+    const custom = el(`${prefix}-interval`).value === "custom";
+    el(`${prefix}-interval-custom`).hidden = !custom;
+    el(`${prefix}-interval-secs`).disabled = !custom;
+    el(`${prefix}-interval-secs`).required = custom;
+  }
+
+  function readInterval(prefix) {
+    const value = el(`${prefix}-interval`).value;
+    return Number(value === "custom" ? el(`${prefix}-interval-secs`).value : value);
+  }
+
+  // The origin as the server wants it, or why it cannot be one.
+  function checkOrigin(kind, raw) {
+    if (kind === "local") {
+      return /^https?:\/\//i.test(raw) ? { error: "This is a web address. Choose Website above." } : { origin: raw };
+    }
+    if (/^(\/|~|\.{1,2}\/|[a-z]:\\)/i.test(raw)) {
+      return { error: "This is a folder path. Choose Local folder above." };
+    }
+    const origin = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`;
+    return URL.canParse(origin) ? { origin } : { error: "Enter a web address, such as https://docs.example.com/guide." };
+  }
+
+  function showAddError(message, onOrigin) {
+    const box = el("add-source-error");
+    box.textContent = message || "";
+    box.hidden = !message;
+    const input = el("add-origin");
+    if (message && onOrigin) {
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+    } else {
+      input.removeAttribute("aria-invalid");
+    }
+  }
+
   // Add Source Modal
   function setAddSourceKind(kind) {
     state.addSourceKind = kind === "local" ? "local" : "web";
@@ -961,11 +1048,11 @@
     const label = el("add-origin-label");
     const input = el("add-origin");
     if (state.addSourceKind === "local") {
-      label.textContent = "Local Markdown Folder Path";
+      label.textContent = "Folder path";
       input.placeholder = "/path/to/markdown/folder";
     } else {
-      label.textContent = "Documentation URL";
-      input.placeholder = "docs.example.com/guide (include scheme)";
+      label.textContent = "Web address";
+      input.placeholder = "https://docs.example.com/guide";
     }
     document.querySelectorAll("#add-source-dialog .web-only-field").forEach((node) => {
       const hide = state.addSourceKind === "local";
@@ -978,13 +1065,11 @@
 
   function openAddSourceModal() {
     const dialog = el("add-source-dialog");
-    const errorBox = el("add-source-error");
     el("add-source-form").reset();
-    if (errorBox) {
-      errorBox.hidden = true;
-      errorBox.textContent = "";
-    }
+    showAddError("");
+    state.addSeq += 1;
     setAddSourceKind("web");
+    setIntervalField("add", 86400);
     if (dialog && typeof dialog.showModal === "function") {
       dialog.showModal();
     }
@@ -999,14 +1084,17 @@
 
   async function handleAddSourceSubmit(event) {
     event.preventDefault();
-    const errorBox = el("add-source-error");
     const submitBtn = el("btn-submit-add-source");
-    errorBox.hidden = true;
+    showAddError("");
 
-    const origin = el("add-origin").value.trim();
+    const { origin, error } = checkOrigin(state.addSourceKind, el("add-origin").value.trim());
+    if (error) {
+      showAddError(error, true);
+      return;
+    }
     const name = el("add-name").value.trim();
     const tagsRaw = el("add-tags").value.trim();
-    const intervalVal = Number(el("add-interval").value);
+    const intervalVal = readInterval("add");
     const maxPagesVal = Number(el("add-max-pages").value);
     const maxDepthVal = Number(el("add-max-depth").value);
     const safetyLevel = el("add-safety-level").value;
@@ -1014,7 +1102,8 @@
 
     const payload = {
       origin,
-      sync_now: syncNow,
+      // The Sync starts with its own request: this one would only answer when it ends.
+      sync_now: false,
     };
     if (name) payload.name = name;
     if (safetyLevel) payload.safety_level = safetyLevel;
@@ -1040,17 +1129,25 @@
     submitBtn.disabled = true;
     saveBtn.disabled = true;
     (syncNow ? submitBtn : saveBtn).textContent = syncNow ? "Adding…" : "Saving…";
+    // A dialog closed and opened again belongs to another Source: leave that one alone.
+    const seq = state.addSeq;
     try {
       const created = await apiRequest("/api/sources", {
         method: "POST",
         body: payload,
       });
-      closeAddSourceModal();
-      showToast(`Added source ${created.source.name}`);
+      if (seq === state.addSeq) closeAddSourceModal();
+      const { id, name: createdName } = created.source;
+      const started = syncNow && (await startSync(id, createdName));
+      showToast(started ? `Added ${createdName}; its first Sync is running` : `Added ${createdName}`);
       await loadSourcesView();
+      // The first Source replaces the first-run panel, and with it the button that had focus.
+      if (focusIsLost()) {
+        el("sources-tbody").querySelector(`tr[data-source-id="${id}"] a`)?.focus();
+      }
     } catch (err) {
-      errorBox.textContent = err.message;
-      errorBox.hidden = false;
+      if (seq === state.addSeq) showAddError(err.message, true);
+      else showToast(`${origin}: ${err.message}`, true);
     } finally {
       submitBtn.disabled = false;
       saveBtn.disabled = false;
@@ -1090,7 +1187,7 @@
       el("edit-source-name").textContent = s.name;
       el("edit-safety-level").value = s.safety_level;
       el("edit-tags").value = (s.tags || []).join(", ");
-      el("edit-interval").value = String(s.refresh_interval_secs);
+      setIntervalField("edit", s.refresh_interval_secs);
       el("edit-max-pages").value = String(s.max_pages);
       el("edit-max-depth").value = String(s.max_depth);
       el("edit-render-js").value = s.render_js ? "true" : "false";
@@ -1122,7 +1219,7 @@
     if (level !== s.safety_level) payload.safety_level = level;
     const tags = splitTags(el("edit-tags").value);
     if (!sameList(tags, s.tags || [])) payload.tags = tags;
-    const interval = Number(el("edit-interval").value);
+    const interval = readInterval("edit");
     if (Number.isFinite(interval) && interval >= 0 && interval !== s.refresh_interval_secs) {
       payload.refresh_interval_secs = interval;
     }
@@ -1169,6 +1266,7 @@
       });
       closeEditSourceModal();
       if (result && result.status === "syncing") {
+        state.syncsStarted.add(s.id);
         showToast(`Saved ${s.name}; Sync started`);
       } else if (result && result.notice) {
         showToast(result.notice);
@@ -1205,111 +1303,218 @@
     }
   }
 
-  async function loadBrowserView() {
-    if (!state.sources.length) {
+  // Bring the Browser in line with the hash: the filters, the list, then the open Page.
+  async function loadBrowserView({ refresh = false } = {}) {
+    if (!state.sourcesLoaded) {
       try {
         await fetchSources();
       } catch {
-        // Handled below
+        // The Page list below reports a lost server.
       }
     }
-    const params = parseHashParams();
-    const sourceParam = params.get("source");
-    const statusParam = params.get("status");
-    const sourceSelect = el("browser-source-select");
-    const statusSelect = el("browser-status-select");
+    const params = readBrowserParams();
+    const known = state.sources.some((s) => String(s.id) === params.source);
+    const unknownSource = params.source !== "" && state.sources.length > 0 && !known;
+    el("browser-source-missing").hidden = !unknownSource;
+    if (!known) params.source = "";
+    el("browser-source-select").value = params.source;
+    el("browser-status-select").value = params.status;
+    const input = el("browser-search-input");
+    if (input.value.trim() !== params.q) input.value = params.q;
+    el("btn-clear-browser-search").hidden = !input.value;
 
-    if (sourceParam && sourceSelect && state.sources.some((s) => String(s.id) === sourceParam)) {
-      sourceSelect.value = sourceParam;
+    const filter = JSON.stringify([params.source, params.status, params.q]);
+    if (refresh || filter !== state.browserFilter) {
+      if (!(await searchBrowserPages(params, filter))) return;
     }
-    if (statusSelect) {
-      if (statusParam && VALID_PAGE_STATUSES.includes(statusParam)) {
-        statusSelect.value = statusParam;
-      } else if (sourceParam && !params.has("status")) {
-        statusSelect.value = "";
-      }
-    }
-    await searchBrowserPages();
+    await showBrowserPage(readBrowserParams().page);
   }
 
-  async function searchBrowserPages() {
-    const sourceId = el("browser-source-select").value;
-    const status = el("browser-status-select").value;
-    const q = el("browser-search-input").value.trim();
+  // Read the filter controls into the hash. Typing replaces the entry, a choice adds one.
+  function applyBrowserFilters(replace) {
+    const hash = browserHash({
+      source: el("browser-source-select").value,
+      status: el("browser-status-select").value,
+      q: el("browser-search-input").value.trim(),
+    });
+    if (hash !== window.location.hash) {
+      window.history[replace ? "replaceState" : "pushState"](null, "", hash);
+    }
+    void loadBrowserView();
+  }
+
+  async function searchBrowserPages(params, filter) {
     const listEl = el("browser-page-list");
     const countEl = el("browser-page-count");
     // Only the latest search may render: a slower, superseded response is dropped.
     const seq = ++state.browserSearchSeq;
+    listEl.setAttribute("aria-busy", "true");
+    if (!state.browserPages.length) listEl.innerHTML = '<div class="empty-state">Loading Pages…</div>';
 
     try {
-      const params = new URLSearchParams();
-      if (sourceId) params.set("source", sourceId);
-      if (status) params.set("status", status);
-      if (q) params.set("q", q);
-      const qs = params.toString();
+      const query = new URLSearchParams();
+      if (params.source) query.set("source", params.source);
+      if (params.status) query.set("status", params.status);
+      if (params.q) query.set("q", params.q);
+      const qs = query.toString();
       const list = await fetchPageList(`/api/pages${qs ? `?${qs}` : ""}`);
-      if (seq !== state.browserSearchSeq) return;
+      if (seq !== state.browserSearchSeq) return false;
 
+      state.browserFilter = filter;
       state.browserPages = list.pages;
       countEl.textContent = formatPageCount(list);
-      renderBrowserPageList();
-
-      if (state.browserPages.length) {
-        const keepCurrent = state.browserPages.some((p) => p.id === state.selectedPageId);
-        const nextId = keepCurrent ? state.selectedPageId : state.browserPages[0].id;
-        await loadPageDetail(nextId);
-      } else {
-        state.selectedPageId = null;
-        state.currentPageDetail = null;
-        el("browser-detail").innerHTML =
-          '<div class="empty-state">No pages matched the current filter.</div>';
-      }
+      el("browser-announce").textContent = `${formatPageCount(list)} Pages found`;
+      renderBrowserPageList(params);
+      listEl.scrollTop = 0;
+      return true;
     } catch (err) {
-      if (seq !== state.browserSearchSeq) return;
-      listEl.innerHTML = `<div class="empty-state">Failed to load pages: ${escapeHtml(err.message)}</div>`;
+      if (seq !== state.browserSearchSeq) return false;
+      state.browserFilter = null;
+      state.browserPages = [];
+      countEl.textContent = "–";
+      listEl.innerHTML = errorBlock(err.message, "browser");
+      state.currentPageDetail = null;
+      el("browser-detail").innerHTML = "";
+      return false;
+    } finally {
+      if (seq === state.browserSearchSeq) listEl.removeAttribute("aria-busy");
     }
   }
 
-  function renderBrowserPageList() {
+  function renderBrowserPageList(params) {
     const listEl = el("browser-page-list");
     if (!state.browserPages.length) {
-      listEl.innerHTML = '<div class="empty-state">No pages found.</div>';
+      const filtered = params.source || params.status || params.q;
+      if (!state.sources.length) {
+        listEl.innerHTML = '<div class="empty-state"><p>This vault has no Sources yet.</p><a class="btn btn-secondary btn-sm" href="#sources">Add a Source</a></div>';
+      } else if (filtered) {
+        const what = params.q ? `No Pages match “${escapeHtml(params.q)}”` : "No Pages match";
+        const where = params.source || params.status ? " with these filters" : "";
+        listEl.innerHTML = `<div class="empty-state"><p>${what}${where}.</p><a class="btn btn-secondary btn-sm" href="#browser">Clear filters</a></div>`;
+      } else {
+        listEl.innerHTML = '<div class="empty-state"><p>No Pages stored yet. Sync a Source to fill the vault.</p><a class="btn btn-secondary btn-sm" href="#sources">Go to Sources</a></div>';
+      }
       return;
     }
 
-    listEl.innerHTML = state.browserPages
+    listEl.innerHTML = `<ul class="page-items">${state.browserPages
       .map((p) => {
-        const selectedClass = p.id === state.selectedPageId ? " selected" : "";
-        const httpMeta =
+        const http =
           p.status === "error" && p.http_status !== null && p.http_status !== undefined
-            ? `<span class="mono">HTTP ${escapeHtml(p.http_status)}</span>`
+            ? `<span>HTTP ${escapeHtml(p.http_status)}</span>`
             : "";
-        const titleText = p.title || p.uri;
-        return `<button type="button" class="page-item${selectedClass}" data-page-id="${p.id}" role="option" aria-selected="${p.id === state.selectedPageId}">
-          <span class="page-item-title" title="${escapeHtml(titleText)}">${escapeHtml(titleText)}</span>
+        const title = escapeHtml(p.title || p.uri);
+        const badge = p.status === "active" ? "" : renderStatusBadge(p.status);
+        const source = params.source ? "" : `<span class="page-item-source">${escapeHtml(p.source_name)}</span>`;
+        return `<li><a class="page-item" data-page-id="${p.id}" href="${escapeHtml(browserHash({ ...params, page: p.id }))}">
+          <span class="page-item-title">${title}</span>
           <span class="page-item-uri" title="${escapeHtml(p.uri)}">${escapeHtml(p.uri)}</span>
-          <span class="page-item-meta">
-            ${renderStatusBadge(p.status)}
-            ${httpMeta}
-            <span>${formatNumber(p.word_count)} words</span>
-          </span>
-        </button>`;
+          <span class="page-item-meta">${badge}${http}${source}<span>${formatNumber(p.word_count)} words</span></span>
+        </a></li>`;
       })
-      .join("");
+      .join("")}</ul>`;
   }
 
-  async function loadPageDetail(pageId) {
+  // Marks the open Page in place: the list is not rebuilt, so focus and scroll stay.
+  function markSelectedPage(pageId) {
+    el("browser-page-list").querySelectorAll(".page-item").forEach((item) => {
+      const selected = Number(item.dataset.pageId) === pageId;
+      item.classList.toggle("selected", selected);
+      if (selected) item.setAttribute("aria-current", "true");
+      else item.removeAttribute("aria-current");
+    });
+  }
+
+  const narrowBrowser = window.matchMedia("(max-width: 767px)");
+
+  // Wide screens show the first Page when the hash names none; a narrow one shows the list.
+  async function showBrowserPage(requested) {
+    const split = el("browser-split");
+    const cameFrom = split.classList.contains("shows-page") ? state.selectedPageId : null;
+    split.classList.toggle("shows-page", requested !== null);
+    const pageId = requested ?? (narrowBrowser.matches ? null : state.browserPages[0]?.id ?? null);
+
+    if (pageId === null) {
+      state.detailSeq += 1;
+      state.selectedPageId = null;
+      state.currentPageDetail = null;
+      markSelectedPage(null);
+      el("browser-detail").innerHTML = '<div class="empty-state">Pick a Page to read it here.</div>';
+      if (cameFrom && narrowBrowser.matches) {
+        el("browser-page-list").querySelector(`[data-page-id="${cameFrom}"]`)?.focus();
+      }
+      updateDocumentTitle();
+      return;
+    }
+    if (state.currentPageDetail?.id === pageId) {
+      markSelectedPage(pageId);
+      updateDocumentTitle(state.currentPageDetail.title || state.currentPageDetail.uri);
+      return;
+    }
+    await loadPageDetail(pageId, requested !== null);
+  }
+
+  async function loadPageDetail(pageId, chosen) {
     state.selectedPageId = pageId;
-    renderBrowserPageList();
+    markSelectedPage(pageId);
     const detailEl = el("browser-detail");
+    // A slower response for a Page the user already left is dropped.
+    const seq = ++state.detailSeq;
+    detailEl.setAttribute("aria-busy", "true");
 
     try {
       const page = await apiRequest(`/api/pages/${pageId}`);
+      if (seq !== state.detailSeq) return;
       state.currentPageDetail = page;
       renderPageDetail(page);
+      if (state.view === "browser") updateDocumentTitle(page.title || page.uri);
     } catch (err) {
-      detailEl.innerHTML = `<div class="empty-state">Failed to load page: ${escapeHtml(err.message)}</div>`;
+      if (seq !== state.detailSeq) return;
+      state.currentPageDetail = null;
+      const gone = /not found/i.test(err.message);
+      detailEl.innerHTML = `${backToListLink()}${
+        gone
+          ? '<div class="empty-state"><p>This Page is no longer in the vault. Its Source may have been removed or synced since.</p></div>'
+          : errorBlock(err.message, "browser")
+      }`;
+    } finally {
+      if (seq === state.detailSeq) {
+        detailEl.removeAttribute("aria-busy");
+        if (chosen) revealDetail();
+      }
     }
+  }
+
+  // Start a newly opened Page at its top; on a narrow screen it replaced the list, so focus follows.
+  function revealDetail() {
+    const split = el("browser-split");
+    const header = document.querySelector(".topbar").offsetHeight;
+    const top = split.getBoundingClientRect().top;
+    if (narrowBrowser.matches) {
+      window.scrollTo(0, 0);
+      focusDetailTitle();
+      return;
+    }
+    if (top < header) window.scrollBy(0, top - header - 16);
+    // Opened from another view: the control that had focus is hidden now.
+    if (focusIsLost()) {
+      focusDetailTitle();
+    }
+  }
+
+  function focusDetailTitle() {
+    const detail = el("browser-detail");
+    (detail.querySelector("h2") || detail.querySelector(".back-to-list"))?.focus({ preventScroll: true });
+  }
+
+  // True when no visible control has focus: its view was hidden or its element replaced.
+  function focusIsLost() {
+    const active = document.activeElement;
+    return !active || active === document.body || !active.checkVisibility();
+  }
+
+  function backToListLink() {
+    return `<a class="back-to-list btn btn-ghost btn-sm" href="${escapeHtml(browserHash({ ...readBrowserParams(), page: null }))}"><span aria-hidden="true">‹</span> All results</a>`;
   }
 
   // An Error page is one whose `pages.status` is "error", the same rule as the
@@ -1335,70 +1540,97 @@
     return "";
   }
 
-  function renderSectionBody(mdText) {
+  function renderSectionBody(mdText, page) {
     if (state.renderFormat === "raw") {
       return `<pre class="md-block">${escapeHtml(mdText)}</pre>`;
     }
-    return renderMarkdown(mdText);
+    return renderMarkdown(mdText, page);
+  }
+
+  function renderSection(sec, page, index) {
+    const parts = String(sec.heading_path || "").split(" > ");
+    const heading = sec.heading || parts[parts.length - 1];
+    // Text before the first heading is stored under the name "(Intro)".
+    const title = !heading || heading === "(Intro)" ? "Introduction" : heading;
+    const parents = parts.slice(0, -1).join(" › ");
+    const words = Number(sec.word_count || 0);
+    const body = String(sec.content_md || "");
+    // The first section mostly repeats the Page title, which is right above it.
+    const repeated = index === 0 && title === page.title ? " sr-only" : "";
+    const parentHtml = parents ? `<span class="section-path">${escapeHtml(parents)}</span>` : "";
+    return `<section class="doc-section">
+        <header class="section-head${repeated}">
+          ${parentHtml}
+          <h3 class="section-title" data-md-slug="${escapeHtml(slugify(title))}">${escapeHtml(title)}</h3>
+          ${words ? `<span class="section-words">${formatNumber(words)} words</span>` : ""}
+        </header>
+        ${body.trim() ? renderSectionBody(body, page) : ""}
+      </section>`;
+  }
+
+  function renderToggle(label, attribute, current, options) {
+    const buttons = options
+      .map(
+        ([value, text]) =>
+          `<button type="button" class="segmented-btn${value === current ? " active" : ""}" ${attribute}="${value}" aria-pressed="${value === current}">${text}</button>`
+      )
+      .join("");
+    return `<div class="segmented segmented-sm" role="group" aria-label="${label}">${buttons}</div>`;
   }
 
   function renderPageDetail(page) {
     const detailEl = el("browser-detail");
     const sections = Array.isArray(page.sections) ? page.sections : [];
-    const mode = state.detailMode;
-    const isRendered = state.renderFormat === "rendered";
-
-    const sectionsHtml = sections.length
-      ? sections
-          .map((sec) => {
-            const label = sec.heading_path || sec.heading || "Intro";
-            const words = Number(sec.word_count || 0);
-            const rawBody = String(sec.content_md || "");
-            if (words === 0 && !rawBody.trim()) {
-              return `<div class="section-divider">
-                <span class="section-breadcrumb">${escapeHtml(label)}</span>
-                <span class="muted-meta">Section group</span>
-              </div>`;
-            }
-            return `<div class="section-card">
-              <div class="section-card-header">
-                <span class="section-breadcrumb">${escapeHtml(label)}</span>
-                <span class="muted-meta">${formatNumber(words)} words</span>
-              </div>
-              ${renderSectionBody(rawBody)}
-            </div>`;
-          })
-          .join("")
-      : '<div class="empty-state">No heading sections extracted for this page.</div>';
-
-    const contentHtml =
-      mode === "full" ? renderSectionBody(page.content_md) : sectionsHtml;
+    const isWeb = /^https?:\/\//i.test(page.uri);
+    const uri = escapeHtml(page.uri);
 
     detailEl.innerHTML = `
+      ${backToListLink()}
       <div class="detail-header">
-        <div class="detail-title-row">
-          <h2 class="detail-title">${escapeHtml(page.title || page.uri)}</h2>
-          <div class="detail-controls">
-            <button type="button" class="btn btn-xs ${isRendered ? "btn-primary" : "btn-secondary"}" data-render-format="rendered" aria-pressed="${isRendered}">Rendered</button>
-            <button type="button" class="btn btn-xs ${!isRendered ? "btn-primary" : "btn-secondary"}" data-render-format="raw" aria-pressed="${!isRendered}">Raw</button>
-            <button type="button" class="btn btn-xs ${mode === "sections" ? "btn-primary" : "btn-secondary"}" data-detail-mode="sections" aria-pressed="${mode === "sections"}">Sections (${sections.length})</button>
-            <button type="button" class="btn btn-xs ${mode === "full" ? "btn-primary" : "btn-secondary"}" data-detail-mode="full" aria-pressed="${mode === "full"}">Full Doc</button>
-            <button type="button" class="btn btn-secondary btn-xs" data-action="copy-page-md">Copy MD</button>
-          </div>
-        </div>
-        <div class="source-origin">${escapeHtml(page.uri)}</div>
+        <h2 class="detail-title" tabindex="-1">${escapeHtml(page.title || page.uri)}</h2>
+        <div class="source-origin">${isWeb ? `<a href="${uri}" target="_blank" rel="noopener noreferrer">${uri}</a>` : uri}</div>
         <div class="detail-meta-row">
-          <span class="badge badge-kind">${escapeHtml(page.source_name)}</span>
+          <a href="${browserHash({ source: page.source_id })}">${escapeHtml(page.source_name)}</a>
           ${renderStatusBadge(page.status)}
           <span>${formatNumber(page.word_count)} words</span>
-          <span class="mono" title="${escapeHtml(formatTimestamp(page.last_changed_at))}">Changed ${escapeHtml(formatRelativeTime(page.last_changed_at))}</span>
+          <span title="${escapeHtml(formatTimestamp(page.last_changed_at))}">Changed ${escapeHtml(formatRelativeTime(page.last_changed_at))}</span>
+          <span title="${escapeHtml(formatTimestamp(page.last_checked_at))}">Checked ${escapeHtml(formatRelativeTime(page.last_checked_at))}</span>
         </div>
         ${renderPageStatusBanner(page)}
         <div class="safety-panel" id="page-safety-panel" hidden></div>
+        <div class="detail-controls">
+          ${renderToggle("Text format", "data-render-format", state.renderFormat, [["rendered", "Rendered"], ["raw", "Markdown"]])}
+          ${renderToggle("Page layout", "data-detail-mode", state.detailMode, [["sections", `Sections (${sections.length})`], ["full", "Full Page"]])}
+          <button type="button" class="btn btn-ghost btn-sm" data-action="copy-page-md">Copy Markdown</button>
+        </div>
       </div>
-      <div class="detail-body">${contentHtml}</div>
+      <div class="detail-body" id="detail-body"></div>
     `;
     renderSafetyPanel(page);
+    renderDetailBody(page);
+  }
+
+  // Only the text: switching format or layout keeps the header, and so the focused toggle.
+  function renderDetailBody(page) {
+    const sections = Array.isArray(page.sections) ? page.sections : [];
+    let html;
+    if (!String(page.content_md || "").trim()) {
+      html = '<div class="empty-state">No text is stored for this Page.</div>';
+    } else if (state.detailMode === "full" || !sections.length) {
+      html = renderSectionBody(page.content_md, page);
+    } else {
+      html = sections.map((sec, i) => renderSection(sec, page, i)).join("");
+    }
+    el("detail-body").innerHTML = html;
+  }
+
+  function setDetailToggle(attribute, value) {
+    el("browser-detail").querySelectorAll(`[${attribute}]`).forEach((btn) => {
+      const active = btn.getAttribute(attribute) === value;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    renderDetailBody(state.currentPageDetail);
   }
 
   // Per-page sanitizer summary, built with textContent only: rule ids come from the vault.
@@ -1437,11 +1669,11 @@
 
   // View 3: Changes & Health
   async function loadChangesView() {
-    if (!state.sources.length) {
+    if (!state.sourcesLoaded) {
       try {
         await fetchSources();
       } catch {
-        // Ignore if unavailable
+        // The two lists below report a lost server.
       }
     }
     await Promise.all([loadRecentChanges(), loadHealthPages()]);
@@ -1497,26 +1729,32 @@
         renderUnifiedDiff(selected);
       }
     } catch (err) {
-      tbody.innerHTML = `<tr><td colspan="3" class="empty-cell">Failed to query changes: ${escapeHtml(err.message)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="3" class="empty-cell">${errorBlock(err.message, "changes")}</td></tr>`;
     }
   }
 
   function renderChangesTable() {
-    const tbody = el("changes-tbody");
-    tbody.innerHTML = state.changesRows
-      .map((row) => {
-        const selected = row.page_id === state.selectedChangePageId;
-        const cls = selected ? "clickable row-selected" : "clickable";
-        return `<tr class="${cls}" data-change-page-id="${row.page_id}" tabindex="0" aria-selected="${selected}">
+    el("changes-tbody").innerHTML = state.changesRows
+      .map(
+        (row) => `<tr class="clickable" data-change-page-id="${row.page_id}">
           <td>
-            <div class="source-name">${escapeHtml(row.title || row.uri)}</div>
+            <button type="button" class="change-select" aria-pressed="false">${escapeHtml(row.title || row.uri)}</button>
             <div class="source-origin">${escapeHtml(row.uri)}</div>
           </td>
-          <td><span class="badge badge-kind">${escapeHtml(row.source_name)}</span></td>
-          <td class="nowrap">${renderTimeCellContent(row.changed_at)}</td>
-        </tr>`;
-      })
+          <td data-label="Source">${escapeHtml(row.source_name)}</td>
+          <td class="nowrap" data-label="Changed">${renderTimeCellContent(row.changed_at)}</td>
+        </tr>`
+      )
       .join("");
+    markSelectedChange();
+  }
+
+  function markSelectedChange() {
+    el("changes-tbody").querySelectorAll("tr[data-change-page-id]").forEach((row) => {
+      const selected = Number(row.dataset.changePageId) === state.selectedChangePageId;
+      row.classList.toggle("row-selected", selected);
+      row.querySelector(".change-select").setAttribute("aria-pressed", String(selected));
+    });
   }
 
   function renderUnifiedDiff(change) {
@@ -1663,9 +1901,14 @@
       state.healthTruncated = list.truncated;
       countEl.textContent = formatPageCount(list);
       populateHealthSourceSelect(list.pages);
-      filterHealthPages(true);
+      filterHealthPages(false);
+      // Back from Inspect: return to the row it was opened from.
+      if (state.returnToHealthPage !== null && focusIsLost()) {
+        el("health-tbody").querySelector(`button[data-page-id="${state.returnToHealthPage}"]`)?.focus();
+      }
+      state.returnToHealthPage = null;
     } catch (err) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">Failed to query health: ${escapeHtml(err.message)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">${errorBlock(err.message, "changes")}</td></tr>`;
     }
   }
 
@@ -1686,13 +1929,17 @@
       const idx = Number(btn.getAttribute("data-preset-idx"));
       const preset = SQL_PRESETS[idx];
       if (!preset) return;
-      input.value = preset.sql;
+      // insertText keeps the query it replaces one Undo away; setting `value` would not.
+      input.focus();
+      input.select();
+      if (!document.execCommand("insertText", false, preset.sql)) input.value = preset.sql;
       void runSqlQuery();
     });
 
     if (!input.value.trim()) {
-      input.value = SQL_PRESETS[0].sql;
+      input.value = window.sessionStorage.getItem(SQL_DRAFT_KEY) || SQL_PRESETS[0].sql;
     }
+    input.addEventListener("input", () => window.sessionStorage.setItem(SQL_DRAFT_KEY, input.value));
   }
 
   async function loadSqlView() {
@@ -1721,24 +1968,33 @@
     truncEl.hidden = true;
 
     if (!sql) {
+      metaEl.textContent = "";
+      state.sqlSeq += 1;
+      state.lastSqlResult = null;
+      setSqlExportButtonsEnabled(false);
+      wrapEl.innerHTML = '<div class="empty-state">Run a query to see its rows.</div>';
       errorEl.textContent = "Enter a read-only SELECT query.";
       errorEl.hidden = false;
       return;
     }
 
+    // Only the latest query may render: a slower, superseded response is dropped.
+    const seq = ++state.sqlSeq;
     metaEl.textContent = "Running…";
+    wrapEl.setAttribute("aria-busy", "true");
     try {
       const res = await apiRequest("/api/query", {
         method: "POST",
         body: { sql, limit },
       });
+      if (seq !== state.sqlSeq) return;
 
       const columns = Array.isArray(res.columns) ? res.columns : [];
       const rows = Array.isArray(res.rows) ? res.rows : [];
       state.lastSqlResult = { columns, rows };
       setSqlExportButtonsEnabled(columns.length > 0 && rows.length > 0);
 
-      metaEl.textContent = `${formatNumber(res.row_count)} rows · ${res.elapsed_ms} ms`;
+      metaEl.textContent = `${formatNumber(res.row_count)} ${res.row_count === 1 ? "row" : "rows"} in ${res.elapsed_ms} ms`;
 
       if (res.truncated && res.truncation_hint) {
         truncEl.textContent = res.truncation_hint;
@@ -1747,12 +2003,15 @@
 
       renderSqlResultsTable(columns, rows, wrapEl);
     } catch (err) {
+      if (seq !== state.sqlSeq) return;
       state.lastSqlResult = null;
       setSqlExportButtonsEnabled(false);
-      metaEl.textContent = "Error";
+      metaEl.textContent = "Query failed";
       errorEl.textContent = err.message;
       errorEl.hidden = false;
-      wrapEl.innerHTML = '<div class="empty-state">Query returned an error.</div>';
+      wrapEl.innerHTML = '<div class="empty-state">No result: the query failed.</div>';
+    } finally {
+      if (seq === state.sqlSeq) wrapEl.removeAttribute("aria-busy");
     }
   }
 
@@ -1848,10 +2107,40 @@
     showToast(`Exported ${formatNumber(rows.length)} rows as JSON`);
   }
 
+  // A local reload ends in milliseconds: without a sign, the button looks dead.
+  async function refreshWithFeedback(button, load) {
+    if (button.getAttribute("aria-disabled") === "true") return;
+    const label = button.querySelector("span");
+    const text = label.textContent;
+    button.setAttribute("aria-disabled", "true");
+    button.classList.add("is-busy");
+    await Promise.all([load(), new Promise((resolve) => window.setTimeout(resolve, 400))]);
+    label.textContent = "Up to date";
+    button.classList.remove("is-busy");
+    window.setTimeout(() => {
+      label.textContent = text;
+      button.removeAttribute("aria-disabled");
+    }, 1200);
+  }
+
   // Event Wiring
   function initEvents() {
-    el("btn-refresh-sources").addEventListener("click", () => void loadSourcesView());
+    el("btn-refresh-sources").addEventListener("click", (e) => void refreshWithFeedback(e.currentTarget, loadSourcesView));
+    el("btn-sync-all").addEventListener("click", () => void syncAllSources());
     el("btn-open-add-source").addEventListener("click", openAddSourceModal);
+    el("btn-first-run-add").addEventListener("click", openAddSourceModal);
+    document.addEventListener("click", (event) => {
+      const retry = event.target.closest("button[data-retry]")?.dataset.retry;
+      if (retry === "sources") void loadSourcesView();
+      if (retry === "browser") void loadBrowserView({ refresh: true });
+      if (retry === "changes") void loadChangesView();
+    });
+    // Come back to a tab: catch up once, and go on polling if a Sync still runs.
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) window.clearTimeout(state.pollTimer);
+      else if (state.view === "sources") void loadSourcesView();
+      else schedulePoll();
+    });
     el("btn-close-add-source").addEventListener("click", closeAddSourceModal);
     el("btn-cancel-add-source").addEventListener("click", closeAddSourceModal);
     el("add-source-form").addEventListener("submit", (e) => void handleAddSourceSubmit(e));
@@ -1865,10 +2154,9 @@
 
     el("btn-close-size-breakdown").addEventListener("click", () => el("size-breakdown-dialog").close());
 
-    // Backdrop light-dismiss fallback for browsers without native `closedby="any"`
+    // Backdrop light-dismiss fallback for browsers without native `closedby="any"`. The two
+    // forms leave it out: a stray click must not throw away what was typed.
     [
-      el("add-source-dialog"),
-      el("edit-source-dialog"),
       el("confirm-delete-dialog"),
       el("size-breakdown-dialog"),
     ].forEach((dlg) => {
@@ -1883,7 +2171,21 @@
     document.querySelectorAll("#add-source-dialog .segmented-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         setAddSourceKind(btn.getAttribute("data-kind"));
+        showAddError("");
       });
+    });
+
+    el("add-origin").addEventListener("input", () => showAddError(""));
+    ["add", "edit"].forEach((prefix) => {
+      el(`${prefix}-interval`).addEventListener("change", () => {
+        showCustomInterval(prefix);
+        if (el(`${prefix}-interval`).value === "custom") el(`${prefix}-interval-secs`).focus();
+      });
+    });
+
+    document.querySelector(".skip-link").addEventListener("click", (event) => {
+      event.preventDefault();
+      el("main-content").focus();
     });
 
     el("sources-tbody").addEventListener("click", (e) => void handleSourcesTableClick(e));
@@ -1895,50 +2197,67 @@
 
     el("browser-filter-form").addEventListener("submit", (e) => {
       e.preventDefault();
-      if (searchTimer !== null) window.clearTimeout(searchTimer);
-      void searchBrowserPages();
+      window.clearTimeout(searchTimer);
+      applyBrowserFilters(true);
     });
-    el("browser-source-select").addEventListener("change", () => void searchBrowserPages());
-    el("browser-status-select").addEventListener("change", () => void searchBrowserPages());
+    el("browser-source-select").addEventListener("change", () => applyBrowserFilters(false));
+    el("browser-status-select").addEventListener("change", () => applyBrowserFilters(false));
 
-    if (searchInput && clearSearchBtn) {
-      searchInput.addEventListener("input", () => {
-        clearSearchBtn.hidden = !searchInput.value;
-        if (searchTimer !== null) window.clearTimeout(searchTimer);
-        searchTimer = window.setTimeout(() => {
-          void searchBrowserPages();
-        }, 220);
-      });
+    searchInput.addEventListener("input", () => {
+      clearSearchBtn.hidden = !searchInput.value;
+      window.clearTimeout(searchTimer);
+      searchTimer = window.setTimeout(() => applyBrowserFilters(true), 220);
+    });
+    clearSearchBtn.addEventListener("click", () => {
+      window.clearTimeout(searchTimer);
+      searchInput.value = "";
+      clearSearchBtn.hidden = true;
+      searchInput.focus();
+      applyBrowserFilters(true);
+    });
+    narrowBrowser.addEventListener("change", () => {
+      if (state.view === "browser") void loadBrowserView();
+    });
 
-      clearSearchBtn.addEventListener("click", () => {
-        searchInput.value = "";
-        clearSearchBtn.hidden = true;
-        searchInput.focus();
-        void searchBrowserPages();
-      });
-    }
-
-    el("browser-page-list").addEventListener("click", (event) => {
-      const item = event.target.closest("button[data-page-id]");
-      if (!item) return;
-      const pageId = Number(item.getAttribute("data-page-id"));
-      if (Number.isFinite(pageId)) {
-        void loadPageDetail(pageId);
-      }
+    // The Page links work with Tab and Enter; the arrow keys step through them faster.
+    el("browser-page-list").addEventListener("keydown", (event) => {
+      const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+      const item = event.target.closest(".page-item");
+      if (!step || !item) return;
+      const items = [...el("browser-page-list").querySelectorAll(".page-item")];
+      const next = items[items.indexOf(item) + step];
+      if (!next) return;
+      event.preventDefault();
+      next.focus();
     });
 
     el("browser-detail").addEventListener("click", (event) => {
       const modeBtn = event.target.closest("button[data-detail-mode]");
       if (modeBtn && state.currentPageDetail) {
         state.detailMode = modeBtn.getAttribute("data-detail-mode") || "sections";
-        renderPageDetail(state.currentPageDetail);
+        setDetailToggle("data-detail-mode", state.detailMode);
         return;
       }
 
       const fmtBtn = event.target.closest("button[data-render-format]");
       if (fmtBtn && state.currentPageDetail) {
         state.renderFormat = fmtBtn.getAttribute("data-render-format") || "rendered";
-        renderPageDetail(state.currentPageDetail);
+        setDetailToggle("data-render-format", state.renderFormat);
+        return;
+      }
+
+      const anchor = event.target.closest("a[data-md-anchor]");
+      if (anchor) {
+        event.preventDefault();
+        const slug = anchor.getAttribute("data-md-anchor");
+        const heading = [...el("detail-body").querySelectorAll("[data-md-slug]")].find((h) => h.dataset.mdSlug === slug);
+        if (heading) {
+          heading.tabIndex = -1;
+          heading.scrollIntoView();
+          heading.focus({ preventScroll: true });
+        } else {
+          showToast("This Page has no such heading");
+        }
         return;
       }
 
@@ -1968,25 +2287,15 @@
       const found = state.changesRows.find((r) => r.page_id === pageId);
       if (found) {
         state.selectedChangePageId = found.page_id;
-        renderChangesTable();
+        markSelectedChange();
         renderUnifiedDiff(found);
       }
     }
 
-    el("btn-refresh-changes").addEventListener("click", () => void loadChangesView());
+    el("btn-refresh-changes").addEventListener("click", (e) => void refreshWithFeedback(e.currentTarget, loadChangesView));
     el("changes-tbody").addEventListener("click", (event) => {
       selectChangeRow(event.target.closest("tr[data-change-page-id]"));
     });
-    el("changes-tbody").addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        const row = event.target.closest("tr[data-change-page-id]");
-        if (row) {
-          event.preventDefault();
-          selectChangeRow(row);
-        }
-      }
-    });
-
     const diffWrapBtn = el("btn-toggle-diff-wrap");
     if (diffWrapBtn) {
       diffWrapBtn.addEventListener("click", () => {
@@ -2030,6 +2339,7 @@
       const sourceId = matched ? matched.id : rawSourceId || "";
       const status = btn.getAttribute("data-status") || "";
       const pageId = Number(btn.getAttribute("data-page-id"));
+      state.returnToHealthPage = pageId;
       navigateToBrowser(sourceId, status, pageId);
     });
 
