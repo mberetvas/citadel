@@ -37,13 +37,15 @@ fn ci_workflow_runs_the_checks_gate_on_prs() {
 
 /// The only required status check is the `ci-ok` aggregate, so the job layout can change without
 /// touching the ruleset. GitHub counts a skipped required check as passed, so `ci-ok` must always
-/// run and fail itself when any job it needs failed or was cancelled.
+/// run and fail itself when any job it needs failed or was cancelled. `test-macos` runs beside it:
+/// GitHub can take 15 minutes to find a macOS runner, or never find one.
 #[test]
 fn ci_workflow_gates_merges_through_one_aggregate_job() {
     let ci = read_repo_file(".github/workflows/ci.yml");
     for needle in [
         "  ci-ok:",
-        "needs: [changes, lint, test, test-lite, test-macos]",
+        "  test-macos:",
+        "needs: [changes, lint, test, test-lite]",
         "if: always()",
         "contains(needs.*.result, 'failure')",
         "contains(needs.*.result, 'cancelled')",
@@ -162,8 +164,8 @@ fn release_workflow_matches_update_asset_contract() {
         "ubuntu-22.04",
         "ubuntu-22.04-arm",
         "cargo build --release --locked --target",
-        "citadel-$GITHUB_REF_NAME-${{ matrix.target }}.tar.gz",
-        "-C target/${{ matrix.target }}/release citadel",
+        "citadel-$GITHUB_REF_NAME-$target.tar.gz",
+        "-C \"target/$target/release\" citadel",
         "sha256sum *.tar.gz > checksums.sha256",
         "gh release create",
         "contents: write",
@@ -175,6 +177,11 @@ fn release_workflow_matches_update_asset_contract() {
         "release.yml must guard tag == v<Cargo.toml version>"
     );
     assert!(!rel.contains("windows"), "Windows is out of scope");
+    assert_eq!(
+        rel.matches("os: macos-latest").count(),
+        1,
+        "both macOS targets share one job: each macOS runner is another wait in the queue"
+    );
     assert!(
         !rel.contains("'v*'"),
         "a pre-release tag like v1.0.0-rc.1 must not publish a Latest release"

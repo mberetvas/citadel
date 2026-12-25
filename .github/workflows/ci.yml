@@ -101,6 +101,7 @@ jobs:
 
   # One macOS job: macOS runners queue longest, so it does only what Linux cannot cover, the
   # target_os = "macos" code (launchd, update) under clippy and the default-feature tests.
+  # `ci-ok` does not wait for it: check its result on main before tagging a release.
   test-macos:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -123,7 +124,7 @@ jobs:
   # job always runs and fails itself when a job it needs failed or was cancelled. Skipped jobs
   # (a prose-only PR) pass.
   ci-ok:
-    needs: [changes, lint, test, test-lite, test-macos]
+    needs: [changes, lint, test, test-lite]
     if: always()
     runs-on: ubuntu-latest
     steps:
