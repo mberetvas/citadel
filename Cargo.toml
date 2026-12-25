@@ -1,6 +1,6 @@
 [package]
 name = "citadel"
-version = "0.11.2"
+version = "0.12.0"
 edition = "2024"
 description = "Local knowledge vault and MCP server for web documentation and Markdown folders"
 license = "Apache-2.0"

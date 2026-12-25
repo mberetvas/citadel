@@ -2236,3 +2236,46 @@ async fn sync_summary_reports_the_live_safety_level_not_a_stale_snapshot() {
     );
     assert_eq!(summary.safety_level, SafetyLevel::High);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_syncs_wait_for_each_other_instead_of_failing() {
+    let vault = tempfile::tempdir().expect("vault tempdir");
+    let docs = tempfile::tempdir().expect("docs tempdir");
+    let lifecycle = SourceLifecycle::new(VaultConfig::new(vault.path()));
+    let mut names = Vec::new();
+    for i in 0..16 {
+        let folder = docs.path().join(format!("folder-{i}"));
+        std::fs::create_dir(&folder).expect("create folder");
+        for page in 0..8 {
+            std::fs::write(
+                folder.join(format!("{page}.md")),
+                format!("# Page {page}\n\nText.\n"),
+            )
+            .expect("write page");
+        }
+        let added = lifecycle
+            .add(
+                AddSourceParams {
+                    origin: folder.to_string_lossy().into_owned(),
+                    name: Some(format!("folder-{i}")),
+                    ..Default::default()
+                },
+                false,
+                MutationPolicy::TrustedHuman,
+            )
+            .await
+            .expect("add source");
+        names.push(added.source.name);
+    }
+
+    let syncs: Vec<_> = names
+        .into_iter()
+        .map(|name| {
+            let lifecycle = lifecycle.clone();
+            tokio::spawn(async move { lifecycle.sync(&name, false).await })
+        })
+        .collect();
+    for sync in syncs {
+        sync.await.expect("sync task").expect("a parallel sync");
+    }
+}

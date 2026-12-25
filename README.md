@@ -28,10 +28,10 @@ Launch the embedded offline Web UI with `citadel ui` (or open `http://127.0.0.1:
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="Docs/assets/screenshots/sources-dark.png">
-        <img src="Docs/assets/screenshots/sources-light.png" alt="Citadel Sources view showing KPI cards and indexed web and local sources">
+        <img src="Docs/assets/screenshots/sources-light.png" alt="Citadel Sources view showing vault totals and the registered websites and folders">
       </picture>
       <br />
-      <strong>Sources</strong> — Track web docs and local Markdown folders, page counts, word totals, safety levels, and one-click Syncs.
+      <strong>Sources</strong> — Track web docs and local Markdown folders, page counts, word totals and safety levels; start a Sync and follow it to its result.
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -39,7 +39,7 @@ Launch the embedded offline Web UI with `citadel ui` (or open `http://127.0.0.1:
         <img src="Docs/assets/screenshots/browser-light.png" alt="Citadel Knowledge Browser view with FTS5 search and structured Markdown sections">
       </picture>
       <br />
-      <strong>Knowledge Browser</strong> — Filter by source or status, search with FTS5, and inspect heading-level sections or raw Markdown.
+      <strong>Knowledge Browser</strong> — Filter by source or status, search with FTS5, and read Pages as rendered or raw Markdown, with an outline and marked matches.
     </td>
   </tr>
   <tr>
@@ -54,7 +54,7 @@ Launch the embedded offline Web UI with `citadel ui` (or open `http://127.0.0.1:
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="Docs/assets/screenshots/sql-dark.png">
-        <img src="Docs/assets/screenshots/sql-light.png" alt="Citadel SQL Explorer view running a read-only SQLite query with preset pills">
+        <img src="Docs/assets/screenshots/sql-light.png" alt="Citadel SQL Explorer view running a read-only SQLite query with preset queries">
       </picture>
       <br />
       <strong>SQL Explorer</strong> — Run read-only SQLite + FTS5 queries through the same guarded engine used by MCP.
