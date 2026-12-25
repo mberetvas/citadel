@@ -25,6 +25,12 @@ pub const DEFAULT_QUERY_TIMEOUT_MS: u64 = 5000;
 /// Default serialized JSON payload cap in bytes (100 KB).
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 100 * 1024;
 
+/// The most heap SQLite may use, for all its connections in this process together. The timeout
+/// and the caps on rows and payload cannot stop one function call from allocating gigabytes.
+/// Process-wide because SQLite has no limit per connection: a Sync running beside a greedy
+/// query can fail too, which is better than exhausting the machine.
+const SQLITE_HEAP_LIMIT_MIB: usize = 512;
+
 const ROW_TRUNCATION_HINT: &str =
     "Result truncated at row limit; refine your query or increase limit (max 200).";
 
@@ -138,6 +144,11 @@ pub fn execute_readonly_query_with_options(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.execute_batch("PRAGMA busy_timeout = 3000; PRAGMA query_only = ON;")?;
+    // Layer 4: memory. Before the authorizer, which denies PRAGMAs.
+    conn.execute_batch(&format!(
+        "PRAGMA hard_heap_limit = {};",
+        SQLITE_HEAP_LIMIT_MIB * 1024 * 1024
+    ))?;
     // Before the authorizer, which denies this PRAGMA: a vault at another schema version
     // gets an actionable error, not a denied-table or missing-column one.
     check_schema_version(&conn)?;
@@ -222,7 +233,7 @@ pub fn execute_readonly_query_with_options(
             break;
         }
 
-        let mut values = row_to_json_values(row, col_count)?;
+        let mut values = row_to_json_values(row, col_count, row_budget)?;
         let row_bytes = serialize_json_len(&values)?;
         let separator_bytes = usize::from(!rows_out.is_empty());
         let next_total = accumulated_rows_bytes
@@ -231,8 +242,11 @@ pub fn execute_readonly_query_with_options(
 
         // Layer 4c: 100 KB serialized JSON payload cap.
         if next_total > row_budget {
-            if rows_out.is_empty() && fit_row_to_budget(&mut values, row_budget)? {
-                rows_out.push(values);
+            if rows_out.is_empty() {
+                let lengths = cell_lengths(row, col_count)?;
+                if fit_row_to_budget(&mut values, &lengths, row_budget)? {
+                    rows_out.push(values);
+                }
             }
             truncated = true;
             truncation_hint = Some(PAYLOAD_TRUNCATION_HINT.to_string());
@@ -556,6 +570,10 @@ fn map_query_error(
         Some(ErrorCode::ReadOnly) => {
             VaultError::InvalidQuery("write operations are disabled on read-only queries".into())
         }
+        Some(ErrorCode::OutOfMemory) => VaultError::InvalidQuery(format!(
+            "query needs more memory than the {SQLITE_HEAP_LIMIT_MIB} MiB SQLite may use; \
+             select fewer or smaller values"
+        )),
         Some(ErrorCode::Unknown) => VaultError::InvalidQuery(err.to_string()),
         _ => match err {
             rusqlite::Error::SqlInputError { msg, .. } => VaultError::InvalidQuery(msg),
@@ -564,19 +582,40 @@ fn map_query_error(
     }
 }
 
-fn row_to_json_values(row: &rusqlite::Row<'_>, col_count: usize) -> Result<Vec<Value>> {
-    let mut values = Vec::with_capacity(col_count);
-    for idx in 0..col_count {
-        let val = match row.get_ref(idx)? {
-            ValueRef::Null => Value::Null,
-            ValueRef::Integer(i) => Value::Number(i.into()),
-            ValueRef::Real(f) => Number::from_f64(f).map_or(Value::Null, Value::Number),
-            ValueRef::Text(bytes) => Value::String(String::from_utf8_lossy(bytes).into_owned()),
-            ValueRef::Blob(bytes) => Value::String(encode_hex_blob(bytes)),
-        };
-        values.push(val);
+fn row_to_json_values(
+    row: &rusqlite::Row<'_>,
+    col_count: usize,
+    budget: usize,
+) -> Result<Vec<Value>> {
+    (0..col_count)
+        .map(|idx| Ok(cell_to_json(row.get_ref(idx)?, budget)))
+        .collect()
+}
+
+/// The full length of each string cell, before `cell_to_json` cuts it.
+fn cell_lengths(row: &rusqlite::Row<'_>, col_count: usize) -> Result<Vec<usize>> {
+    (0..col_count)
+        .map(|idx| {
+            Ok(match row.get_ref(idx)? {
+                ValueRef::Text(bytes) => bytes.len(),
+                ValueRef::Blob(bytes) => 2 + bytes.len() * 2,
+                _ => 0,
+            })
+        })
+        .collect()
+}
+
+/// `value` as JSON. A string or BLOB is copied only until it exceeds `budget`: the row is then
+/// too large whatever follows, and `fit_row_to_budget` shortens or drops it.
+fn cell_to_json<'a>(value: ValueRef<'a>, budget: usize) -> Value {
+    let head = |bytes: &'a [u8]| bytes.get(..=budget).unwrap_or(bytes);
+    match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => Value::Number(i.into()),
+        ValueRef::Real(f) => Number::from_f64(f).map_or(Value::Null, Value::Number),
+        ValueRef::Text(bytes) => Value::String(String::from_utf8_lossy(head(bytes)).into_owned()),
+        ValueRef::Blob(bytes) => Value::String(encode_hex_blob(head(bytes))),
     }
-    Ok(values)
 }
 
 fn encode_hex_blob(bytes: &[u8]) -> String {
@@ -636,13 +675,13 @@ fn serialize_json_len<T: Serialize + ?Sized>(value: &T) -> Result<usize> {
 }
 
 /// Shrink oversized string cells in a single huge first row so it still stays within `budget`.
-fn fit_row_to_budget(values: &mut [Value], budget: usize) -> Result<bool> {
+fn fit_row_to_budget(values: &mut [Value], lengths: &[usize], budget: usize) -> Result<bool> {
     if serialize_json_len(values)? <= budget {
         return Ok(true);
     }
 
     loop {
-        let Some((idx, original)) = find_longest_shrinkable_string(values) else {
+        let Some((idx, original)) = find_longest_shrinkable_string(values, lengths) else {
             return Ok(false);
         };
 
@@ -686,14 +725,14 @@ fn fit_row_to_budget(values: &mut [Value], budget: usize) -> Result<bool> {
     }
 }
 
-fn find_longest_shrinkable_string(values: &[Value]) -> Option<(usize, String)> {
+fn find_longest_shrinkable_string(values: &[Value], lengths: &[usize]) -> Option<(usize, String)> {
     let mut best: Option<(usize, usize)> = None;
     for (idx, val) in values.iter().enumerate() {
         if let Value::String(s) = val
             && s.len() > TRUNCATED_CELL_SUFFIX.len()
-            && best.is_none_or(|(_, best_len)| s.len() > best_len)
+            && best.is_none_or(|(_, best_len)| lengths[idx] > best_len)
         {
-            best = Some((idx, s.len()));
+            best = Some((idx, lengths[idx]));
         }
     }
     best.and_then(|(idx, _)| match &values[idx] {
@@ -1058,6 +1097,36 @@ mod tests {
             "serialized single-row size {} exceeded 100 KB cap",
             serialized_single.len()
         );
+    }
+
+    #[test]
+    fn the_longest_cell_is_the_one_shortened() {
+        let (_dir, db_path) = setup_test_vault();
+        let sql = "SELECT printf('%.*c', 150000, 'a'), printf('%.*c', 300000, 'b')";
+        let result = execute_readonly_query(&db_path, sql, None).expect("two oversized cells");
+        let cell = |i: usize| result.rows[0][i].as_str().expect("text cell");
+        assert!(
+            cell(0).starts_with("aaa"),
+            "the shorter cell keeps its text"
+        );
+        assert_eq!(cell(1), TRUNCATED_CELL_SUFFIX);
+    }
+
+    #[test]
+    fn a_cell_is_copied_only_up_to_the_budget() {
+        let text = "é".repeat(1000);
+        for value in [
+            ValueRef::Text(text.as_bytes()),
+            ValueRef::Text(&[0xff; 1000]),
+            ValueRef::Blob(&[7; 1000]),
+        ] {
+            let cell = cell_to_json(value, 100);
+            let len = cell.as_str().expect("string cell").len();
+            // Over the budget, so the row is still seen as too large, but not by much.
+            assert!((101..=400).contains(&len), "{value:?}: {len}");
+        }
+        assert_eq!(cell_to_json(ValueRef::Text(b"short"), 100), "short");
+        assert_eq!(cell_to_json(ValueRef::Blob(&[1, 255]), 100), "0x01ff");
     }
 
     #[test]

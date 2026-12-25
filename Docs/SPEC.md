@@ -79,7 +79,7 @@ Resolved via `CITADEL_HOME` env var, `--data-dir` flag, or OS defaults (`directo
 |---|---|---|
 | Async runtime | `tokio` (multi-thread, `rt-multi-thread`, `macros`, `signal`, `time`) | Required by `spider` and `axum` |
 | CLI | `clap` (derive) | Type-safe subcommands, help, shell completions |
-| Storage & FTS | `rusqlite` (`bundled`, `modern_sqlite`, `hooks`, `functions`) | Zero system SQLite dependency, FTS5 + authorizer + progress handler |
+| Storage & FTS | `rusqlite` (`bundled`, `functions`, `hooks`) | Zero system SQLite dependency, FTS5 + authorizer + progress handler |
 | Web crawling | `spider` + `spider_transformations` (MIT) | Async crawler, sitemap, politeness, readability + HTML-to-MD, `chrome` feature (default) |
 | Markdown parsing | `pulldown-cmark` | Fast AST heading splitter for `sections` |
 | Hashing & Diffing | `sha2`, `similar` | Normalized SHA-256 content hashes + unified diffs |
@@ -342,6 +342,7 @@ Every SQL statement executed through MCP passes **four layers of defense**:
 3. **Single-statement enforcement:** Rejects multi-statement strings (`;` followed by non-whitespace tokens).
 4. **Resource caps:**
    - **Timeout:** `progress_handler` aborts queries exceeding `5000 ms`.
+   - **Memory limit:** `PRAGMA hard_heap_limit` caps SQLite's heap at 512 MiB for the whole process, so parallel queries share it; a query that needs more fails with an error naming the limit. From the first query on it also covers other SQLite work in the process: a Sync running beside a greedy query can fail for lack of memory. A result cell is copied only up to the payload budget.
    - **Row cap:** Default `limit = 50`, hard max `200` rows (enforced by wrapping or truncating iteration + setting `truncated: true`).
    - **Payload cap:** Hard cap of `100 KB` serialized JSON per tool response (with a clear truncation hint instructing the LLM to select `sections` or `snippet()` instead of full `pages.content_md`).
    - **Untrusted-data notice:** `QueryOptions::untrusted_data_notice`, when set, is returned first in the result as `untrusted_data_notice` (omitted otherwise); its exact serialized bytes come out of the 100 KB cap before rows are budgeted.
