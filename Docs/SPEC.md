@@ -342,6 +342,7 @@ Every SQL statement executed through MCP passes **four layers of defense**:
 3. **Single-statement enforcement:** Rejects multi-statement strings (`;` followed by non-whitespace tokens).
 4. **Resource caps:**
    - **Timeout:** `progress_handler` aborts queries exceeding `5000 ms`.
+   - **Memory limits:** SQLite refuses any string, BLOB or row over 32 MiB (`SQLITE_LIMIT_LENGTH`, twice the 16 MiB ingest ceiling), and more than 100 result columns or function arguments. A query over the value limit gets an error naming it. A result cell is copied only up to the payload budget.
    - **Row cap:** Default `limit = 50`, hard max `200` rows (enforced by wrapping or truncating iteration + setting `truncated: true`).
    - **Payload cap:** Hard cap of `100 KB` serialized JSON per tool response (with a clear truncation hint instructing the LLM to select `sections` or `snippet()` instead of full `pages.content_md`).
    - **Untrusted-data notice:** `QueryOptions::untrusted_data_notice`, when set, is returned first in the result as `untrusted_data_notice` (omitted otherwise); its exact serialized bytes come out of the 100 KB cap before rows are budgeted.
