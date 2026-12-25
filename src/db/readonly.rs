@@ -233,7 +233,7 @@ pub fn execute_readonly_query_with_options(
             break;
         }
 
-        let (mut values, lengths) = row_to_json_values(row, col_count, row_budget)?;
+        let mut values = row_to_json_values(row, col_count, row_budget)?;
         let row_bytes = serialize_json_len(&values)?;
         let separator_bytes = usize::from(!rows_out.is_empty());
         let next_total = accumulated_rows_bytes
@@ -242,8 +242,11 @@ pub fn execute_readonly_query_with_options(
 
         // Layer 4c: 100 KB serialized JSON payload cap.
         if next_total > row_budget {
-            if rows_out.is_empty() && fit_row_to_budget(&mut values, &lengths, row_budget)? {
-                rows_out.push(values);
+            if rows_out.is_empty() {
+                let lengths = cell_lengths(row, col_count)?;
+                if fit_row_to_budget(&mut values, &lengths, row_budget)? {
+                    rows_out.push(values);
+                }
             }
             truncated = true;
             truncation_hint = Some(PAYLOAD_TRUNCATION_HINT.to_string());
@@ -579,38 +582,39 @@ fn map_query_error(
     }
 }
 
-/// The row as JSON, and the full length of each string cell, which `cell_to_json` may cut.
 fn row_to_json_values(
     row: &rusqlite::Row<'_>,
     col_count: usize,
     budget: usize,
-) -> Result<(Vec<Value>, Vec<usize>)> {
-    let mut values = Vec::with_capacity(col_count);
-    let mut lengths = Vec::with_capacity(col_count);
-    for idx in 0..col_count {
-        let cell = row.get_ref(idx)?;
-        lengths.push(match cell {
-            ValueRef::Text(bytes) => bytes.len(),
-            ValueRef::Blob(bytes) => 2 + bytes.len() * 2,
-            _ => 0,
-        });
-        values.push(cell_to_json(cell, budget));
-    }
-    Ok((values, lengths))
+) -> Result<Vec<Value>> {
+    (0..col_count)
+        .map(|idx| Ok(cell_to_json(row.get_ref(idx)?, budget)))
+        .collect()
+}
+
+/// The full length of each string cell, before `cell_to_json` cuts it.
+fn cell_lengths(row: &rusqlite::Row<'_>, col_count: usize) -> Result<Vec<usize>> {
+    (0..col_count)
+        .map(|idx| {
+            Ok(match row.get_ref(idx)? {
+                ValueRef::Text(bytes) => bytes.len(),
+                ValueRef::Blob(bytes) => 2 + bytes.len() * 2,
+                _ => 0,
+            })
+        })
+        .collect()
 }
 
 /// `value` as JSON. A string or BLOB is copied only until it exceeds `budget`: the row is then
 /// too large whatever follows, and `fit_row_to_budget` shortens or drops it.
-fn cell_to_json(value: ValueRef<'_>, budget: usize) -> Value {
-    let head = |bytes: &[u8]| bytes.len().min(budget.saturating_add(1));
+fn cell_to_json<'a>(value: ValueRef<'a>, budget: usize) -> Value {
+    let head = |bytes: &'a [u8]| bytes.get(..=budget).unwrap_or(bytes);
     match value {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(i) => Value::Number(i.into()),
         ValueRef::Real(f) => Number::from_f64(f).map_or(Value::Null, Value::Number),
-        ValueRef::Text(bytes) => {
-            Value::String(String::from_utf8_lossy(&bytes[..head(bytes)]).into_owned())
-        }
-        ValueRef::Blob(bytes) => Value::String(encode_hex_blob(&bytes[..head(bytes)])),
+        ValueRef::Text(bytes) => Value::String(String::from_utf8_lossy(head(bytes)).into_owned()),
+        ValueRef::Blob(bytes) => Value::String(encode_hex_blob(head(bytes))),
     }
 }
 

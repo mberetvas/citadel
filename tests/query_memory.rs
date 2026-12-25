@@ -38,7 +38,7 @@ fn a_query_that_needs_too_much_memory_is_refused() {
     for sql in [
         "SELECT length(randomblob(600000000))".to_string(),
         format!("SELECT {wide}"),
-        "SELECT length(highlight(pages_fts, 1, hex(zeroblob(500000)), '')) \
+        "SELECT length(highlight(pages_fts, 1, hex(zeroblob(5000000)), '')) \
          FROM pages_fts WHERE pages_fts MATCH 'word'"
             .to_string(),
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40) \
@@ -56,7 +56,7 @@ fn a_query_that_needs_too_much_memory_is_refused() {
 /// A local Source without a page ceiling can store a page this large.
 #[test]
 fn a_page_of_40_mib_stays_readable() {
-    let vault = vault_with_page(&"word ".repeat(8 * 1024 * 1024));
+    let vault = vault_with_page(&" ".repeat(40 * 1024 * 1024));
     for sql in [
         "SELECT length(content_md), substr(content_md, 1, 20), content_md FROM pages",
         "SELECT * FROM pages",
