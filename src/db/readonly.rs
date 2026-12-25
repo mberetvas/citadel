@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use rusqlite::ffi::ErrorCode;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -26,14 +25,11 @@ pub const DEFAULT_QUERY_TIMEOUT_MS: u64 = 5000;
 /// Default serialized JSON payload cap in bytes (100 KB).
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 100 * 1024;
 
-/// The largest string, BLOB or row SQLite may build during a query. Without it one function
-/// call allocates up to 1 GB before the timeout or the payload cap applies. Twice the ingest
-/// ceiling (`MAX_RAW_HTML_BYTES`), so every page under that ceiling stays readable.
-const MAX_VALUE_BYTES: i32 = 32 * 1024 * 1024;
-
-/// The most result columns, and arguments of one function: each can hold a value of
-/// `MAX_VALUE_BYTES`. Joining every vault table with `SELECT *` stays below it.
-const MAX_COLUMNS: i32 = 100;
+/// The most heap SQLite may use, for all its connections in this process together. The timeout
+/// and the caps on rows and payload cannot stop one function call from allocating gigabytes.
+/// Process-wide because SQLite has no limit per connection: a Sync running beside a greedy
+/// query can fail too, which is better than exhausting the machine.
+const SQLITE_HEAP_LIMIT_MIB: usize = 512;
 
 const ROW_TRUNCATION_HINT: &str =
     "Result truncated at row limit; refine your query or increase limit (max 200).";
@@ -148,6 +144,11 @@ pub fn execute_readonly_query_with_options(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.execute_batch("PRAGMA busy_timeout = 3000; PRAGMA query_only = ON;")?;
+    // Layer 4: memory. Before the authorizer, which denies PRAGMAs.
+    conn.execute_batch(&format!(
+        "PRAGMA hard_heap_limit = {};",
+        SQLITE_HEAP_LIMIT_MIB * 1024 * 1024
+    ))?;
     // Before the authorizer, which denies this PRAGMA: a vault at another schema version
     // gets an actionable error, not a denied-table or missing-column one.
     check_schema_version(&conn)?;
@@ -169,11 +170,6 @@ pub fn execute_readonly_query_with_options(
             }
         }
     }))?;
-
-    // Layer 4: Bound the memory SQLite itself uses; the caps below only see finished rows.
-    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
-    conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, MAX_COLUMNS)?;
-    conn.set_limit(Limit::SQLITE_LIMIT_FUNCTION_ARG, MAX_COLUMNS)?;
 
     // Layer 4a: Execution timeout via SQLite VM progress handler.
     let started = Instant::now();
@@ -237,7 +233,7 @@ pub fn execute_readonly_query_with_options(
             break;
         }
 
-        let mut values = row_to_json_values(row, col_count, row_budget)?;
+        let (mut values, lengths) = row_to_json_values(row, col_count, row_budget)?;
         let row_bytes = serialize_json_len(&values)?;
         let separator_bytes = usize::from(!rows_out.is_empty());
         let next_total = accumulated_rows_bytes
@@ -246,7 +242,7 @@ pub fn execute_readonly_query_with_options(
 
         // Layer 4c: 100 KB serialized JSON payload cap.
         if next_total > row_budget {
-            if rows_out.is_empty() && fit_row_to_budget(&mut values, row_budget)? {
+            if rows_out.is_empty() && fit_row_to_budget(&mut values, &lengths, row_budget)? {
                 rows_out.push(values);
             }
             truncated = true;
@@ -571,10 +567,9 @@ fn map_query_error(
         Some(ErrorCode::ReadOnly) => {
             VaultError::InvalidQuery("write operations are disabled on read-only queries".into())
         }
-        Some(ErrorCode::TooBig) => VaultError::InvalidQuery(format!(
-            "query builds or reads a value over the {} MiB limit; select smaller values, such \
-             as sections.content_md or snippet()",
-            MAX_VALUE_BYTES / (1024 * 1024)
+        Some(ErrorCode::OutOfMemory) => VaultError::InvalidQuery(format!(
+            "query needs more memory than the {SQLITE_HEAP_LIMIT_MIB} MiB SQLite may use; \
+             select fewer or smaller values"
         )),
         Some(ErrorCode::Unknown) => VaultError::InvalidQuery(err.to_string()),
         _ => match err {
@@ -584,22 +579,30 @@ fn map_query_error(
     }
 }
 
+/// The row as JSON, and the full length of each string cell, which `cell_to_json` may cut.
 fn row_to_json_values(
     row: &rusqlite::Row<'_>,
     col_count: usize,
     budget: usize,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, Vec<usize>)> {
     let mut values = Vec::with_capacity(col_count);
+    let mut lengths = Vec::with_capacity(col_count);
     for idx in 0..col_count {
-        values.push(cell_to_json(row.get_ref(idx)?, budget));
+        let cell = row.get_ref(idx)?;
+        lengths.push(match cell {
+            ValueRef::Text(bytes) => bytes.len(),
+            ValueRef::Blob(bytes) => 2 + bytes.len() * 2,
+            _ => 0,
+        });
+        values.push(cell_to_json(cell, budget));
     }
-    Ok(values)
+    Ok((values, lengths))
 }
 
 /// `value` as JSON. A string or BLOB is copied only until it exceeds `budget`: the row is then
 /// too large whatever follows, and `fit_row_to_budget` shortens or drops it.
 fn cell_to_json(value: ValueRef<'_>, budget: usize) -> Value {
-    let head = |bytes: &'_ [u8]| bytes.len().min(budget.saturating_add(1));
+    let head = |bytes: &[u8]| bytes.len().min(budget.saturating_add(1));
     match value {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(i) => Value::Number(i.into()),
@@ -668,13 +671,13 @@ fn serialize_json_len<T: Serialize + ?Sized>(value: &T) -> Result<usize> {
 }
 
 /// Shrink oversized string cells in a single huge first row so it still stays within `budget`.
-fn fit_row_to_budget(values: &mut [Value], budget: usize) -> Result<bool> {
+fn fit_row_to_budget(values: &mut [Value], lengths: &[usize], budget: usize) -> Result<bool> {
     if serialize_json_len(values)? <= budget {
         return Ok(true);
     }
 
     loop {
-        let Some((idx, original)) = find_longest_shrinkable_string(values) else {
+        let Some((idx, original)) = find_longest_shrinkable_string(values, lengths) else {
             return Ok(false);
         };
 
@@ -718,14 +721,14 @@ fn fit_row_to_budget(values: &mut [Value], budget: usize) -> Result<bool> {
     }
 }
 
-fn find_longest_shrinkable_string(values: &[Value]) -> Option<(usize, String)> {
+fn find_longest_shrinkable_string(values: &[Value], lengths: &[usize]) -> Option<(usize, String)> {
     let mut best: Option<(usize, usize)> = None;
     for (idx, val) in values.iter().enumerate() {
         if let Value::String(s) = val
             && s.len() > TRUNCATED_CELL_SUFFIX.len()
-            && best.is_none_or(|(_, best_len)| s.len() > best_len)
+            && best.is_none_or(|(_, best_len)| lengths[idx] > best_len)
         {
-            best = Some((idx, s.len()));
+            best = Some((idx, lengths[idx]));
         }
     }
     best.and_then(|(idx, _)| match &values[idx] {
@@ -1093,60 +1096,16 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_value_over_the_size_limit() {
+    fn the_longest_cell_is_the_one_shortened() {
         let (_dir, db_path) = setup_test_vault();
-        for sql in [
-            "SELECT length(randomblob(40000000))",
-            "SELECT zeroblob(40000000)",
-            "SELECT length(printf('%*c', 40000000, 'x'))",
-            "SELECT length(replace(hex(zeroblob(1000000)), '0', '01234567890123456789'))",
-        ] {
-            let err = execute_readonly_query(&db_path, sql, None).expect_err(sql);
-            assert!(
-                matches!(&err, VaultError::InvalidQuery(msg) if msg.contains("32 MiB")),
-                "{sql}: {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn refuses_a_result_with_too_many_columns() {
-        let (_dir, db_path) = setup_test_vault();
-        let columns = |n: usize| format!("SELECT {}", vec!["1"; n].join(", "));
-        let widest = execute_readonly_query(&db_path, &columns(100), None).expect("100 columns");
-        assert_eq!(widest.columns.len(), 100);
-        let err = execute_readonly_query(&db_path, &columns(101), None).unwrap_err();
+        let sql = "SELECT printf('%.*c', 150000, 'a'), printf('%.*c', 300000, 'b')";
+        let result = execute_readonly_query(&db_path, sql, None).expect("two oversized cells");
+        let cell = |i: usize| result.rows[0][i].as_str().expect("text cell");
         assert!(
-            matches!(&err, VaultError::InvalidQuery(msg) if msg.contains("too many columns")),
-            "{err:?}"
+            cell(0).starts_with("aaa"),
+            "the shorter cell keeps its text"
         );
-        execute_readonly_query(
-            &db_path,
-            "SELECT * FROM v_sources src JOIN pages p ON p.source_id = src.id \
-             JOIN sections s ON s.page_id = p.id",
-            None,
-        )
-        .expect("every column of the joined vault tables stays readable");
-    }
-
-    /// The largest body a Sync sanitizes must stay readable under the value limit.
-    #[test]
-    fn reads_a_page_as_large_as_the_ingest_ceiling() {
-        let (_dir, db_path) = setup_test_vault();
-        let bytes = crate::ingest::safety::MAX_RAW_HTML_BYTES;
-        open_rw_db(&db_path)
-            .expect("open_rw_db")
-            .execute("UPDATE pages SET content_md = ?1", ["a".repeat(bytes)])
-            .expect("store a large page");
-
-        let result = execute_readonly_query(
-            &db_path,
-            "SELECT length(content_md), content_md FROM pages",
-            None,
-        )
-        .expect("a page at the ceiling is readable");
-        assert_eq!(result.rows[0][0], Value::from(bytes));
-        assert!(result.truncated);
+        assert_eq!(cell(1), TRUNCATED_CELL_SUFFIX);
     }
 
     #[test]
