@@ -898,9 +898,9 @@ The `Makefile` drives Docker by default (`RUNTIME ?= docker`); Apple's macOS OCI
   - `lint` (Ubuntu): `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings`, with default features and with `--no-default-features`.
   - `test` (Ubuntu): `cargo test --locked`, after lifting the AppArmor user-namespace limit for Chrome's sandbox.
   - `test-lite` (Ubuntu): `cargo test --locked --no-default-features`.
-  - `test-macos` (`macos-latest`): both clippy runs and `cargo test --locked`. It covers the `target_os = "macos"` code; macOS runners queue longest, so this job does only that.
+  - `test-macos` (`macos-latest`): both clippy runs and `cargo test --locked`. It covers the `target_os = "macos"` code; macOS runners queue longest (GitHub gives up after about 15 minutes), so this job does only that and does not block a merge.
 - `changes` runs first. A PR whose files are all prose (`CONTEXT.md`, `REVIEW.md`, `AGENTS.md`, `CLAUDE.md` and the files and folders of `Docs/` that `DOCS_ONLY` names) skips the Rust jobs; README.md, this file, the Dockerfile, the Makefile, `src/skill/SKILL.md` and the workflows are read by tests or compiled in, so they never skip. A push to `main` always runs every job.
-- `ci-ok` needs every job, always runs, and fails when one failed or was cancelled. It is the only required status check on `main`: a skipped required check would count as passed, and the job layout can change without touching the ruleset.
+- `ci-ok` needs every job except `test-macos`, always runs, and fails when one failed or was cancelled. It is the only required status check on `main`: a skipped required check would count as passed, and the job layout can change without touching the ruleset.
 - Caches (`Swatinem/rust-cache`) are saved only on `main`; PRs restore from it. `CARGO_PROFILE_DEV_DEBUG=line-tables-only` keeps `target/` small while panics keep file:line.
 
 ### Release (`.github/workflows/release.yml`)
@@ -909,7 +909,7 @@ The `Makefile` drives Docker by default (`RUNTIME ?= docker`); Apple's macOS OCI
 - `verify-on-main` runs first (`build` needs it): it fetches full history and fails unless the tagged commit is an ancestor of `origin/main` (`git merge-base --is-ancestor`). It catches a tag on an unmerged commit by mistake; it is not a security control, because it runs from the tagged commit's own `release.yml`. The control is the "Protect release tags" ruleset: only the repository admin (`mberetvas`) can create, move or delete `v*` tags.
 - `audit` runs alongside it (`build` needs both): it installs a pinned `cargo-audit` (`--locked`) and runs `cargo audit` against `Cargo.lock`. Any RustSec vulnerability fails the release; unmaintained and yanked crates only warn. Clear a finding by updating the crate, or list its advisory ID with a reason under `[advisories] ignore` in `.cargo/audit.toml`.
 - Every action is pinned to a full commit SHA, and every checkout sets `persist-credentials: false`; the repository requires SHA pinning. Dependabot (`github-actions` only) keeps the pins current.
-- Build matrix (`cargo build --release --locked --target <target>`):
+- Build matrix (`cargo build --release --locked --target <target>`; both macOS targets share one job, so a release waits for one macOS runner):
 
 | Target | Runner |
 |---|---|
@@ -922,7 +922,7 @@ The `Makefile` drives Docker by default (`RUNTIME ?= docker`); Apple's macOS OCI
 
 ### Release Process
 1. Bump `version` in `Cargo.toml` and `Cargo.lock` (SemVer: fix → patch, feat → minor, breaking change → major), in the PR that changes the binary or on a release branch; merge it to `main` through the PR gate. Run `cargo audit` first: the release fails on any open vulnerability.
-2. `mberetvas` runs `git tag vX.Y.Z && git push origin vX.Y.Z` on the merged `main` commit. Only that admin account can push `v*` tags; `MaximeBeretvas` and the agents that push as it are refused. An agent stops after the merge and asks the user to push the tag, and asks before ever using the `mberetvas` token (`gh auth token -u mberetvas`) for a tag or release.
+2. Check that `test-macos` passed on the merged `main` commit: it does not block the merge. Then `mberetvas` runs `git tag vX.Y.Z && git push origin vX.Y.Z` on the merged `main` commit. Only that admin account can push `v*` tags; `MaximeBeretvas` and the agents that push as it are refused. An agent stops after the merge and asks the user to push the tag, and asks before ever using the `mberetvas` token (`gh auth token -u mberetvas`) for a tag or release.
 3. Check the Release page lists the four tarballs and `checksums.sha256`; `citadel update --check` on an older build reports the new version; `gh attestation verify citadel-vX.Y.Z-<target>.tar.gz -R mberetvas/citadel` succeeds.
 
 Releases are immutable: once published, their assets cannot change and their tag cannot be reused.
