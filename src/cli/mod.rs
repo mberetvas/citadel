@@ -2781,7 +2781,7 @@ mod tests {
             &["skill", "install", "--path", &skills_str],
         )
         .expect("skill install --path should succeed");
-        let installed = skills_dir.path().join("citadel/SKILL.md");
+        let installed = skills_dir.path().join("citadel").join("SKILL.md");
         assert!(out.contains(&installed.display().to_string()));
         assert_eq!(
             std::fs::read_to_string(&installed).expect("read installed skill"),

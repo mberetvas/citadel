@@ -512,6 +512,21 @@ fn an_odd_output_path_never_reaches_the_file_behind_it() {
     assert!(!vault.dir.path().join("new.md").exists());
 }
 
+#[test]
+fn a_hard_link_to_the_database_is_never_overwritten() {
+    let vault = two_sources();
+    let linked = vault.dir.path().join("hard.db");
+    std::fs::hard_link(vault.config().db_path(), &linked).expect("link");
+    let before = db_hash(&vault);
+    let target = linked.to_string_lossy().into_owned();
+    let err = fails(
+        &vault,
+        &["pack", "build", "merge", "--output", &target, "--force"],
+    );
+    assert!(err.contains("is the vault database"), "{err}");
+    assert_eq!(db_hash(&vault), before);
+}
+
 #[cfg(unix)]
 #[test]
 fn the_database_is_never_overwritten_wherever_it_lives() {

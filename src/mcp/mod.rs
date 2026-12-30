@@ -127,6 +127,10 @@ fn loggable_origin(origin: Option<&str>) -> String {
     let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
         return String::new();
     };
+    // Before the URL parser, which reads the drive of `C:\notes` as a scheme.
+    if std::path::Path::new(raw).is_absolute() {
+        return raw.to_string();
+    }
     match url::Url::parse(raw) {
         Ok(url) => {
             let host = url.host_str().unwrap_or_default();
@@ -135,7 +139,6 @@ fn loggable_origin(origin: Option<&str>) -> String {
                 None => format!("{}://{host}{}", url.scheme(), url.path()),
             }
         }
-        Err(_) if std::path::Path::new(raw).is_absolute() => raw.to_string(),
         Err(_) => String::new(),
     }
 }
@@ -1470,7 +1473,12 @@ pub(crate) mod safety_tests {
             loggable_origin(Some("http://example.com")),
             "http://example.com/"
         );
+        #[cfg(unix)]
         assert_eq!(loggable_origin(Some("/srv/notes")), "/srv/notes");
+        #[cfg(windows)]
+        for path in [r"C:\notes", "C:/notes", r"\\server\share\notes"] {
+            assert_eq!(loggable_origin(Some(path)), path);
+        }
         assert_eq!(loggable_origin(Some("relative/dir")), "");
         assert_eq!(loggable_origin(None), "");
     }

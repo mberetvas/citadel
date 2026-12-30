@@ -26,7 +26,7 @@ fn setup_links_the_skill_and_force_replaces_the_link() {
     // A space and an accent, as in many a user's own folder.
     let home = dir.path().join("Zoë Müller");
     std::fs::create_dir(&home).expect("home");
-    // Mixed separators, as `build_plan` produces them.
+    // Mixed separators.
     let canonical = home.join(".agents/skills/citadel");
     let link = home.join(".claude/skills/citadel");
     let action = |path: PathBuf, kind| PlannedAction {

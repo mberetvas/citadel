@@ -162,13 +162,20 @@ pub(crate) fn agent_mcp_config(
         })
 }
 
+/// `rel`, written with `/`, under `base`, joined part by part so that the whole path has
+/// the separator of the system.
+fn under(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .fold(base.to_path_buf(), |path, part| path.join(part))
+}
+
 /// Skill files and symlinks for `agent`, relative to the scope's `base` directory.
 fn skill_targets(agent: AgentKind, scope: SetupScope, base: &Path) -> Vec<(PathBuf, ActionKind)> {
-    let canonical_dir = base.join(".agents/skills/citadel");
+    let canonical_dir = under(base, ".agents/skills/citadel");
     let skill_file = (canonical_dir.join("SKILL.md"), ActionKind::WriteSkillFile);
     let symlink = |rel: &str| {
         (
-            base.join(rel),
+            under(base, rel),
             ActionKind::CreateSkillSymlink {
                 target: canonical_dir.clone(),
             },
@@ -176,7 +183,7 @@ fn skill_targets(agent: AgentKind, scope: SetupScope, base: &Path) -> Vec<(PathB
     };
     match (agent, scope) {
         (AgentKind::Claude, SetupScope::Local) => vec![(
-            base.join(".claude/skills/citadel/SKILL.md"),
+            under(base, ".claude/skills/citadel/SKILL.md"),
             ActionKind::WriteSkillFile,
         )],
         (AgentKind::Claude, SetupScope::Global) => {
@@ -194,7 +201,7 @@ fn skill_targets(agent: AgentKind, scope: SetupScope, base: &Path) -> Vec<(PathB
 fn mcp_targets(agent: AgentKind, scope: SetupScope, base: &Path) -> Vec<(PathBuf, ActionKind)> {
     let json = |rel: &str, include_http_type: bool| {
         (
-            base.join(rel),
+            under(base, rel),
             ActionKind::MergeJsonMcp { include_http_type },
         )
     };
@@ -203,13 +210,15 @@ fn mcp_targets(agent: AgentKind, scope: SetupScope, base: &Path) -> Vec<(PathBuf
         (AgentKind::Claude, SetupScope::Global) => vec![json(".claude.json", true)],
         (AgentKind::Agy, SetupScope::Local) => vec![
             (
-                base.join(".agents/plugins/citadel/plugin.json"),
+                under(base, ".agents/plugins/citadel/plugin.json"),
                 ActionKind::WriteAgyPluginManifest,
             ),
             json(".agents/plugins/citadel/mcp_config.json", false),
         ],
         (AgentKind::Agy, SetupScope::Global) => vec![json(".gemini/config/mcp_config.json", false)],
-        (AgentKind::Codex, _) => vec![(base.join(".codex/config.toml"), ActionKind::MergeTomlMcp)],
+        (AgentKind::Codex, _) => {
+            vec![(under(base, ".codex/config.toml"), ActionKind::MergeTomlMcp)]
+        }
     }
 }
 
@@ -256,6 +265,25 @@ fn inspect_existing(path: &Path, kind: &ActionKind) -> (bool, bool) {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn planned_paths_use_one_kind_of_slash() {
+        let (base, other) = if cfg!(windows) {
+            (r"C:\Users\me", '/')
+        } else {
+            ("/home/me", '\\')
+        };
+        for agent in [AgentKind::Claude, AgentKind::Agy, AgentKind::Codex] {
+            for scope in [SetupScope::Local, SetupScope::Global] {
+                let skills = skill_targets(agent, scope, Path::new(base));
+                let mcp = mcp_targets(agent, scope, Path::new(base));
+                for (path, _) in skills.into_iter().chain(mcp) {
+                    let shown = path.to_string_lossy();
+                    assert!(!shown.contains(other), "{agent:?} {scope:?}: {shown}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn resolves_all_six_agent_scope_combinations() {

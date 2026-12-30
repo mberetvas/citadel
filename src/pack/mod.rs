@@ -19,7 +19,7 @@ use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 use crate::escape::{escape_json, format_terminal_escaped};
 use crate::fsutil::StagedFile;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use crate::fsutil::resolves_to_same_path as same_file;
 use check::Verdict;
 use format::ParsedPack;
@@ -322,7 +322,7 @@ fn lies_inside(parent: &Path, dir: &Path) -> bool {
 /// Whether `target`, in the resolved folder `parent`, is the database or a file SQLite
 /// keeps for it (`-wal`, `-shm`, `-journal`, ...). Those lie beside the file the database
 /// path leads to and start with its name, in any letter case. Hard links elsewhere are
-/// recognised by identity, on Unix.
+/// recognised by identity.
 fn is_database_file(parent: &Path, target: &Path, db: &Path) -> bool {
     let db = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
     let lower = |path: &Path| {
@@ -349,6 +349,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
     }
+}
+
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
 }
 
 /// What the target must still hold when the pack is put there.
