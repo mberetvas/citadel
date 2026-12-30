@@ -20,7 +20,15 @@ enum CompiledPattern {
 
 impl CompiledPattern {
     fn compile(raw: &str) -> Result<Self> {
-        let trimmed = raw.trim().trim_start_matches("./").trim_start_matches('/');
+        // No Windows file name can hold `\`, so there it is the separator a shell completes.
+        #[cfg(windows)]
+        let slashed = raw.replace('\\', "/");
+        #[cfg(not(windows))]
+        let slashed = raw;
+        let trimmed = slashed
+            .trim()
+            .trim_start_matches("./")
+            .trim_start_matches('/');
         if trimmed.is_empty() {
             return Err(VaultError::Validation(
                 "include/exclude pattern must not be empty".into(),
@@ -835,6 +843,18 @@ mod tests {
             )
             .expect("count drop.md after prune");
         assert_eq!(drop_count, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_pattern_may_use_backslashes() {
+        let matcher = PatternMatcher::new(
+            &[r".\guides\*.md".to_string()],
+            &[r"guides\old\".to_string()],
+        )
+        .expect("patterns compile");
+        assert!(matcher.matches("guides/a.md"));
+        assert!(!matcher.matches("guides/old/a.md"));
     }
 
     #[test]

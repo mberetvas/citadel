@@ -2310,3 +2310,124 @@ async fn parallel_syncs_wait_for_each_other_instead_of_failing() {
         sync.await.expect("sync task").expect("a parallel sync");
     }
 }
+
+// ---- Windows folder Origins ----
+
+/// Store `name`'s Origin as Citadel up to 0.12.1 did on Windows: the canonical `\\?\` path.
+#[cfg(windows)]
+fn store_as_older_version(config: &VaultConfig, name: &str, dir: &std::path::Path) {
+    let canon = std::fs::canonicalize(dir).expect("canonicalize");
+    let canon = canon.to_str().expect("UTF-8 path");
+    assert!(canon.starts_with(r"\\?\"), "{canon}");
+    let changed = crate::db::open_rw_db(&config.db_path())
+        .expect("open db")
+        .execute(
+            "UPDATE sources SET origin = ?1 WHERE name = ?2",
+            [canon, name],
+        )
+        .expect("store the older Origin");
+    assert_eq!(changed, 1);
+}
+
+#[cfg(windows)]
+fn folder(dir: &std::path::Path, level: SafetyLevel) -> AddSourceParams {
+    AddSourceParams {
+        origin: dir.to_string_lossy().into_owned(),
+        safety_level: Some(level),
+        ..Default::default()
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_windows_folder_is_stored_without_the_long_path_prefix() {
+    let vault_dir = tempdir().expect("vault tempdir");
+    let docs_dir = tempdir().expect("docs tempdir");
+    std::fs::write(docs_dir.path().join("intro.md"), "# Intro\n\nHello.\n").expect("write");
+    let lifecycle = SourceLifecycle::new(VaultConfig::new(vault_dir.path()));
+
+    let added = lifecycle
+        .add(folder(docs_dir.path(), SafetyLevel::Low), false, HUMAN)
+        .await
+        .expect("add local source");
+
+    let origin = &added.source.origin;
+    assert!(!origin.starts_with(r"\\?\"), "{origin}");
+    assert_eq!(
+        std::fs::canonicalize(origin).expect("the Origin leads to a folder"),
+        std::fs::canonicalize(docs_dir.path()).expect("canonicalize")
+    );
+    let summary = synced(
+        lifecycle
+            .sync(&added.source.name, false)
+            .await
+            .expect("sync"),
+    );
+    assert_eq!(summary.pages_added, 1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_folder_an_older_version_stored_is_still_a_duplicate() {
+    let vault_dir = tempdir().expect("vault tempdir");
+    let docs_dir = tempdir().expect("docs tempdir");
+    let config = VaultConfig::new(vault_dir.path());
+    let lifecycle = SourceLifecycle::new(config.clone());
+    add_local(&lifecycle, docs_dir.path(), "older").await;
+    store_as_older_version(&config, "older", docs_dir.path());
+
+    let err = lifecycle
+        .add(folder(docs_dir.path(), SafetyLevel::Low), false, HUMAN)
+        .await
+        .expect_err("the same folder twice");
+
+    assert!(
+        err.to_string()
+            .contains("already registered as source 'older'"),
+        "{err}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn an_older_row_still_holds_the_posture_floor() {
+    let vault_dir = tempdir().expect("vault tempdir");
+    let docs_dir = tempdir().expect("docs tempdir");
+    let child = docs_dir.path().join("child");
+    std::fs::create_dir(&child).expect("child dir");
+    let config = VaultConfig::new(vault_dir.path());
+    let lifecycle = SourceLifecycle::new(config.clone());
+    let mut parent = folder(docs_dir.path(), SafetyLevel::High);
+    parent.name = Some("older".into());
+    add_ok(&lifecycle, parent, HUMAN).await;
+    store_as_older_version(&config, "older", docs_dir.path());
+
+    assert_eq!(
+        add_err(&lifecycle, folder(&child, SafetyLevel::Low), AGENT).await,
+        policy_reason::POSTURE_FLOOR_VIOLATION
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_very_deep_folder_still_meets_the_posture_floor() {
+    let vault_dir = tempdir().expect("vault tempdir");
+    let docs_dir = tempdir().expect("docs tempdir");
+    let mut deep = docs_dir.path().to_path_buf();
+    while deep.as_os_str().len() <= 300 {
+        deep.push("a-folder-name-of-forty-characters-xxxxxx");
+    }
+    std::fs::create_dir_all(&deep).expect("deep dir");
+    let lifecycle = SourceLifecycle::new(VaultConfig::new(vault_dir.path()));
+    add_ok(
+        &lifecycle,
+        folder(docs_dir.path(), SafetyLevel::High),
+        HUMAN,
+    )
+    .await;
+
+    assert_eq!(
+        add_err(&lifecycle, folder(&deep, SafetyLevel::Low), AGENT).await,
+        policy_reason::POSTURE_FLOOR_VIOLATION
+    );
+}

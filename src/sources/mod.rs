@@ -34,7 +34,7 @@ use claim::{ClaimEnv, ClaimGuard};
 pub(crate) use driver::FakeDriver;
 use driver::{OriginDriver, SyncDriver};
 
-use origin::{OriginGate, check_private_origin, classify_origin};
+use origin::{OriginGate, check_private_origin, classify_origin, comparable_folder};
 pub use replay::{
     REPLAY_STOP_TIMEOUT, join_background_replay, resanitize_stored, spawn_background_replay,
     with_background_replay,
@@ -580,14 +580,7 @@ fn register_source_row(
     // The duplicate check, the posture floor and the insert see one state of `sources`.
     let conn = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    if let Some(existing_name) = conn
-        .query_row(
-            "SELECT name FROM sources WHERE origin = ?1",
-            [&normalized_origin],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-    {
+    if let Some(existing_name) = source_at(&conn, kind, &normalized_origin)? {
         return Err(VaultError::Validation(format!(
             "origin '{normalized_origin}' is already registered as source '{existing_name}'"
         )));
@@ -632,6 +625,27 @@ fn register_source_row(
     let source = load_source_by_id(&conn, source_id)?;
     conn.commit()?;
     Ok(source)
+}
+
+/// The name of the Source already registered at `origin`. A folder is compared through
+/// [`comparable_folder`], since an older version may have stored it in another spelling.
+fn source_at(conn: &Connection, kind: SourceKind, origin: &str) -> Result<Option<String>> {
+    match kind {
+        SourceKind::Web => Ok(conn
+            .query_row(
+                "SELECT name FROM sources WHERE origin = ?1",
+                [origin],
+                |r| r.get(0),
+            )
+            .optional()?),
+        SourceKind::Local => {
+            let dir = comparable_folder(origin);
+            Ok(load_all_sources(conn)?
+                .into_iter()
+                .find(|other| other.kind == kind && comparable_folder(&other.origin) == dir)
+                .map(|other| other.name))
+        }
+    }
 }
 
 fn validate_source_limits(

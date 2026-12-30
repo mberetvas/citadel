@@ -16,6 +16,7 @@ axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 cliclack = "0.3"
 directories = "5"
+dunce = "1"
 flate2 = "1"
 glob = "0.3"
 lol_html = "2"

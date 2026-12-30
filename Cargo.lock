@@ -474,6 +474,7 @@ dependencies = [
  "clap",
  "cliclack",
  "directories",
+ "dunce",
  "flate2",
  "glob",
  "http-body-util",
