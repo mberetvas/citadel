@@ -22,10 +22,13 @@ fn assert_links_to_skill(link: &Path) {
 /// Fails with os error 1314 without the fallback, unless run elevated or in Developer Mode.
 #[test]
 fn setup_links_the_skill_and_force_replaces_the_link() {
-    let home = tempdir().expect("home");
+    let dir = tempdir().expect("dir");
+    // A space and an accent, as in many a user's own folder.
+    let home = dir.path().join("Zoë Müller");
+    std::fs::create_dir(&home).expect("home");
     // Mixed separators, as `build_plan` produces them.
-    let canonical = home.path().join(".agents/skills/citadel");
-    let link = home.path().join(".claude/skills/citadel");
+    let canonical = home.join(".agents/skills/citadel");
+    let link = home.join(".claude/skills/citadel");
     let action = |path: PathBuf, kind| PlannedAction {
         path,
         kind,
@@ -48,7 +51,7 @@ fn setup_links_the_skill_and_force_replaces_the_link() {
     assert_links_to_skill(&link);
 
     // Point the link elsewhere: --force must replace the link, not touch what it leads to.
-    let other = home.path().join("other");
+    let other = home.join("other");
     std::fs::rename(&canonical, &other).expect("move skill");
     std::fs::write(other.join("keep.md"), "keep").expect("write keep");
     apply_plan(&plan, true).expect("forced setup over a dangling link");

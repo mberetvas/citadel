@@ -836,17 +836,11 @@ mod tests {
             "a stopped (unloaded) service still owns this vault's daemon"
         );
 
-        #[cfg(unix)]
-        {
-            let rig = Rig::new();
-            let link = rig.config.data_dir.with_file_name("vault-link");
-            std::os::unix::fs::symlink(&rig.config.data_dir, &link).expect("symlink");
-            let rig = rig.with_service_for(link);
-            assert!(
-                rig.supervision().supervised(),
-                "same vault through a symlink"
-            );
-        }
+        let rig = Rig::new();
+        let link = rig.config.data_dir.with_file_name("vault-link");
+        crate::testing::link_dir(&rig.config.data_dir, &link);
+        let rig = rig.with_service_for(link);
+        assert!(rig.supervision().supervised(), "same vault through a link");
     }
 
     #[test]

@@ -1,7 +1,16 @@
 //! Helpers that several test modules share.
 
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// A link to the folder `target`, one that every account may make.
+pub(crate) fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("symlink");
+    #[cfg(windows)]
+    junction::create(target, link).expect("junction");
+}
 
 /// Another process of this user, running until `end` or the drop.
 pub(crate) struct LiveProcess(Child);
