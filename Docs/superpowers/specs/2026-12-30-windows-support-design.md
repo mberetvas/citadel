@@ -1,6 +1,8 @@
 # Full Windows support: tested on every change, installable without Rust, with a background service
 
-Date: 2026-12-30. Status: design, awaiting approval. Base: `main` at `658c1d6`, version 0.12.1.
+Date: 2026-12-30. Status: approved by the owner on 2026-12-30. Added after that, while planning
+release 1: the safety floor and the patterns in 1.8, and Ctrl-Break and the third speed test in 1.10.
+Base: `main` at `658c1d6`, version 0.12.1.
 
 ## Intent and why
 
@@ -196,7 +198,11 @@ folder. They cannot today, so two `doctor` tests read the real home folder and f
 
 - A folder Source is stored and shown as `C:\…` wherever Windows accepts that form (`dunce`,
   already in `Cargo.lock`). The check for a folder that is already a Source compares folders, not
-  text, so one stored by an older version is still recognised. Existing rows are not rewritten.
+  text, so one stored by an older version is still recognised. The safety floor for agents (no
+  weaker settings for a folder inside or around an existing Source) compares them the same way.
+  Existing rows are not rewritten.
+- Patterns typed the Windows way work: `--exclude .\docs\` and `--include guides\*.md` mean the
+  same as with `/`. Today they match nothing and say nothing.
 - `impact` prints forward slashes on every system, as Page addresses do.
 - `loggable_origin` (`src/mcp/mod.rs`) recognises a Windows path before it tries to read a URL.
 - `doctor` and `setup` print agent file paths with one kind of slash.
@@ -218,11 +224,12 @@ then deletes the profile folder: Windows does not delete files that are open.
 | `update` knows no Windows target | 1 | 1.7 now, 2.2 later |
 | CRLF checkout | 1 | 1.1 |
 | Unix-only assumption in the test | 2 | a Windows variant, or Unix-only with the reason |
-| Time limit too tight for a Windows debug build | 3 | compare the growth between two input sizes instead of seconds: the tests are there to prove linear time |
+| Time limit too tight for a Windows debug build | 3 | compare the growth between two input sizes instead of seconds: two of the tests are there to prove linear time. The third is quadratic by nature, so it is compared with the diff that made its input |
 
 - Of the tests that run only on Unix, port those whose behaviour exists on Windows: command
   lookup, file helpers, a link that leaves a folder Source's root (junctions included),
-  shutdown. Permission bits, launchd and systemd stay Unix-only.
+  shutdown. Permission bits, launchd and systemd stay Unix-only. The only stop signal a test can
+  send to one program on Windows is Ctrl-Break, so 0.12.2 already stops cleanly on it.
 - No test may depend on the rights of the account that runs it.
 
 **1.11 Documents.** SPEC (`doctor`, `update`, 8.2, CI, out of scope, source layout), PRD section 5,
@@ -300,8 +307,8 @@ caller gets its prompt back at once, and closing its terminal does not end the d
   for, and let Ctrl-C end only the wait.
 - A daemon older than 0.14.0 (`daemon.json` holds its version) would never answer. `stop` then
   says so and names `taskkill /PID <pid> /F`.
-- On Windows `ui`, `serve` and a foreground daemon also stop cleanly on Ctrl-Break and when their
-  terminal window is closed.
+- On Windows `ui`, `serve` and a foreground daemon also stop cleanly when their terminal window is
+  closed. (On Ctrl-Break they do since 0.12.2.)
 - Messages say "asked to stop" instead of "SIGTERM" on every system.
 
 **3.4 The sign-in task.** A third service manager, `TaskScheduler`, beside `Launchd` and `Systemd`
