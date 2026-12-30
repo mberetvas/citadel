@@ -34,8 +34,14 @@ const BROWSER_NAMES: &[&str] = &[
     "chrome",
 ];
 
-/// Cap on each step of closing the browser (close request, kill, process exit).
+/// Cap on each step of closing the browser (close request, kill, process exit, profile deletion).
 const SHUTDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a thread of its own keeps trying to delete a profile the drop could not.
+const PROFILE_LINGER: Duration = Duration::from_secs(60);
+
+/// How long to wait before trying again to delete a profile.
+const PROFILE_RETRY: Duration = Duration::from_millis(20);
 
 /// Environment variable spider reads to reach an already-running browser.
 pub(crate) const CHROME_URL_ENV: &str = "CHROME_URL";
@@ -150,12 +156,88 @@ pub(super) async fn chrome_slots(browsers: u32) -> tokio::sync::SemaphorePermit<
         .expect("CHROME_TEST_SLOTS is never closed")
 }
 
+/// Chrome's private profile folder. The browser and its helper processes let go of their files
+/// some time after they are killed, on a busy computer many seconds later, so deleting it is
+/// retried: the drop blocks for `bound` at most, then leaves the rest to a thread.
+struct Profile {
+    path: PathBuf,
+    /// `None` once the folder is deleted.
+    dir: Option<TempDir>,
+    bound: Duration,
+}
+
+impl Profile {
+    fn new(bound: Duration) -> std::io::Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("citadel-chrome-")
+            .tempdir()?;
+        Ok(Self {
+            path: dir.path().to_path_buf(),
+            dir: Some(dir),
+            bound,
+        })
+    }
+
+    /// Delete the folder without blocking the runtime, for `bound` at most. The drop then has
+    /// nothing left to wait for: it tries once more at most and hands over to its thread.
+    async fn remove(&mut self) {
+        let deadline = Instant::now() + self.bound;
+        while self.dir.is_some() {
+            if tokio::fs::remove_dir_all(&self.path).await.is_ok() || !self.path.exists() {
+                self.dir = None;
+            } else if Instant::now() >= deadline {
+                self.bound = Duration::ZERO;
+                break;
+            } else {
+                tokio::time::sleep(PROFILE_RETRY).await;
+            }
+        }
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else {
+            return;
+        };
+        if removed_within(dir.path(), self.bound) {
+            return;
+        }
+        // A plain thread: the drop may run without a runtime, or while one shuts down. A program
+        // that exits ends it.
+        let path = self.path.clone();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            if !removed_within(dir.path(), PROFILE_LINGER) {
+                tracing::warn!(path = %dir.path().display(), "could not delete Chrome's profile");
+            }
+        });
+        if let Err(err) = spawned {
+            tracing::warn!(error = %err, path = %path.display(), "could not delete Chrome's profile");
+        }
+    }
+}
+
+/// Delete the folder `path`, trying again until `limit` is over. Whether it is gone.
+fn removed_within(path: &Path, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(PROFILE_RETRY);
+    }
+}
+
 /// A headless Chrome owned by one crawl. Close it with [`RenderBrowser::shutdown`]; dropping it
 /// without shutting down still ends Chrome and removes the profile directory.
 pub(crate) struct RenderBrowser {
     browser: Browser,
     handler: tokio::task::JoinHandle<()>,
-    profile: TempDir,
+    // Dropped after `browser`, whose processes hold files in it.
+    profile: Profile,
 }
 
 impl RenderBrowser {
@@ -165,10 +247,8 @@ impl RenderBrowser {
     /// Chrome reaches `origin` on `route` only (see [`route_args`]); an error when it cannot.
     pub(crate) async fn launch(origin: &Url, route: &OriginRoute) -> Result<Self> {
         let route_args = route_args(origin, route)?;
-        let profile = tempfile::Builder::new()
-            .prefix("citadel-chrome-")
-            .tempdir()
-            .map_err(VaultError::Io)?;
+        // Made before the browser starts, so a launch that is cut short cleans up too.
+        let profile = Profile::new(SHUTDOWN_STEP_TIMEOUT).map_err(VaultError::Io)?;
         let mut builder = BrowserConfig::builder();
         // An explicit `CHROME` path is honoured by chromey itself; otherwise search `PATH`.
         if std::env::var_os("CHROME").is_none()
@@ -192,7 +272,7 @@ impl RenderBrowser {
             builder = builder.args(extra);
         }
         let config = builder
-            .user_data_dir(profile.path())
+            .user_data_dir(&profile.path)
             .launch_timeout(LAUNCH_TIMEOUT)
             .build()
             .map_err(|err| browser_error(&err))?;
@@ -227,41 +307,43 @@ impl RenderBrowser {
         self.browser.websocket_address().clone()
     }
 
-    /// Close Chrome and wait for its process to exit.
+    /// Close Chrome, wait for its process to exit and delete its profile.
     pub(crate) async fn shutdown(mut self) {
-        // Every step is bounded: an unresponsive browser must not hang the Sync. Dropping
-        // `browser` afterwards kills the process if it is somehow still alive.
+        // Every step is bounded: an unresponsive browser must not hang the Sync. A browser that
+        // outlives them all is killed again when `self` is dropped.
         let closed = tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, self.browser.close()).await;
         if !matches!(closed, Ok(Ok(_))) {
             let _ = tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, self.browser.kill()).await;
         }
-        let _ = tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, self.browser.wait()).await;
+        let exited = tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, self.browser.wait()).await;
+        if !matches!(exited, Ok(Ok(_))) {
+            let _ = tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, self.browser.kill()).await;
+        }
         self.handler.abort();
+        self.profile.remove().await;
     }
 }
 
 impl Drop for RenderBrowser {
-    /// A crawl that is cut short never reaches [`RenderBrowser::shutdown`]: end Chrome and delete
-    /// the profile here. This blocks on purpose, because the program often exits right after;
-    /// [`SHUTDOWN_STEP_TIMEOUT`] bounds the whole.
+    /// A crawl that is cut short never reaches [`RenderBrowser::shutdown`]: end Chrome here; the
+    /// drop of the profile deletes it. This blocks on purpose, because the program often exits
+    /// right after; [`SHUTDOWN_STEP_TIMEOUT`] bounds the whole.
     fn drop(&mut self) {
         self.handler.abort();
+        if !matches!(self.browser.try_wait(), Ok(None)) {
+            return;
+        }
         let deadline = Instant::now() + SHUTDOWN_STEP_TIMEOUT;
-        if matches!(self.browser.try_wait(), Ok(None))
-            && let Some(child) = self.browser.get_mut_child()
+        if let Some(child) = self.browser.get_mut_child()
+            && let Err(err) = child.inner.start_kill()
         {
-            let _ = child.inner.start_kill();
-            while matches!(self.browser.try_wait(), Ok(None)) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            tracing::warn!(error = %err, "failed to kill the headless browser");
         }
-        // Chrome's helper processes let go of their files a moment after it has ended.
-        while std::fs::remove_dir_all(self.profile.path()).is_err()
-            && self.profile.path().exists()
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(20));
+        while matches!(self.browser.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
+        // What the browser took is not there for the profile.
+        self.profile.bound = deadline.saturating_duration_since(Instant::now());
     }
 }
 
@@ -351,6 +433,8 @@ fn browser_error(cause: &dyn std::fmt::Display) -> VaultError {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
 
     use url::Url;
 
@@ -634,20 +718,80 @@ mod tests {
         assert!(!message.contains("install Google Chrome"), "{message}");
     }
 
+    /// How long a busy computer may take to end a browser and let go of its files.
+    const CLEAN_UP_LIMIT: Duration = Duration::from_secs(60);
+
+    fn process_listed(pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            let output = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .output()
+                .expect("tasklist");
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+        }
+        #[cfg(unix)]
+        {
+            Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("kill")
+                .success()
+        }
+    }
+
+    async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + CLEAN_UP_LIMIT;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// A stopped server or a cancelled request drops the crawl, and `shutdown` never runs.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dropped_browser_leaves_no_profile_behind() {
         let _chrome = chrome_slots(1).await;
         let origin = Url::parse("http://127.0.0.1:1/").expect("origin");
-        let browser = RenderBrowser::launch(&origin, &OriginRoute::Private)
+        let mut browser = RenderBrowser::launch(&origin, &OriginRoute::Private)
             .await
             .expect("launch");
-        let profile = browser.profile.path().to_path_buf();
+        let child = browser.browser.get_mut_child().expect("a launched browser");
+        let pid = child.inner.id().expect("a running browser");
+        let profile = browser.profile.path.clone();
         assert!(profile.exists(), "{}", profile.display());
+        assert!(process_listed(pid), "browser {pid} is not listed");
 
         drop(browser);
 
-        assert!(!profile.exists(), "{} is still there", profile.display());
+        wait_until("the browser is still running", || !process_listed(pid)).await;
+        wait_until("the profile is still there", || !profile.exists()).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_profile_held_longer_than_the_drop_waits_is_deleted_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use super::Profile;
+
+        let profile = Profile::new(Duration::from_millis(100)).expect("profile");
+        let path = profile.path.clone();
+        fs::write(path.join("held"), "x").expect("write");
+        // Shared with nobody, so Windows refuses to delete it.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path.join("held"))
+            .expect("open");
+
+        drop(profile);
+        assert!(path.exists(), "{}", path.display());
+
+        drop(held);
+        wait_until("the profile is still there", || !path.exists()).await;
     }
 
     #[test]
