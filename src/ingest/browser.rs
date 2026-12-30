@@ -9,7 +9,7 @@
 use std::ffi::OsStr;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use spider::chromiumoxide::error::CdpError;
 use spider::chromiumoxide::{Browser, BrowserConfig};
@@ -136,13 +136,26 @@ tokio::task_local! {
     pub(super) static EXTRA_CHROME_ARGS: Vec<String>;
 }
 
+/// One permit per Chrome a test launches: at most two browsers run at once, so they do not
+/// starve timing-sensitive tests running in parallel (CI runners have 3 to 4 vCPUs).
+#[cfg(test)]
+static CHROME_TEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Wait for `browsers` Chrome slots; hold the returned permit for the whole test.
+#[cfg(test)]
+pub(super) async fn chrome_slots(browsers: u32) -> tokio::sync::SemaphorePermit<'static> {
+    CHROME_TEST_SLOTS
+        .acquire_many(browsers)
+        .await
+        .expect("CHROME_TEST_SLOTS is never closed")
+}
+
 /// A headless Chrome owned by one crawl. Close it with [`RenderBrowser::shutdown`]; dropping it
-/// without shutting down still stops the event loop and removes the profile directory.
+/// without shutting down still ends Chrome and removes the profile directory.
 pub(crate) struct RenderBrowser {
     browser: Browser,
     handler: tokio::task::JoinHandle<()>,
-    // Dropped last: Chrome must be gone before its profile directory is deleted.
-    _profile: TempDir,
+    profile: TempDir,
 }
 
 impl RenderBrowser {
@@ -205,7 +218,7 @@ impl RenderBrowser {
         Ok(Self {
             browser,
             handler,
-            _profile: profile,
+            profile,
         })
     }
 
@@ -228,8 +241,27 @@ impl RenderBrowser {
 }
 
 impl Drop for RenderBrowser {
+    /// A crawl that is cut short never reaches [`RenderBrowser::shutdown`]: end Chrome and delete
+    /// the profile here. This blocks on purpose, because the program often exits right after;
+    /// [`SHUTDOWN_STEP_TIMEOUT`] bounds the whole.
     fn drop(&mut self) {
         self.handler.abort();
+        let deadline = Instant::now() + SHUTDOWN_STEP_TIMEOUT;
+        if matches!(self.browser.try_wait(), Ok(None))
+            && let Some(child) = self.browser.get_mut_child()
+        {
+            let _ = child.inner.start_kill();
+            while matches!(self.browser.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // Chrome's helper processes let go of their files a moment after it has ended.
+        while std::fs::remove_dir_all(self.profile.path()).is_err()
+            && self.profile.path().exists()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -323,8 +355,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        CHROME_NO_SANDBOX_ENV, browser_error, chrome_sandbox_enabled, find_browser_on_path,
-        route_args,
+        CHROME_NO_SANDBOX_ENV, RenderBrowser, browser_error, chrome_sandbox_enabled, chrome_slots,
+        find_browser_on_path, route_args,
     };
     use crate::sources::origin::OriginRoute;
 
@@ -600,6 +632,22 @@ mod tests {
         );
         assert!(!message.contains("Browser process exited"), "{message}");
         assert!(!message.contains("install Google Chrome"), "{message}");
+    }
+
+    /// A stopped server or a cancelled request drops the crawl, and `shutdown` never runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_browser_leaves_no_profile_behind() {
+        let _chrome = chrome_slots(1).await;
+        let origin = Url::parse("http://127.0.0.1:1/").expect("origin");
+        let browser = RenderBrowser::launch(&origin, &OriginRoute::Private)
+            .await
+            .expect("launch");
+        let profile = browser.profile.path().to_path_buf();
+        assert!(profile.exists(), "{}", profile.display());
+
+        drop(browser);
+
+        assert!(!profile.exists(), "{} is still there", profile.display());
     }
 
     #[test]
