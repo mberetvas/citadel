@@ -695,7 +695,6 @@ mod tests {
     use super::*;
     use crate::db::open_rw_db;
     use crate::error::VaultError;
-    #[cfg(unix)]
     use crate::ingest::SafetyLevel;
     use crate::sources::{AddSourceParams, SourceLifecycle};
     use tempfile::tempdir;
@@ -915,11 +914,10 @@ mod tests {
         );
     }
 
-    /// A folder whose Markdown is reached through symlinks: `docs` to a hidden folder, `a.md`
-    /// to a file with another ending, and `out` and `out.md` to a folder outside.
-    #[cfg(unix)]
+    /// A folder whose Markdown is reached through links: `docs` to a hidden folder, `a.md`
+    /// to a file with another ending, `out` to a folder outside and `out.md` to a file there.
+    /// The links to files are made on Unix only: Windows needs a right for them.
     fn linked_folder(outside: &Path) -> (tempfile::TempDir, PathBuf) {
-        use std::os::unix::fs::symlink;
         let dir = tempdir().expect("docs tempdir");
         let root = fs::canonicalize(dir.path()).expect("canonical root");
         fs::create_dir_all(root.join(".store/docs/.git")).expect("store");
@@ -927,14 +925,17 @@ mod tests {
         fs::write(root.join(".store/loose.md"), "# Loose\n").expect("loose");
         fs::write(root.join("notes.txt"), "# Notes\n\nFirst.\n").expect("notes");
         fs::write(outside.join("secret.md"), "# Secret\n").expect("secret");
-        symlink(root.join(".store/docs"), root.join("docs")).expect("docs link");
-        symlink(root.join("notes.txt"), root.join("a.md")).expect("file link");
-        symlink(outside, root.join("out")).expect("outside folder link");
-        symlink(outside.join("secret.md"), root.join("out.md")).expect("outside file link");
+        crate::testing::link_dir(&root.join(".store/docs"), &root.join("docs"));
+        crate::testing::link_dir(outside, &root.join("out"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("notes.txt"), root.join("a.md")).expect("file link");
+            symlink(outside.join("secret.md"), root.join("out.md")).expect("outside file link");
+        }
         (dir, root)
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_edit_behind_a_symlink_inside_the_root_affects_its_source() {
         let outside = tempdir().expect("outside tempdir");
@@ -971,9 +972,11 @@ mod tests {
             ".store/docs/guide.md",
             "docs/guide.md",
             ".store/docs/deleted.md",
-            "notes.txt",
-            "a.md",
         ] {
+            assert!(affected(root.join(path)), "{path}");
+        }
+        #[cfg(unix)]
+        for path in ["notes.txt", "a.md"] {
             assert!(affected(root.join(path)), "{path}");
         }
         for path in [
@@ -987,16 +990,19 @@ mod tests {
         }
         assert!(!affected(outside.join("secret.md")));
         // The link itself, which a Sync judges.
+        #[cfg(unix)]
         assert!(affected(root.join("out.md")));
 
         // A link whose target is gone: its Page is no longer current.
-        fs::remove_file(root.join("notes.txt")).expect("remove notes");
+        #[cfg(unix)]
+        {
+            fs::remove_file(root.join("notes.txt")).expect("remove notes");
+            assert!(affected(root.join("notes.txt")));
+        }
         fs::remove_dir_all(root.join(".store/docs")).expect("remove docs");
-        assert!(affected(root.join("notes.txt")));
         assert!(affected(root.join(".store/docs/guide.md")));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_watcher_reindexes_an_edit_behind_a_symlink() {
         let vault_dir = tempdir().expect("vault tempdir");
@@ -1025,6 +1031,7 @@ mod tests {
             .expect(uri)
         };
         assert!(content("docs/guide.md").contains("First."));
+        #[cfg(unix)]
         assert!(content("a.md").contains("First."));
 
         let cancel = CancellationToken::new();
@@ -1038,6 +1045,7 @@ mod tests {
         let mut missed = Vec::new();
         for (real, uri) in [
             (".store/docs/guide.md", "docs/guide.md"),
+            #[cfg(unix)]
             ("notes.txt", "a.md"),
         ] {
             fs::write(root.join(real), "# Edited\n\nSecond.\n").expect("edit");
