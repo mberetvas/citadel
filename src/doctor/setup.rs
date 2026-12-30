@@ -4,7 +4,7 @@
 
 use std::ffi::OsStr;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -222,13 +222,23 @@ fn is_named_citadel(found: &Path) -> bool {
     })
 }
 
+/// Whether `path` names a server or a device rather than a drive; never so off Windows.
+fn is_off_this_computer(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
+}
+
 /// Resolve `command` (absolute, or a bare name searched on the absolute
 /// directories of `path_env`) as the system would start it, and compare it with
 /// `current_exe`.
 ///
 /// Doctor only runs `--version` on a file named `citadel` (`citadel.exe` on
 /// Windows), reached by a bare name or an absolute path; it never runs any
-/// other program named in an agent config.
+/// other program named in an agent config, and never looks for one on a server
+/// or a device.
 pub fn resolve_stdio_command(
     command: &str,
     path_env: Option<&OsStr>,
@@ -241,6 +251,12 @@ pub fn resolve_stdio_command(
         || matches!(as_written.components().next(), Some(Component::Prefix(_)));
     if !absolute && has_path {
         return StdioResolution::Relative;
+    }
+    // Before any file access: looking up a file on a server signs the user in to it.
+    if absolute && is_off_this_computer(as_written) {
+        return StdioResolution::NotChecked {
+            path: as_written.to_path_buf(),
+        };
     }
     let found = if absolute {
         candidates(as_written).into_iter().find(|p| p.exists())

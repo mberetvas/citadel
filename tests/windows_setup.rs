@@ -164,3 +164,23 @@ fn doctor_reads_the_version_of_another_citadel_exe() {
         }
     );
 }
+
+#[test]
+fn doctor_never_reaches_for_a_command_on_another_computer() {
+    let exe = std::env::current_exe().expect("current exe");
+    // Even looking for such a file signs the user in to the server it names.
+    for command in [
+        r"\\server.invalid\share\citadel.exe",
+        "//server.invalid/share/citadel",
+        r"\\?\UNC\server.invalid\share\citadel.exe",
+        r"\\.\pipe\citadel.exe",
+    ] {
+        assert_eq!(
+            resolve_stdio_command(command, None, &exe),
+            StdioResolution::NotChecked {
+                path: PathBuf::from(command)
+            },
+            "{command}"
+        );
+    }
+}
