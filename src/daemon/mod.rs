@@ -4,7 +4,6 @@ pub mod supervision;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,17 +42,21 @@ pub const DEFAULT_WATCHER_DEBOUNCE: Duration = Duration::from_secs(2);
 const WATCHER_SOURCE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Current liveness state of the background daemon for a given vault directory.
+///
+/// The daemon holds an exclusive lock: on `daemon.pid` itself on Unix, and on `daemon.lock`
+/// beside it on Windows, where a locked file cannot be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonStatus {
-    /// A daemon holds an exclusive lock on `daemon.pid` with the recorded PID.
+    /// A daemon holds the lock. The PID is the recorded one, or 0 if none can be read.
     Running(u32),
-    /// No `daemon.pid` file exists.
+    /// No `daemon.pid` file exists and nobody holds the lock.
     Stopped,
-    /// `daemon.pid` exists on disk, but no live process holds its advisory lock.
+    /// `daemon.pid` exists on disk, but no live process holds the lock.
     Stale,
 }
 
-/// Exclusive advisory file lock guarding `daemon.pid` for single-instance enforcement.
+/// Exclusive advisory lock for single-instance enforcement, with the holder's PID in
+/// `daemon.pid`.
 #[derive(Debug)]
 pub struct PidLock {
     path: PathBuf,
@@ -61,48 +64,24 @@ pub struct PidLock {
 }
 
 impl PidLock {
-    /// Acquire an exclusive advisory lock on `path` and record the current process PID.
+    /// Acquire the daemon lock for the pid file `path` and record the current process PID.
     pub fn acquire(path: &Path) -> Result<Self> {
+        Self::acquire_as(path, std::process::id())
+    }
+
+    /// [`Self::acquire`], recording `pid`.
+    pub(crate) fn acquire_as(path: &Path, pid: u32) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                let existing_pid = read_pid_from_path(path);
-                let detail = match existing_pid {
-                    Some(pid) => format!(
-                        "daemon is already running (pid {pid}, lockfile {})",
-                        path.display()
-                    ),
-                    None => format!("daemon is already running (lockfile {})", path.display()),
-                };
-                return Err(VaultError::AlreadyRunning(detail));
-            }
-            Err(TryLockError::Error(err)) => return Err(VaultError::Io(err)),
-        }
-
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        writeln!(file, "{}", std::process::id())?;
-        file.flush()?;
-        let _ = file.sync_data();
-
         Ok(Self {
             path: path.to_path_buf(),
-            _file: file,
+            _file: lock_and_record(path, pid)?,
         })
     }
 
-    /// Path of the locked PID file.
+    /// Path of the PID file.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -110,11 +89,92 @@ impl PidLock {
 
 impl Drop for PidLock {
     fn drop(&mut self) {
+        // Runs before `_file` is closed, so the pid file goes while the lock is still held.
         let _ = fs::remove_file(&self.path);
     }
 }
 
+/// Open `path`, creating it if missing, and lock it; `None` if another process holds it.
+fn lock_file(path: &Path) -> Result<Option<File>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(VaultError::Io(err)),
+    }
+}
+
+/// `lockfile` is the file the running daemon holds its lock on.
+fn already_running(pid: Option<u32>, lockfile: &Path) -> VaultError {
+    let lockfile = lockfile.display();
+    VaultError::AlreadyRunning(match pid {
+        Some(pid) => format!("daemon is already running (pid {pid}, lockfile {lockfile})"),
+        None => format!("daemon is already running (lockfile {lockfile})"),
+    })
+}
+
+/// Lock the pid file and write `pid` into it; the returned file holds the lock.
+#[cfg(not(windows))]
+fn lock_and_record(path: &Path, pid: u32) -> Result<File> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let Some(mut file) = lock_file(path)? else {
+        return Err(already_running(read_pid_from_path(path), path));
+    };
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    writeln!(file, "{pid}")?;
+    file.flush()?;
+    let _ = file.sync_data();
+    Ok(file)
+}
+
+/// Lock `daemon.lock`, which is never deleted, and write `pid` into the pid file; the
+/// returned file holds the lock.
+#[cfg(windows)]
+fn lock_and_record(path: &Path, pid: u32) -> Result<File> {
+    let lock_path = path.with_extension("lock");
+    let Some(lock) = lock_file(&lock_path)? else {
+        return Err(already_running(read_pid_from_path(path), &lock_path));
+    };
+    // A daemon up to 0.12.1 locks the pid file itself; only `daemon.json` then names it.
+    if is_locked(path)? {
+        let info = info::read_daemon_info(&path.with_file_name("daemon.json"));
+        return Err(already_running(info.map(|info| info.pid), path));
+    }
+    fs::write(path, format!("{pid}\n"))?;
+    Ok(lock)
+}
+
+/// Whether another handle holds a lock on `path`, found by reading one byte of it, so it
+/// never gets in the way of a daemon that takes the lock at that moment. A missing file is
+/// free.
+#[cfg(windows)]
+fn is_locked(path: &Path) -> std::io::Result<bool> {
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    match std::io::Read::read(&mut file, &mut [0]) {
+        Ok(_) => Ok(false),
+        Err(err) if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(windows))]
 fn read_pid_from_file(file: &mut File) -> Option<u32> {
+    use std::io::{Read, Seek, SeekFrom};
+
     let mut contents = String::new();
     let _ = file.seek(SeekFrom::Start(0));
     file.read_to_string(&mut contents).ok()?;
@@ -127,6 +187,7 @@ fn read_pid_from_path(path: &Path) -> Option<u32> {
 }
 
 /// Inspect the status of the background daemon for `config`.
+#[cfg(not(windows))]
 pub fn daemon_status(config: &VaultConfig) -> Result<DaemonStatus> {
     let pid_path = config.pid_path();
     if !pid_path.exists() {
@@ -150,6 +211,29 @@ pub fn daemon_status(config: &VaultConfig) -> Result<DaemonStatus> {
         }
         Err(TryLockError::Error(err)) => Err(VaultError::Io(err)),
     }
+}
+
+/// Inspect the status of the background daemon for `config`. Only reads.
+#[cfg(windows)]
+pub fn daemon_status(config: &VaultConfig) -> Result<DaemonStatus> {
+    let pid_path = config.pid_path();
+    // Before the locks are looked at: a daemon that starts right after writes this file, and
+    // must not read as `Stale`.
+    let left_behind = pid_path.exists();
+    if is_locked(&pid_path.with_extension("lock"))? {
+        let pid = read_pid_from_path(&pid_path).unwrap_or(0);
+        return Ok(DaemonStatus::Running(pid));
+    }
+    // A daemon up to 0.12.1 locks the pid file itself; only `daemon.json` then names it.
+    if is_locked(&pid_path)? {
+        let pid = info::read_daemon_info(&config.daemon_info_path()).map_or(0, |info| info.pid);
+        return Ok(DaemonStatus::Running(pid));
+    }
+    Ok(if left_behind {
+        DaemonStatus::Stale
+    } else {
+        DaemonStatus::Stopped
+    })
 }
 
 /// Write `daemon.json` for this process. It only feeds `citadel doctor`, so a
@@ -619,7 +703,6 @@ mod tests {
     use crate::error::VaultError;
     use crate::ingest::SafetyLevel;
     use crate::sources::{AddSourceParams, SourceLifecycle};
-    use std::process::Command;
     use tempfile::tempdir;
 
     fn summary_with_warnings(warnings: Vec<String>) -> SyncSummary {
@@ -681,6 +764,13 @@ mod tests {
             "expected AlreadyRunning mentioning PID, got: {err:?}"
         );
 
+        let holder = if cfg!(windows) {
+            "daemon.lock"
+        } else {
+            "daemon.pid"
+        };
+        assert!(err.to_string().contains(holder), "{err}");
+
         drop(lock);
         assert!(!pid_path.exists(), "daemon.pid should be removed on drop");
         assert_eq!(
@@ -697,6 +787,65 @@ mod tests {
 
         let reacquired = PidLock::acquire(&pid_path).expect("lock should succeed over stale file");
         drop(reacquired);
+    }
+
+    #[test]
+    fn looking_at_the_status_creates_nothing() {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        assert_eq!(
+            daemon_status(&config).expect("status"),
+            DaemonStatus::Stopped
+        );
+        assert_eq!(fs::read_dir(dir.path()).expect("read dir").count(), 0);
+    }
+
+    /// Up to 0.12.1 the daemon locked `daemon.pid` itself, so nobody else could read it.
+    #[cfg(windows)]
+    #[test]
+    fn a_daemon_of_an_older_version_still_counts() {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        let pid_path = config.pid_path();
+        fs::write(&pid_path, "4321\n").expect("write pid");
+        let old = File::open(&pid_path).expect("open pid file");
+        old.try_lock().expect("lock pid file");
+
+        let status = || daemon_status(&config).expect("status");
+        assert_eq!(status(), DaemonStatus::Running(0));
+        let info = DaemonInfo {
+            pid: 4321,
+            version: "0.12.1".to_string(),
+            exe: PathBuf::from("citadel.exe"),
+            exe_mtime_secs: None,
+            started_at: "2026-11-25T00:00:00Z".to_string(),
+        };
+        let _info = DaemonInfoGuard::write(&config.daemon_info_path(), &info).expect("daemon.json");
+        assert_eq!(status(), DaemonStatus::Running(4321));
+
+        let err = PidLock::acquire(&pid_path).expect_err("the old daemon runs");
+        assert!(matches!(err, VaultError::AlreadyRunning(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(
+            text.contains("pid 4321") && text.contains("daemon.pid"),
+            "{text}"
+        );
+        drop(old);
+        PidLock::acquire(&pid_path).expect("lock once the old daemon is gone");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_lock_file_stays_when_the_pid_file_goes() {
+        let dir = tempdir().expect("tempdir");
+        let config = VaultConfig::new(dir.path());
+        drop(PidLock::acquire(&config.pid_path()).expect("lock"));
+        assert!(!config.pid_path().exists());
+        assert!(dir.path().join("daemon.lock").exists());
+        assert_eq!(
+            daemon_status(&config).expect("status"),
+            DaemonStatus::Stopped
+        );
     }
 
     #[tokio::test]
@@ -783,11 +932,10 @@ mod tests {
         );
     }
 
-    /// A folder whose Markdown is reached through symlinks: `docs` to a hidden folder, `a.md`
-    /// to a file with another ending, and `out` and `out.md` to a folder outside.
-    #[cfg(unix)]
+    /// A folder whose Markdown is reached through links: `docs` to a hidden folder, `a.md`
+    /// to a file with another ending, `out` to a folder outside and `out.md` to a file there.
+    /// The links to files are made on Unix only: Windows needs a right for them.
     fn linked_folder(outside: &Path) -> (tempfile::TempDir, PathBuf) {
-        use std::os::unix::fs::symlink;
         let dir = tempdir().expect("docs tempdir");
         let root = fs::canonicalize(dir.path()).expect("canonical root");
         fs::create_dir_all(root.join(".store/docs/.git")).expect("store");
@@ -795,14 +943,17 @@ mod tests {
         fs::write(root.join(".store/loose.md"), "# Loose\n").expect("loose");
         fs::write(root.join("notes.txt"), "# Notes\n\nFirst.\n").expect("notes");
         fs::write(outside.join("secret.md"), "# Secret\n").expect("secret");
-        symlink(root.join(".store/docs"), root.join("docs")).expect("docs link");
-        symlink(root.join("notes.txt"), root.join("a.md")).expect("file link");
-        symlink(outside, root.join("out")).expect("outside folder link");
-        symlink(outside.join("secret.md"), root.join("out.md")).expect("outside file link");
+        crate::testing::link_dir(&root.join(".store/docs"), &root.join("docs"));
+        crate::testing::link_dir(outside, &root.join("out"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("notes.txt"), root.join("a.md")).expect("file link");
+            symlink(outside.join("secret.md"), root.join("out.md")).expect("outside file link");
+        }
         (dir, root)
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_edit_behind_a_symlink_inside_the_root_affects_its_source() {
         let outside = tempdir().expect("outside tempdir");
@@ -839,9 +990,11 @@ mod tests {
             ".store/docs/guide.md",
             "docs/guide.md",
             ".store/docs/deleted.md",
-            "notes.txt",
-            "a.md",
         ] {
+            assert!(affected(root.join(path)), "{path}");
+        }
+        #[cfg(unix)]
+        for path in ["notes.txt", "a.md"] {
             assert!(affected(root.join(path)), "{path}");
         }
         for path in [
@@ -855,16 +1008,20 @@ mod tests {
         }
         assert!(!affected(outside.join("secret.md")));
         // The link itself, which a Sync judges.
+        #[cfg(unix)]
         assert!(affected(root.join("out.md")));
 
         // A link whose target is gone: its Page is no longer current.
-        fs::remove_file(root.join("notes.txt")).expect("remove notes");
+        #[cfg(unix)]
+        {
+            fs::remove_file(root.join("notes.txt")).expect("remove notes");
+        }
         fs::remove_dir_all(root.join(".store/docs")).expect("remove docs");
+        #[cfg(unix)]
         assert!(affected(root.join("notes.txt")));
         assert!(affected(root.join(".store/docs/guide.md")));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_watcher_reindexes_an_edit_behind_a_symlink() {
         let vault_dir = tempdir().expect("vault tempdir");
@@ -893,6 +1050,7 @@ mod tests {
             .expect(uri)
         };
         assert!(content("docs/guide.md").contains("First."));
+        #[cfg(unix)]
         assert!(content("a.md").contains("First."));
 
         let cancel = CancellationToken::new();
@@ -906,6 +1064,7 @@ mod tests {
         let mut missed = Vec::new();
         for (real, uri) in [
             (".store/docs/guide.md", "docs/guide.md"),
+            #[cfg(unix)]
             ("notes.txt", "a.md"),
         ] {
             fs::write(root.join(real), "# Edited\n\nSecond.\n").expect("edit");
@@ -932,14 +1091,6 @@ mod tests {
             )
             .expect("count");
         assert_eq!(secrets, 0, "a link that leaves the root is never followed");
-    }
-
-    /// The pid of a process that has already exited.
-    fn dead_pid() -> i64 {
-        let mut child = Command::new("true").spawn().expect("spawn true");
-        let pid = i64::from(child.id());
-        child.wait().expect("wait true");
-        pid
     }
 
     #[tokio::test]
@@ -976,6 +1127,8 @@ mod tests {
             .expect("register");
 
         // A Sync that crashed: status stuck at 'syncing' and a claim held by a dead pid.
+        let mut crashed = crate::testing::LiveProcess::start();
+        crashed.end();
         let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
         conn.execute(
             "UPDATE sources SET status = 'syncing' WHERE id = ?1",
@@ -985,7 +1138,7 @@ mod tests {
         conn.execute(
             "INSERT INTO sync_claims (source_id, pid, instance_token, claimed_at)
              VALUES (?1, ?2, 'crashed-run', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
-            rusqlite::params![added.source.id, dead_pid()],
+            rusqlite::params![added.source.id, crashed.pid()],
         )
         .expect("dead claim");
         drop(conn);

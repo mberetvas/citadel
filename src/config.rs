@@ -81,7 +81,7 @@ impl VaultConfig {
         self.data_dir.join("vault.db")
     }
 
-    /// Path to the daemon PID lockfile (`daemon.pid`).
+    /// Path to the daemon's PID file (`daemon.pid`); on macOS and Linux also its lockfile.
     pub fn pid_path(&self) -> PathBuf {
         self.data_dir.join("daemon.pid")
     }
@@ -106,6 +106,19 @@ impl VaultConfig {
         std::fs::create_dir_all(&self.data_dir)?;
         Ok(())
     }
+}
+
+/// The user's home folder. On Windows it is `USERPROFILE`, as std reads it.
+#[cfg(windows)]
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::home_dir()
+}
+
+/// The user's home folder. Not std's answer: for an empty `HOME` that is `""`, not
+/// the account's home.
+#[cfg(not(windows))]
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
 /// Parse a boolean environment flag: `1` or `true` (any case) enables it.

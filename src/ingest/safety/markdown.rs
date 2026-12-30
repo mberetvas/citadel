@@ -969,6 +969,7 @@ impl<'p> HtmlScanner<'p> {
 mod tests {
     use super::super::{RuleId, SafetyLevel};
     use super::*;
+    use crate::testing::assert_time_ratio;
 
     fn run(md: &str, level: SafetyLevel) -> (String, SafetyReport) {
         let mut report = SafetyReport::default();
@@ -1298,20 +1299,21 @@ mod tests {
 
     #[test]
     fn many_hidden_regions_and_unterminated_tags_stay_linear() {
-        let regions = "<span hidden>a</span> ".repeat(40_000);
-        let unterminated = "<!x ".repeat(200_000);
-        let mut slow = Vec::new();
-        for (name, md) in [("regions", regions), ("unterminated", unterminated)] {
+        // Four times the input: linear work takes 4 times as long, quadratic work 16.
+        for (name, unit, times) in [
+            ("regions", "<span hidden>a</span> ", 10_000),
+            ("unterminated", "<!x ", 50_000),
+        ] {
+            let (short, long) = (unit.repeat(times), unit.repeat(4 * times));
             for level in [SafetyLevel::Low, SafetyLevel::Medium] {
-                let started = std::time::Instant::now();
-                let _ = clean(&md, level);
-                let took = started.elapsed();
-                if took >= std::time::Duration::from_secs(1) {
-                    slow.push(format!("{name} at {level} took {took:?}"));
-                }
+                assert_time_ratio(
+                    &format!("{name} at {level}"),
+                    8,
+                    || drop(clean(&short, level)),
+                    || drop(clean(&long, level)),
+                );
             }
         }
-        assert!(slow.is_empty(), "{slow:?}");
     }
 
     #[test]

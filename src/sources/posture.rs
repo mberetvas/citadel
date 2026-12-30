@@ -18,12 +18,10 @@
 //! Every check runs inside the caller's `BEGIN IMMEDIATE` transaction, so the Sources it reads
 //! cannot change before the write commits.
 
-use std::path::Path;
-
 use rusqlite::Connection;
 use url::Url;
 
-use super::origin::origin_coverage_key;
+use super::origin::{comparable_folder, origin_coverage_key};
 use crate::error::{Result, VaultError, policy_reason};
 use crate::ingest::{SafetyLevel, SafetyPosture, SourceKind, SourceRecord, load_all_sources};
 
@@ -201,12 +199,12 @@ fn check_web_floor(
 /// A local Source at `origin` must not be weaker than any local Source whose canonical folder
 /// is its parent or child.
 fn check_local_floor(conn: &Connection, origin: &str, candidate: SafetyPosture) -> Result<()> {
-    let dir = Path::new(origin);
+    let dir = comparable_folder(origin);
     for other in load_all_sources(conn)? {
         if other.kind != SourceKind::Local {
             continue;
         }
-        let other_dir = Path::new(&other.origin);
+        let other_dir = comparable_folder(&other.origin);
         let floor = other.posture();
         if (dir.starts_with(other_dir) || other_dir.starts_with(dir))
             && candidate.weaker_than(&floor)

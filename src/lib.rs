@@ -12,14 +12,19 @@ pub mod impact;
 pub mod ingest;
 pub mod mcp;
 pub mod pack;
+pub(crate) mod programs;
 pub mod serve;
 pub mod setup;
 pub(crate) mod shutdown;
 pub mod skill;
 pub mod sources;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod ui;
 pub mod update;
 pub mod verify;
+#[cfg(windows)]
+mod windows;
 
 use std::io::IsTerminal;
 

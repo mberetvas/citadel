@@ -20,7 +20,15 @@ enum CompiledPattern {
 
 impl CompiledPattern {
     fn compile(raw: &str) -> Result<Self> {
-        let trimmed = raw.trim().trim_start_matches("./").trim_start_matches('/');
+        // No Windows file name can hold `\`, so there it is the separator a shell completes.
+        #[cfg(windows)]
+        let slashed = raw.replace('\\', "/");
+        #[cfg(not(windows))]
+        let slashed = raw;
+        let trimmed = slashed
+            .trim()
+            .trim_start_matches("./")
+            .trim_start_matches('/');
         if trimmed.is_empty() {
             return Err(VaultError::Validation(
                 "include/exclude pattern must not be empty".into(),
@@ -837,6 +845,18 @@ mod tests {
         assert_eq!(drop_count, 0);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_pattern_may_use_backslashes() {
+        let matcher = PatternMatcher::new(
+            &[r".\guides\*.md".to_string()],
+            &[r"guides\old\".to_string()],
+        )
+        .expect("patterns compile");
+        assert!(matcher.matches("guides/a.md"));
+        assert!(!matcher.matches("guides/old/a.md"));
+    }
+
     #[test]
     fn canonicalizes_path_and_rejects_non_directory() {
         let dir = tempdir().expect("tempdir should succeed");
@@ -947,10 +967,12 @@ mod tests {
         assert_eq!(ready, 2, "300 KiB is under the low ceiling");
     }
 
-    /// Symlinks inside a local Source: `root` is the Source, `outside` its sibling.
-    #[cfg(unix)]
+    /// Links inside a local Source: `root` is the Source, `outside` its sibling. A link to a
+    /// folder is a junction on Windows; a link to a file needs a right there, so those tests
+    /// run on Unix only.
     mod symlinks {
         use super::*;
+        #[cfg(unix)]
         use std::os::unix::fs::symlink;
         use tempfile::TempDir;
 
@@ -973,7 +995,7 @@ mod tests {
                 static WARNING_REGISTERED: std::sync::Once = std::sync::Once::new();
                 WARNING_REGISTERED.call_once(|| {
                     let folders = Self::create();
-                    folders.link("../outside/credentials", "leak.md");
+                    folders.link_dir("../outside", "ext");
                     folders.log_of_a_walk();
                 });
                 Self::create()
@@ -1002,6 +1024,21 @@ mod tests {
                 fs::write(path, format!("# Page\n\nBody of {uri}.\n")).expect("write page");
             }
 
+            /// A link to a folder; `target` is relative to the folder of `uri`.
+            fn link_dir(&self, target: &str, uri: &str) {
+                let link = self.root.join(uri);
+                // A junction stores a full path; a symlink stays relative.
+                let target = if cfg!(windows) {
+                    let parent = link.parent().expect("parent");
+                    std::path::absolute(parent.join(target)).expect("absolute target")
+                } else {
+                    PathBuf::from(target)
+                };
+                crate::testing::link_dir(&target, &link);
+            }
+
+            /// A link to a file.
+            #[cfg(unix)]
             fn link(&self, target: &str, uri: &str) {
                 symlink(target, self.root.join(uri)).expect("symlink");
             }
@@ -1055,6 +1092,7 @@ mod tests {
             (uri.to_string(), status.to_string())
         }
 
+        #[cfg(unix)]
         fn sections_with_outside_text(vault: &LocalVault) -> i64 {
             vault
                 .conn
@@ -1066,6 +1104,7 @@ mod tests {
                 .expect("count sections")
         }
 
+        #[cfg(unix)]
         #[tokio::test]
         async fn escaping_file_link_is_not_stored() {
             let folders = Folders::new();
@@ -1083,7 +1122,7 @@ mod tests {
         async fn escaping_dir_link_is_not_walked() {
             let folders = Folders::new();
             folders.write("ok.md");
-            folders.link("../outside", "ext");
+            folders.link_dir("../outside", "ext");
 
             let vault = folders.source().await;
             vault.sync(false).await;
@@ -1091,6 +1130,7 @@ mod tests {
             assert_eq!(pages(&vault), vec![page("ok.md", "active")]);
         }
 
+        #[cfg(unix)]
         #[tokio::test]
         async fn inside_root_links_still_index() {
             let folders = Folders::new();
@@ -1108,6 +1148,7 @@ mod tests {
             assert_eq!(copies.count(), 1, "{pages:?}");
         }
 
+        #[cfg(unix)]
         #[test]
         fn a_linked_page_without_a_heading_is_titled_after_the_link() {
             let folders = Folders::new();
@@ -1130,6 +1171,7 @@ mod tests {
             assert_eq!(titles, vec![("alias.md", "alias"), ("target.md", "target")]);
         }
 
+        #[cfg(unix)]
         #[tokio::test]
         async fn stored_escaped_pages_are_purged_without_prune() {
             let folders = Folders::new();
@@ -1149,6 +1191,7 @@ mod tests {
             assert_eq!((summary.pruned, summary.pages_stale), (2, 0));
         }
 
+        #[cfg(unix)]
         #[tokio::test]
         async fn broken_link_pointing_outside_is_purged() {
             let folders = Folders::new();
@@ -1165,6 +1208,7 @@ mod tests {
 
         /// `dirlink` sorts first, so the walk indexes the folder under that name and skips
         /// `real`, the name the outside text was stored under.
+        #[cfg(unix)]
         #[tokio::test]
         async fn an_escaped_page_is_purged_under_the_name_the_walk_skips() {
             let folders = Folders::new();
@@ -1186,6 +1230,7 @@ mod tests {
         }
 
         /// The URIs reported as escaped by a walk of the Source, in the order they come.
+        #[cfg(unix)]
         fn escaped_uris(folders: &Folders) -> Vec<String> {
             collect("docs", &folders.root, &[], &[], SafetyLevel::Low, false)
                 .expect("collect")
@@ -1198,6 +1243,7 @@ mod tests {
                 .collect()
         }
 
+        #[cfg(unix)]
         #[test]
         fn escaping_links_are_reported_under_nested_folder_names() {
             let folders = Folders::new();
@@ -1226,6 +1272,7 @@ mod tests {
         }
 
         /// Every level doubles the names of the folders under it: 2^40 for the last one.
+        #[cfg(unix)]
         #[test]
         fn folders_with_too_many_names_do_not_hang_the_walk() {
             let folders = Folders::new();
@@ -1253,7 +1300,7 @@ mod tests {
             vault.sync(false).await;
 
             fs::remove_dir_all(folders.root.join("ext")).expect("remove ext");
-            folders.link("../outside", "ext");
+            folders.link_dir("../outside", "ext");
             fs::remove_dir_all(&folders.outside).expect("remove outside");
             vault.sync(false).await;
 
@@ -1261,6 +1308,7 @@ mod tests {
         }
 
         /// `gone.md` points at another link of the root, and that one leaves it.
+        #[cfg(unix)]
         #[tokio::test]
         async fn broken_link_leaving_through_a_second_link_is_purged() {
             let folders = Folders::new();
@@ -1276,6 +1324,7 @@ mod tests {
             assert_eq!(pages(&vault), vec![]);
         }
 
+        #[cfg(unix)]
         #[tokio::test]
         async fn broken_link_pointing_inside_stays_a_failed_page() {
             let folders = Folders::new();
@@ -1297,6 +1346,7 @@ mod tests {
             assert_eq!((summary.pages_failed, summary.pruned), (2, 0));
         }
 
+        #[cfg(unix)]
         #[test]
         fn escaping_links_are_reported_whatever_the_patterns() {
             let folders = Folders::new();
@@ -1330,7 +1380,7 @@ mod tests {
         async fn link_to_an_ancestor_is_skipped() {
             let folders = Folders::new();
             folders.write("ok.md");
-            folders.link("..", "up");
+            folders.link_dir("..", "up");
 
             let vault = folders.source().await;
             vault.sync(false).await;
@@ -1343,7 +1393,7 @@ mod tests {
             let folders = Folders::new();
             folders.write("a.md");
             let link_root = folders.root.with_file_name("link_root");
-            symlink(&folders.root, &link_root).expect("symlink root");
+            crate::testing::link_dir(&folders.root, &link_root);
 
             let vault = LocalVault::new(folders.vault.path(), &link_root, "docs").await;
             let summary = vault.sync(false).await;
@@ -1352,6 +1402,7 @@ mod tests {
             assert_eq!(summary.pruned, 0);
         }
 
+        #[cfg(unix)]
         #[test]
         fn escaping_link_is_logged_without_its_content() {
             let folders = Folders::new();

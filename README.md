@@ -6,7 +6,7 @@
   <a href="https://github.com/mberetvas/citadel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/mberetvas/citadel/ci.yml?branch=main&label=CI" alt="CI status" /></a>
   <a href="https://github.com/mberetvas/citadel/releases/latest"><img src="https://img.shields.io/github/v/release/mberetvas/citadel?sort=semver&label=release" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/mberetvas/citadel" alt="License: Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="Platforms: macOS and Linux" />
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="Platforms: macOS, Linux and Windows" />
 </p>
 
 Local knowledge vault and MCP server for web documentation sites and local Markdown folders. `citadel` crawls documentation sites, watches local Markdown directories, indexes content into SQLite + FTS5 with section splitting and unified diff history, and serves an offline embedded Web UI alongside a 2-tool MCP interface.
@@ -94,7 +94,7 @@ This builds the `main` branch; add `--tag <tag>` or `--branch <name>` to pin ano
 citadel --version
 
 # Register and start the background scheduler & local folder watcher
-# (launchd on macOS, systemd --user on Linux)
+# (macOS and Linux: launchd on macOS, systemd --user on Linux)
 citadel daemon install
 ```
 
@@ -141,7 +141,7 @@ This release hardens the defaults, so some setups need a change:
 
 ### How to install on Windows
 
-Windows is **not yet tested** and has no prebuilt binary, so you build Citadel from source with Rust's MSVC toolchain. Run the commands in PowerShell.
+Citadel is tested on Windows on every change. There is no prebuilt binary yet, so you build it with Rust's MSVC toolchain. You need Windows 11 24H2 or later. Run the commands in PowerShell.
 
 #### If you already have `rustup` and `cargo`
 
@@ -149,10 +149,9 @@ Check your setup first:
 
 ```powershell
 rustup show active-toolchain   # should contain x86_64-pc-windows-msvc
-nasm -v
 ```
 
-If `nasm` is missing, do step 2 below. If the toolchain is not an MSVC one, do steps 1, 2 and 4. Then install Citadel:
+If the toolchain is not an MSVC one, do steps 1 and 3 below. Then install Citadel:
 
 ```powershell
 cargo install --git https://github.com/mberetvas/citadel --locked
@@ -171,48 +170,48 @@ Run these steps in order:
    winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
    ```
 
-2. **Install NASM**, the assembler used by the `aws-lc-sys` dependency.
-
-   ```powershell
-   winget install --id NASM.NASM -e
-   ```
-
-3. **Install Rust** through `rustup`.
+2. **Install Rust** through `rustup`.
 
    ```powershell
    winget install --id Rustlang.Rustup -e
    ```
 
-4. **Open a new terminal** so it picks up the new `PATH`, then select the MSVC toolchain and check the tools. If `nasm` is not found, add its install folder (usually `C:\Program Files\NASM`) to your user `PATH` and open another terminal.
+3. **Open a new terminal** so it picks up the new `PATH`, then select the MSVC toolchain and check it.
 
    ```powershell
    rustup default stable-x86_64-pc-windows-msvc
    cargo --version
-   nasm -v
    ```
 
-5. **Install Citadel** and verify it.
+4. **Install Citadel** and verify it.
 
    ```powershell
    cargo install --git https://github.com/mberetvas/citadel --locked
    citadel --version
    ```
 
-6. **Connect your coding agents** (optional).
+5. **Connect your coding agents** (optional).
 
    ```powershell
    citadel setup
    citadel doctor
    ```
 
+#### Upgrading from 0.12.1
+
+- **A `\` in the `--exclude` and `--include` patterns of a local folder Source now works like `/`.** A pattern that matched nothing before, such as `docs\old`, can start to leave pages out.
+- **A stored pattern that is only `.\` or `\` now fails the Sync** as empty. Replace the list with `citadel edit <name> --exclude <pattern> --sync` (or `--include`), giving every pattern you keep, or empty it with `--clear-exclude` (or `--clear-include`).
+- **Restart your coding agents after the upgrade,** and do not keep a 0.12.1 `citadel` running beside the new one.
+
 #### Windows limitations
 
 Sources added with `--render-js` also need Google Chrome or Chromium.
 
-Not supported on Windows:
+Not supported on Windows yet:
 
 - `citadel daemon install`: run `citadel daemon start --foreground` in a terminal instead.
-- `citadel update`: to upgrade, repeat the `cargo install` command above with `--force`.
+- `citadel daemon stop`: press Ctrl-C in that terminal, or run `taskkill /PID <pid> /T /F` (`citadel daemon status` prints the pid).
+- `citadel update`: when there is a newer version, it prints the `cargo install` command that upgrades. Close your agents and stop any running `citadel` first.
 
 ## Alternative: Container (Docker)
 
@@ -384,7 +383,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel doctor [--json]` | Read-only health report: versions, what is running, and where the skill and MCP entry are set up. Exits 1 if a check fails. |
 | `citadel skill install [--global [--target T] \| --path DIR] [--force]` | Install the embedded agent router `SKILL.md`. |
 | `citadel setup [--agent A] [--scope S] [--transport T] [--only O] [--force] [-y]` | Wizard that installs the skill and MCP entry for Claude, Antigravity (`agy`), and Codex. |
-| `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux). |
+| `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux; on Windows, when there is a newer version, it names the `cargo install` command, but not with `--check`). |
 
 All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the vault data directory.
 
@@ -436,7 +435,7 @@ citadel impact . --since 7d --check
 Limits:
 
 - `--since` is one window for the whole run; it does not know when each file was written.
-- `.gitignore` is not read. Below `PATH`, hidden directories (except `.github`), `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__` and symlinks are skipped. So are binary files and files over 1 MiB, with a warning when `PATH` is that file. Add more with `--exclude`, a glob relative to `PATH` (`*` also matches `/`; a leading `./` is ignored and a trailing `/` matches directories only; a pattern with a leading or doubled `/`, or a `.` or `..` part, is an error). It does not apply to a file given as `PATH`.
+- `.gitignore` is not read. Below `PATH`, hidden directories (except `.github`), `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__` and symlinks are skipped. So are binary files and files over 1 MiB, with a warning when `PATH` is that file. Add more with `--exclude`, a glob relative to `PATH` (`*` also matches `/`; a leading `./` is ignored and a trailing `/` matches directories only; a pattern with a leading or doubled `/`, or a `.` or `..` part, is an error). On Windows `\` works like `/`, and a pattern that starts with a drive letter is an error. `--exclude` does not apply to a file given as `PATH`.
 - A file or directory that cannot be read is a warning and does not fail `--check`.
 - Two addresses name one document when their paths are equal once trailing `/`, the index names `index`, `index.html` and `index.htm`, and `.md` are stripped until nothing changes. A URL with a query falls back to the pages without it.
 - A page merged into another one (a query variant or Markdown twin) is judged by the live page. A stored page that a redirect replaced cannot be told from a removed one and is reported `gone`, as is a twin at another address. A query variant or twin that really vanished is judged by the live page.

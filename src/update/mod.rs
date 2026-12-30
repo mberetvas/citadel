@@ -39,7 +39,8 @@ pub fn is_running_in_container() -> bool {
 }
 
 /// Map the compile-time target OS and architecture to the GitHub Release target triple.
-pub fn target_triple() -> Result<&'static str> {
+/// `None`: no release can be downloaded for this build.
+pub fn target_triple() -> Option<&'static str> {
     release_target_triple(
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -50,17 +51,63 @@ pub fn target_triple() -> Result<&'static str> {
 /// Release target triple for a build on `os`/`arch` (`musl` when built for the musl libc).
 ///
 /// Linux releases are glibc builds, so a musl build has no tarball it can run.
-fn release_target_triple(os: &str, arch: &str, musl: bool) -> Result<&'static str> {
+fn release_target_triple(os: &str, arch: &str, musl: bool) -> Option<&'static str> {
     match (os, arch, musl) {
-        ("macos", "aarch64", _) => Ok("aarch64-apple-darwin"),
-        ("macos", "x86_64", _) => Ok("x86_64-apple-darwin"),
-        ("linux", "aarch64", false) => Ok("aarch64-unknown-linux-gnu"),
-        ("linux", "x86_64", false) => Ok("x86_64-unknown-linux-gnu"),
-        (os, arch, musl) => Err(VaultError::Validation(format!(
-            "unsupported platform for prebuilt self-update: {os}/{arch}{}",
-            if musl { " (musl)" } else { "" }
-        ))),
+        ("macos", "aarch64", _) => Some("aarch64-apple-darwin"),
+        ("macos", "x86_64", _) => Some("x86_64-apple-darwin"),
+        ("linux", "aarch64", false) => Some("aarch64-unknown-linux-gnu"),
+        ("linux", "x86_64", false) => Some("x86_64-unknown-linux-gnu"),
+        _ => None,
     }
+}
+
+/// The command that installs v`latest` here: `citadel update` where a release can be
+/// downloaded, else cargo's.
+pub(crate) fn upgrade_command(latest: &str) -> String {
+    upgrade_command_for(target_triple(), latest)
+}
+
+/// [`upgrade_command`] as a hint: on Windows it says first what cargo needs.
+pub(crate) fn upgrade_hint(latest: &str) -> String {
+    let command = upgrade_command(latest);
+    if cfg!(windows) {
+        format!("{CLOSE_BEFORE_CARGO}, then run: {command}")
+    } else {
+        command
+    }
+}
+
+/// What to do on Windows before `cargo install` can replace the binary.
+const CLOSE_BEFORE_CARGO: &str = "Close the agents that use Citadel and stop any running citadel \
+     first (cargo cannot replace a running program)";
+
+fn upgrade_command_for(triple: Option<&str>, latest: &str) -> String {
+    match triple {
+        Some(_) => "citadel update".to_string(),
+        None => format!(
+            "cargo install --git https://github.com/mberetvas/citadel --tag v{latest} --locked \
+             --force"
+        ),
+    }
+}
+
+/// Why `citadel update` cannot install v`latest` here, and what does.
+fn no_download_error(latest: &str) -> VaultError {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let musl = if cfg!(target_env = "musl") {
+        " (musl)"
+    } else {
+        ""
+    };
+    let next = if cfg!(windows) {
+        format!(". {CLOSE_BEFORE_CARGO}, then run:")
+    } else {
+        "; to upgrade, run:".to_string()
+    };
+    VaultError::Validation(format!(
+        "no citadel download exists for {os}/{arch}{musl}{next} {}",
+        upgrade_command(latest)
+    ))
 }
 
 /// Parse a `checksums.sha256` manifest and verify `bytes` matches the expected digest for `archive_name`.
@@ -227,6 +274,10 @@ pub async fn run_update<W: Write>(opts: UpdateOpts, out: &mut W) -> Result<()> {
         return Ok(());
     }
 
+    let Some(triple) = target_triple() else {
+        return Err(no_download_error(&latest));
+    };
+
     if let Some(warning) = feature_build_warning(cfg!(feature = "chrome")) {
         writeln!(out, "Warning: {warning}")?;
     }
@@ -252,7 +303,6 @@ pub async fn run_update<W: Write>(opts: UpdateOpts, out: &mut W) -> Result<()> {
         }
     }
 
-    let triple = target_triple()?;
     let archive_name = format!("citadel-v{latest}-{triple}.tar.gz");
 
     let archive_asset = release
@@ -593,19 +643,33 @@ mod tests {
     #[test]
     fn musl_builds_have_no_release_tarball() {
         assert_eq!(
-            release_target_triple("linux", "x86_64", false).expect("gnu x86_64"),
-            "x86_64-unknown-linux-gnu"
+            release_target_triple("linux", "x86_64", false),
+            Some("x86_64-unknown-linux-gnu")
         );
         assert_eq!(
-            release_target_triple("macos", "aarch64", false).expect("apple silicon"),
-            "aarch64-apple-darwin"
+            release_target_triple("macos", "aarch64", false),
+            Some("aarch64-apple-darwin")
         );
         // Releases only ship glibc Linux binaries, which do not run on a musl host.
         for arch in ["x86_64", "aarch64"] {
-            let err = release_target_triple("linux", arch, true)
-                .expect_err("a musl build must not download the glibc tarball");
-            assert!(matches!(err, VaultError::Validation(_)), "{err}");
+            assert_eq!(
+                release_target_triple("linux", arch, true),
+                None,
+                "a musl build must not download the glibc tarball"
+            );
         }
+    }
+
+    #[test]
+    fn a_platform_without_a_download_gets_the_cargo_command() {
+        assert_eq!(
+            upgrade_command_for(Some("aarch64-apple-darwin"), "0.12.2"),
+            "citadel update"
+        );
+        assert_eq!(
+            upgrade_command_for(None, "0.12.2"),
+            "cargo install --git https://github.com/mberetvas/citadel --tag v0.12.2 --locked --force"
+        );
     }
 
     #[test]
@@ -980,7 +1044,7 @@ mod tests {
 
     /// Serve a fake `v0.2.0` release whose archive holds `upgraded-v0.2.0-binary`.
     async fn spawn_mock_release_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-        let triple = target_triple().expect("supported test platform");
+        let triple = target_triple().unwrap_or("no-download");
         let archive_name = format!("citadel-v0.2.0-{triple}.tar.gz");
         let archive_bytes = build_tar_gz(&[("citadel", b"upgraded-v0.2.0-binary")]);
         let checksum_line = format!("{}  {}\n", sha256_hex(&archive_bytes), archive_name);
@@ -1036,6 +1100,44 @@ mod tests {
         (addr, server)
     }
 
+    // Release 2 brings a Windows download; until then Windows stops before it asks.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn without_a_download_update_says_so_before_it_asks() {
+        let (addr, server) = spawn_mock_release_server().await;
+        let dir = tempdir().expect("tempdir");
+        let mut out = Vec::new();
+        let err = run_update(
+            UpdateOpts {
+                config: VaultConfig::new(dir.path().join("data")),
+                check_only: false,
+                yes: false,
+                current_version: "0.1.0".to_string(),
+                current_exe: dir.path().join("citadel.exe"),
+                releases_api_url: format!("http://{addr}/releases/latest"),
+                force_container: Some(false),
+                stdin_is_tty: Some(true),
+            },
+            &mut out,
+        )
+        .await
+        .expect_err("there is nothing to download");
+        server.abort();
+        let message = err.to_string();
+        assert!(
+            message.ends_with("--tag v0.2.0 --locked --force"),
+            "{message}"
+        );
+        assert!(
+            message
+                .contains("Close the agents that use Citadel and stop any running citadel first"),
+            "{message}"
+        );
+        assert_eq!(String::from_utf8_lossy(&out), "");
+    }
+
+    // Not run on Windows: no Windows download before 0.13.0.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn end_to_end_update_against_mock_release_server() {
         let (addr, server) = spawn_mock_release_server().await;

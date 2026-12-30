@@ -139,6 +139,7 @@ impl ServiceManager for NoServiceManager {
 }
 
 /// The `CITADEL_HOME` a service file names; `None` when it is missing or unreadable.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn file_data_dir(
     path: &Path,
     parse: fn(&str) -> (Option<PathBuf>, Option<PathBuf>),
@@ -147,6 +148,7 @@ fn file_data_dir(
 }
 
 /// Read a service file and parse `(binary, CITADEL_HOME)` from it.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn inspect_file(
     path: &Path,
     parse: fn(&str) -> (Option<PathBuf>, Option<PathBuf>),
@@ -386,14 +388,18 @@ fn uninstall_service_for_platform() -> Result<Option<PathBuf>> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn install_service_for_platform(_bin_path: &Path, _data_dir: &Path) -> Result<PathBuf> {
     Err(VaultError::Other(
-        "OS service install is only supported on macOS (launchd) and Linux (systemd --user)".into(),
+        "OS service install is only supported on macOS (launchd) and Linux (systemd --user); on \
+         Windows, run `citadel daemon start --foreground` in a terminal that stays open"
+            .into(),
     ))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn uninstall_service_for_platform() -> Result<Option<PathBuf>> {
     Err(VaultError::Other(
-        "OS service uninstall is only supported on macOS (launchd) and Linux (systemd --user)"
+        "OS service uninstall is only supported on macOS (launchd) and Linux (systemd --user); \
+         on Windows nothing is installed: the daemon is `citadel daemon start --foreground` in \
+         a terminal that stays open"
             .into(),
     ))
 }
@@ -595,6 +601,21 @@ pub fn parse_systemd_unit(text: &str) -> (Option<PathBuf>, Option<PathBuf>) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn a_platform_without_a_service_names_what_works_instead() {
+        let unused = Path::new("unused");
+        let install = install_service_for_platform(unused, unused).expect_err("no service");
+        let uninstall = uninstall_service_for_platform().expect_err("no service");
+        for err in [install, uninstall] {
+            assert!(
+                err.to_string()
+                    .contains("`citadel daemon start --foreground` in a terminal that stays open"),
+                "{err}"
+            );
+        }
+    }
 
     #[test]
     fn generates_valid_launchd_plist_and_systemd_unit() {

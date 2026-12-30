@@ -467,16 +467,18 @@ dependencies = [
 
 [[package]]
 name = "citadel"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "axum",
  "clap",
  "cliclack",
  "directories",
+ "dunce",
  "flate2",
  "glob",
  "http-body-util",
+ "junction",
  "lol_html",
  "mime_guess",
  "notify",
@@ -487,6 +489,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rusqlite",
  "rust-embed",
+ "same-file",
  "semver",
  "serde",
  "serde_json",
@@ -504,6 +507,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1841,6 +1845,16 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "junction"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cde48f36530cbd91b65f050101e6c056d6eb743cea2a8f0f19beef69c6742ff8"
+dependencies = [
+ "scopeguard",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

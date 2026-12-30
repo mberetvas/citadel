@@ -36,7 +36,7 @@ pub fn install_skill(
     force: bool,
 ) -> Result<InstallReport> {
     let cwd = std::env::current_dir()?;
-    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    let home = crate::config::home_dir();
     install_skill_with_dirs(&cwd, home.as_deref(), path, global, target, force)
 }
 
@@ -99,7 +99,7 @@ pub fn install_skill_with_dirs(
     if let Ok(meta) = std::fs::symlink_metadata(&canonical_dir)
         && !meta.file_type().is_dir()
     {
-        std::fs::remove_file(&canonical_dir)?;
+        remove_existing_path(&canonical_dir)?;
     }
     std::fs::create_dir_all(&canonical_dir)?;
 
@@ -171,17 +171,8 @@ fn ensure_not_exists(path: &Path, label: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::link_dir;
     use tempfile::tempdir;
-
-    #[cfg(unix)]
-    fn create_test_symlink(target: &Path, link: &Path) {
-        std::os::unix::fs::symlink(target, link).expect("create test symlink");
-    }
-
-    #[cfg(windows)]
-    fn create_test_symlink(target: &Path, link: &Path) {
-        std::os::windows::fs::symlink_dir(target, link).expect("create test symlink");
-    }
 
     #[test]
     fn router_skill_states_the_remove_refusal_and_which_updates_wait_for_a_sync() {
@@ -201,7 +192,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn global_install_keeps_the_skill_when_claude_skills_dir_links_to_the_shared_dir() {
         let cwd = tempdir().expect("cwd tempdir");
@@ -209,7 +199,7 @@ mod tests {
         let shared = home.path().join(".agents").join("skills");
         std::fs::create_dir_all(&shared).expect("mkdir shared skills");
         std::fs::create_dir_all(home.path().join(".claude")).expect("mkdir .claude");
-        create_test_symlink(&shared, &home.path().join(".claude").join("skills"));
+        link_dir(&shared, &home.path().join(".claude").join("skills"));
 
         let canonical = shared.join(SKILL_DIR_NAME);
         let assert_skill_intact = || {
@@ -362,7 +352,7 @@ mod tests {
         let claude_skills = home.path().join(".claude/skills");
         std::fs::create_dir_all(&claude_skills).expect("create .claude/skills");
         let claude_link = claude_skills.join("citadel");
-        create_test_symlink(other_target.path(), &claude_link);
+        link_dir(other_target.path(), &claude_link);
 
         let link_err = install_skill_with_dirs(
             cwd.path(),

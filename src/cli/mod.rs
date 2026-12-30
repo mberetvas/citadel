@@ -972,7 +972,7 @@ fn dispatch_command<W: Write>(
         Commands::Doctor { json } => {
             let opts = crate::doctor::DoctorOpts {
                 cwd: std::env::current_dir()?,
-                home: directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()),
+                home: crate::config::home_dir(),
                 current_exe: std::env::current_exe()?,
                 releases_api_url: crate::update::check::DEFAULT_RELEASES_API_URL.to_string(),
                 serve_url: crate::setup::DEFAULT_HTTP_MCP_URL.to_string(),
@@ -1091,7 +1091,7 @@ fn dispatch_command<W: Write>(
         },
         Commands::Setup(args) => {
             let cwd = std::env::current_dir()?;
-            let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+            let home = crate::config::home_dir();
             let mode = setup_mode(
                 &args,
                 std::io::stdin().is_terminal(),
@@ -2781,7 +2781,7 @@ mod tests {
             &["skill", "install", "--path", &skills_str],
         )
         .expect("skill install --path should succeed");
-        let installed = skills_dir.path().join("citadel/SKILL.md");
+        let installed = skills_dir.path().join("citadel").join("SKILL.md");
         assert!(out.contains(&installed.display().to_string()));
         assert_eq!(
             std::fs::read_to_string(&installed).expect("read installed skill"),
@@ -3175,6 +3175,7 @@ mod safety_cli_tests {
         ));
 
         let (vault, _docs) = vault_with_notes("low");
+        let other = crate::testing::LiveProcess::start();
         let err = run_args(vault.path(), &["edit", "notes"]).expect_err("nothing to change");
         assert!(err.to_string().contains("nothing to change"), "{err}");
 
@@ -3183,7 +3184,7 @@ mod safety_cli_tests {
             "INSERT INTO sync_claims (source_id, pid, instance_token, claimed_at)
              SELECT id, ?1, 'other', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              FROM sources WHERE name = 'notes'",
-            [i64::from(std::os::unix::process::parent_id())],
+            [other.pid()],
         )
         .expect("claim");
         let err = run_args(vault.path(), &["edit", "notes", "--safety-level", "high"])

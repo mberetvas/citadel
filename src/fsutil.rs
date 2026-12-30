@@ -100,7 +100,7 @@ impl StagedFile {
     /// Put the file in place of whatever is at the target. A symlink there is replaced,
     /// not followed.
     pub(crate) fn replace(self) -> Result<()> {
-        Ok(self.replace_by(|from, to| std::fs::rename(from, to))?)
+        Ok(self.replace_by(rename_over)?)
     }
 
     fn replace_by(
@@ -148,9 +148,42 @@ impl Drop for StagedFile {
     }
 }
 
+#[cfg(not(windows))]
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// Windows refuses a rename onto a file that another process has open or is replacing at
+/// that moment, so try again for a while.
+#[cfg(windows)]
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::time::{Duration, Instant};
+
+    /// `ERROR_ACCESS_DENIED` and `ERROR_SHARING_VIOLATION`.
+    const IN_USE: [i32; 2] = [5, 32];
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e)
+                if e.raw_os_error().is_some_and(|code| IN_USE.contains(&code))
+                    && !to.is_dir()
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Where a write to `path` must land: its canonical path when it exists, otherwise the
 /// end of its symlink chain, so a dangling dotfiles link is written through, not replaced.
+///
+/// Windows never asks for the canonical path: for a file that another process is
+/// replacing at that moment it can be that of the deleted one (`\$Extend\$Deleted\...`).
 fn resolve_write_target(path: &Path) -> Result<PathBuf> {
+    #[cfg(not(windows))]
     match std::fs::canonicalize(path) {
         Ok(resolved) => return Ok(resolved),
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
@@ -162,19 +195,43 @@ fn resolve_write_target(path: &Path) -> Result<PathBuf> {
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 let link_target = std::fs::read_link(&current)?;
-                // A relative link target is relative to the directory holding the link.
-                current = match current.parent() {
-                    Some(dir) => dir.join(link_target),
-                    None => link_target,
-                };
+                current = link_destination(&current, link_target)?;
             }
-            _ => return Ok(current),
+            Ok(_) => return Ok(current),
+            // While another process replaces a file, Windows may refuse to describe it:
+            // that is not the end of the chain.
+            Err(err) if cfg!(windows) && err.kind() != std::io::ErrorKind::NotFound => {
+                return Err(err.into());
+            }
+            Err(_) => return Ok(current),
         }
     }
     Err(VaultError::Config(format!(
         "too many levels of symbolic links at {}",
         path.display()
     )))
+}
+
+/// Where the symlink `link` leads: a relative `link_target` is relative to the directory
+/// holding the link.
+///
+/// Windows removes `..` as text before it follows a junction, so there the folder is
+/// resolved first.
+fn link_destination(link: &Path, link_target: PathBuf) -> std::io::Result<PathBuf> {
+    let Some(dir) = link.parent() else {
+        return Ok(link_target);
+    };
+    #[cfg(windows)]
+    let dir = {
+        // A bare file name has the current folder as its parent, written as "".
+        let written = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        std::fs::canonicalize(written)?
+    };
+    Ok(dir.join(link_target))
 }
 
 /// Whether `a` and `b` name the same file once symlinks are resolved; a path that
@@ -198,6 +255,12 @@ pub(crate) fn resolves_to_same_path(link: &Path, target: &Path) -> bool {
 pub(crate) fn remove_existing_path(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
+            // A link to a folder, junctions included, goes the way an empty folder does.
+            #[cfg(windows)]
+            if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) {
+                std::fs::remove_dir(path)?;
+                return Ok(());
+            }
             if meta.file_type().is_dir() {
                 std::fs::remove_dir_all(path)?;
             } else {
@@ -218,16 +281,53 @@ pub(crate) fn create_dir_symlink(target: &Path, link: &Path) -> Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn create_dir_symlink(target: &Path, link: &Path) -> Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)?;
-    Ok(())
+    link_folder_by(
+        target,
+        link,
+        |target, link| std::os::windows::fs::symlink_dir(target, link),
+        |target, link| junction::create(target, link),
+    )
 }
 
-#[cfg(all(test, unix))]
+/// Make `link` lead to the folder `target` with `symlink`, or with `junction` where the
+/// account may not create symbolic links.
+#[cfg(windows)]
+fn link_folder_by(
+    target: &Path,
+    link: &Path,
+    symlink: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    junction: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    /// `ERROR_PRIVILEGE_NOT_HELD`.
+    const PRIVILEGE_NOT_HELD: i32 = 1314;
+
+    match symlink(target, link) {
+        Err(e) if e.raw_os_error() == Some(PRIVILEGE_NOT_HELD) => {}
+        result => return Ok(result?),
+    }
+    junction(target, link).map_err(|err| {
+        // A failed junction can leave its empty folder; one already there is not ours.
+        if err.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = std::fs::remove_dir(link);
+        }
+        VaultError::Config(format!(
+            "cannot link {} to {}: this account may not create symbolic links, and a junction \
+             failed too: {err}. Turn on Developer Mode in Windows Settings and run the command again",
+            link.display(),
+            target.display()
+        ))
+    })
+}
+
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
+    use crate::testing::link_dir;
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path)
             .expect("metadata")
@@ -257,7 +357,10 @@ mod tests {
             assert_eq!(left(), 1, "no temp file");
 
             let dangling = dir.path().join("link.md");
-            symlink("gone", &dangling).expect("symlink");
+            let gone = dir.path().join("gone");
+            std::fs::create_dir(&gone).expect("mkdir");
+            link_dir(&gone, &dangling);
+            std::fs::remove_dir(&gone).expect("rmdir");
             for taken in [&target, &dangling] {
                 let staged = StagedFile::new(taken, "two").expect("stage");
                 let err = staged.create_by(link, rename).expect_err("taken");
@@ -313,9 +416,9 @@ mod tests {
         let folder = dir.path().join("folder");
         std::fs::create_dir(&folder).expect("mkdir");
 
-        let staged = StagedFile::new(&folder, "a").expect("stage");
-        staged
-            .replace()
+        // Windows already refuses to give the temp file the attributes of a folder.
+        StagedFile::new(&folder, "a")
+            .and_then(StagedFile::replace)
             .expect_err("a file cannot replace a folder");
         assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
     }
@@ -390,6 +493,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).expect("read"), "newer");
     }
 
+    #[cfg(unix)]
     #[test]
     fn new_file_gets_the_same_mode_as_fs_write() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -406,6 +510,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn existing_file_keeps_its_mode() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -422,6 +527,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn dangling_symlink_is_written_through_and_survives() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -458,5 +564,119 @@ mod tests {
             std::fs::read_to_string(dotfiles.join("mcp_config.json")).expect("read target"),
             "{}\n"
         );
+    }
+
+    #[test]
+    fn removing_a_folder_link_keeps_what_it_leads_to() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (folder, link) = (dir.path().join("folder"), dir.path().join("link"));
+        std::fs::create_dir(&folder).expect("mkdir");
+        std::fs::write(folder.join("keep.md"), "keep").expect("write");
+
+        link_dir(&folder, &link);
+        remove_existing_path(&link).expect("remove the link");
+        std::fs::symlink_metadata(&link).expect_err("the link is gone");
+        assert!(folder.join("keep.md").is_file());
+
+        link_dir(&folder, &link);
+        std::fs::remove_dir_all(&folder).expect("remove the folder");
+        remove_existing_path(&link).expect("remove the dangling link");
+        std::fs::symlink_metadata(&link).expect_err("the dangling link is gone");
+    }
+
+    /// An administrator may make symbolic links, so the refusal is forced.
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_symlink_becomes_a_junction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (target, link) = (dir.path().join("skill"), dir.path().join("link"));
+        std::fs::create_dir(&target).expect("mkdir");
+        std::fs::write(target.join("SKILL.md"), "x").expect("write");
+        let refused = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(1314));
+
+        // On a disk that cannot hold a junction, `junction::create` leaves an empty folder.
+        let half_made = |_: &Path, link: &Path| {
+            std::fs::create_dir(link)?;
+            Err(std::io::Error::other("no junctions here"))
+        };
+        let err = link_folder_by(&target, &link, refused, half_made).expect_err("both failed");
+        assert!(err.to_string().contains("Developer Mode"), "{err}");
+        assert!(!link.exists(), "nothing is left in the link's place");
+
+        link_folder_by(&target, &link, refused, |t, l| junction::create(t, l)).expect("junction");
+        assert!(junction::exists(&link).expect("junction"));
+        assert_eq!(
+            std::fs::read_to_string(link.join("SKILL.md")).expect("read"),
+            "x"
+        );
+
+        let taken = |_: &Path, _: &Path| Err(std::io::ErrorKind::AlreadyExists.into());
+        let never = |_: &Path, _: &Path| panic!("only a missing right leads to a junction");
+        link_folder_by(&target, &link, taken, never).expect_err("another error is passed on");
+    }
+
+    /// `..` in the link's target starts at the real folder, not at the link to it.
+    #[test]
+    fn a_relative_link_below_a_linked_folder_leads_from_the_real_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (dots, home) = (dir.path().join("dots"), dir.path().join("home"));
+        for folder in [
+            dots.join("claude"),
+            dots.join("shared"),
+            home.join("shared"),
+        ] {
+            std::fs::create_dir_all(folder).expect("mkdir");
+        }
+        std::fs::write(dots.join("shared").join("s.json"), "meant").expect("write");
+        std::fs::write(home.join("shared").join("s.json"), "decoy").expect("write");
+        link_dir(&dots.join("claude"), &home.join(".claude"));
+
+        let destination = link_destination(
+            &home.join(".claude").join("s.json"),
+            Path::new("..").join("shared").join("s.json"),
+        )
+        .expect("destination");
+        assert_eq!(std::fs::read_to_string(destination).expect("read"), "meant");
+    }
+
+    /// Several Citadels may rewrite one file at the same moment.
+    #[test]
+    fn concurrent_writes_to_one_file_all_succeed() {
+        for _ in 0..100 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let target = dir.path().join("cache.json");
+            std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..16)
+                    .map(|_| scope.spawn(|| write_file_atomic(&target, "new")))
+                    .collect();
+                for writer in writers {
+                    writer.join().expect("join").expect("write");
+                }
+            });
+            assert_eq!(std::fs::read_to_string(&target).expect("read"), "new");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_somebody_has_open_is_replaced_once_they_close_it() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("cache.json");
+        std::fs::write(&target, "old").expect("seed");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&target)
+            .expect("hold");
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        let written = write_file_atomic(&target, "new");
+        holder.join().expect("holder");
+        written.expect("write once it is closed");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "new");
     }
 }

@@ -127,6 +127,11 @@ fn loggable_origin(origin: Option<&str>) -> String {
     let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
         return String::new();
     };
+    // Before the URL parser, which reads the drive of `C:\notes` as a scheme.
+    // Windows also reads `a://host` as a path on a drive, with its userinfo and query.
+    if !raw.contains("://") && std::path::Path::new(raw).is_absolute() {
+        return raw.to_string();
+    }
     match url::Url::parse(raw) {
         Ok(url) => {
             let host = url.host_str().unwrap_or_default();
@@ -135,7 +140,6 @@ fn loggable_origin(origin: Option<&str>) -> String {
                 None => format!("{}://{host}{}", url.scheme(), url.path()),
             }
         }
-        Err(_) if std::path::Path::new(raw).is_absolute() => raw.to_string(),
         Err(_) => String::new(),
     }
 }
@@ -1397,7 +1401,6 @@ pub(crate) mod safety_tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn manage_update_reports_already_syncing() {
         let dir = tempdir().expect("vault tempdir");
@@ -1415,13 +1418,14 @@ pub(crate) mod safety_tests {
             )
             .await
             .expect("add");
-        // Another live process (our parent) holds the Sync claim.
+        // Another live process holds the Sync claim.
+        let other = crate::testing::LiveProcess::start();
         let conn = open_rw_db(&config.db_path()).expect("db");
         conn.execute(
             "INSERT INTO sync_claims (source_id, pid, instance_token, claimed_at)
              SELECT id, ?1, 'other', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              FROM sources WHERE name = 'busy'",
-            [i64::from(std::os::unix::process::parent_id())],
+            [other.pid()],
         )
         .expect("claim");
 
@@ -1470,7 +1474,17 @@ pub(crate) mod safety_tests {
             loggable_origin(Some("http://example.com")),
             "http://example.com/"
         );
+        #[cfg(unix)]
         assert_eq!(loggable_origin(Some("/srv/notes")), "/srv/notes");
+        #[cfg(windows)]
+        for path in [r"C:\notes", "C:/notes", r"\\server\share\notes"] {
+            assert_eq!(loggable_origin(Some(path)), path);
+        }
+        // Windows reads `a:` as a drive, but a text with `://` is a URL.
+        assert_eq!(
+            loggable_origin(Some("a://user:secret@host?x=1")),
+            "a://host"
+        );
         assert_eq!(loggable_origin(Some("relative/dir")), "");
         assert_eq!(loggable_origin(None), "");
     }

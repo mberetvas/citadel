@@ -45,12 +45,90 @@ fn ci_workflow_gates_merges_through_one_aggregate_job() {
     for needle in [
         "  ci-ok:",
         "  test-macos:",
-        "needs: [changes, lint, test, test-lite]",
+        "needs: [changes, lint, test, test-lite, lint-windows, test-windows]",
         "if: always()",
         "contains(needs.*.result, 'failure')",
         "contains(needs.*.result, 'cancelled')",
     ] {
         assert!(ci.contains(needle), "ci.yml must contain {needle:?}");
+    }
+}
+
+/// What fails on Windows must not merge: both jobs run there, and neither may fail quietly.
+#[test]
+fn windows_is_linted_and_tested_before_a_merge() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    for (job, commands) in [
+        (
+            "lint-windows",
+            &[
+                "cargo clippy --all-targets --locked -- -D warnings",
+                "cargo clippy --all-targets --locked --no-default-features -- -D warnings",
+            ][..],
+        ),
+        ("test-windows", &["cargo test --locked"][..]),
+    ] {
+        let (_, rest) = ci
+            .split_once(&format!("\n  {job}:\n"))
+            .unwrap_or_else(|| panic!("ci.yml must define the job {job}"));
+        // Up to the next job's key, or the comment above it.
+        let body: Vec<&str> = rest
+            .lines()
+            .take_while(|line| line.is_empty() || line.starts_with("    "))
+            .map(str::trim)
+            .collect();
+        let conditions: Vec<&str> = body
+            .iter()
+            .map(|line| line.trim_start_matches("- "))
+            .filter(|line| line.starts_with("if:"))
+            .collect();
+        assert_eq!(
+            conditions,
+            ["if: needs.changes.outputs.code == 'true'"],
+            "{job} must run whenever code changes"
+        );
+        assert!(body.contains(&"needs: changes"), "{job} must need changes");
+        assert!(
+            body.contains(&"runs-on: windows-latest"),
+            "{job} must run on Windows"
+        );
+        assert!(
+            !body.iter().any(|line| line.contains("continue-on-error")),
+            "{job} must block"
+        );
+        for command in commands {
+            let step = format!("- run: {command}");
+            assert!(body.contains(&step.as_str()), "{job} must run {command:?}");
+        }
+    }
+}
+
+/// A `git diff` that fails must end the step: behind `!` its failure would read as "no code
+/// changed", skip every Rust job and leave `ci-ok` green. An empty list runs them.
+#[test]
+fn ci_workflow_does_not_read_a_failed_diff_as_prose() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    assert!(
+        ci.lines()
+            .any(|line| line.trim() == "changed=$(git diff --name-only HEAD^1 HEAD)"),
+        "git diff must be a plain assignment, so `bash -e` sees it fail"
+    );
+    assert!(
+        ci.contains(r#"[ -n "$changed" ]"#),
+        "an empty list must run the Rust jobs"
+    );
+}
+
+/// A hung Windows job would otherwise hold a runner for GitHub's six hours.
+#[test]
+fn windows_jobs_have_a_time_limit() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    for job in ["lint-windows", "test-windows"] {
+        let header = format!(
+            "  {job}:\n    needs: changes\n    if: needs.changes.outputs.code == 'true'\n    \
+             runs-on: windows-latest\n    timeout-minutes: 30\n"
+        );
+        assert!(ci.contains(&header), "{job} must have timeout-minutes: 30");
     }
 }
 

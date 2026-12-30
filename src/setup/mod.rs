@@ -486,7 +486,6 @@ mod tests {
         assert_eq!(leftovers, vec![std::ffi::OsString::from("claude.json")]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn global_setup_keeps_the_skill_when_the_agent_skills_dir_links_to_the_shared_dir() {
         let cwd = tempdir().expect("cwd tempdir");
@@ -495,8 +494,7 @@ mod tests {
         let shared = home.path().join(".agents/skills");
         std::fs::create_dir_all(&shared).expect("mkdir shared skills");
         std::fs::create_dir_all(home.path().join(".claude")).expect("mkdir .claude");
-        std::os::unix::fs::symlink(&shared, home.path().join(".claude/skills"))
-            .expect("link agent skills dir");
+        crate::testing::link_dir(&shared, &home.path().join(".claude/skills"));
 
         let plan = || {
             build_plan(

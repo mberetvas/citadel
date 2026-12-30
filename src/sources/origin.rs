@@ -185,13 +185,23 @@ pub(crate) fn classify_origin(raw_origin: &str) -> Result<(SourceKind, String)> 
     }
 
     let canon = canonicalize_local_dir(Path::new(trimmed))?;
-    let canon_str = canon.to_str().ok_or_else(|| {
+    let canon_str = dunce::simplified(&canon).to_str().ok_or_else(|| {
         VaultError::Validation(format!(
             "local origin directory '{}' contains non-UTF-8 characters",
             canon.display()
         ))
     })?;
     Ok((SourceKind::Local, canon_str.to_string()))
+}
+
+/// A folder Origin in the one spelling to compare by. Up to 0.12.1 Windows Origins were stored as
+/// `\\?\C:\docs`, and a path Windows accepts only in the
+/// long form still is.
+pub(crate) fn comparable_folder(origin: &str) -> &Path {
+    match origin.strip_prefix(r"\\?\") {
+        Some(plain) if !plain.starts_with(r"UNC\") => Path::new(plain),
+        _ => Path::new(origin),
+    }
 }
 
 /// Refuse a web Origin that is a Private origin unless the vault allows them.
@@ -459,6 +469,18 @@ mod map_lookup {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_folder_origin_compares_without_the_long_path_prefix() {
+        for (stored, plain) in [
+            (r"\\?\C:\docs", r"C:\docs"),
+            (r"C:\docs", r"C:\docs"),
+            (r"\\?\UNC\server\share\docs", r"\\?\UNC\server\share\docs"),
+            ("/home/me/docs", "/home/me/docs"),
+        ] {
+            assert_eq!(comparable_folder(stored), Path::new(plain));
+        }
+    }
 
     fn gate(
         allow_private_origins: bool,

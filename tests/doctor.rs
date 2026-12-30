@@ -1,8 +1,11 @@
 //! End-to-end checks of `citadel doctor` against a throwaway home and project directory.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use tempfile::{TempDir, tempdir};
 
@@ -19,6 +22,10 @@ fn env() -> Env {
     let project = tmp.path().join("project");
     std::fs::create_dir_all(&home).expect("home");
     std::fs::create_dir_all(&project).expect("project");
+    // Every Windows profile has it, and the PowerShell that lists processes creates it
+    // where it is missing.
+    #[cfg(windows)]
+    std::fs::create_dir_all(home.join("AppData/Roaming")).expect("app data");
     Env {
         data: tmp.path().join("data"),
         home,
@@ -37,6 +44,8 @@ fn doctor_with(env: &Env, cwd: &Path, vars: &[(&str, &OsStr)], args: &[&str]) ->
     cmd.arg("doctor")
         .args(args)
         .env("HOME", &env.home)
+        // Where Windows keeps the home folder.
+        .env("USERPROFILE", &env.home)
         .env("CITADEL_HOME", &env.data)
         .env("CITADEL_NO_UPDATE_CHECK", "1")
         .env_remove("CITADEL_CONTAINER")
@@ -104,16 +113,117 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Every file and folder below `dir`, sorted.
+fn below(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            found.extend(below(&path));
+        }
+        found.push(path);
+    }
+    found.sort();
+    found
+}
+
+/// Ends the server when the test ends, however it ends.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `citadel serve` with a vault of its own.
+fn serve(env: &Env) -> Server {
+    Server(
+        Command::new(env!("CARGO_BIN_EXE_citadel"))
+            .args(["serve", "--bind", "127.0.0.1:0"])
+            .env("CITADEL_HOME", env.tmp.path().join("served"))
+            .env("CITADEL_NO_UPDATE_CHECK", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn citadel serve"),
+    )
+}
+
+/// How long a test keeps asking: a busy machine can take more than `doctor` waits for the
+/// process list.
+const PATIENCE: Duration = Duration::from_secs(90);
+
+/// Run `doctor` until its `processes` row lists a server.
+fn wait_for_processes_row(env: &Env, vars: &[(&str, &OsStr)]) {
+    if citadel::update::is_running_in_container() {
+        eprintln!("skipped: doctor leaves the processes row out in a container");
+        return;
+    }
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let rows = checks(&doctor_with(env, &env.project, vars, &["--json"]));
+        let row = rows
+            .iter()
+            .find(|r| str_of(r, "name") == "processes")
+            .expect("processes row");
+        let detail = str_of(row, "detail");
+        if lists_the_server(detail) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the processes row never got right: {detail}"
+        );
+    }
+}
+
+fn lists_the_server(detail: &str) -> bool {
+    !detail.starts_with("could not") && !detail.contains(", 0 serve")
+}
+
+// Only a real run shows that the command for the process list works.
+#[test]
+fn doctor_sees_a_server_that_runs() {
+    let env = env();
+    let _server = serve(&env);
+    wait_for_processes_row(&env, &[]);
+}
+
+// PowerShell 7 puts its own module folders first in `PSModulePath`, and Windows PowerShell,
+// which lists the processes, cannot load those.
+#[cfg(windows)]
+#[test]
+fn doctor_lists_processes_whatever_module_path_it_inherits() {
+    let env = env();
+    let modules = env.tmp.path().join("modules");
+    let module = modules.join("CimCmdlets");
+    std::fs::create_dir_all(&module).expect("module dir");
+    std::fs::write(
+        module.join("CimCmdlets.psd1"),
+        "@{ ModuleVersion = '99.0'; RootModule = 'CimCmdlets.psm1'; \
+         CmdletsToExport = @(); FunctionsToExport = @('Get-CimInstance') }",
+    )
+    .expect("write manifest");
+    std::fs::write(module.join("CimCmdlets.psm1"), "throw 'broken module'").expect("write module");
+    // A module that does not load gives no list. The server runs so that an empty list
+    // cannot pass either.
+    let _server = serve(&env);
+    wait_for_processes_row(&env, &[("PSModulePath", modules.as_os_str())]);
+}
+
 #[test]
 fn doctor_on_fresh_home_creates_nothing() {
     let env = env();
+    let before = below(&env.home);
     let out = doctor(&env, &["--json"]);
     assert!(out.status.success(), "stderr: {}", text(&out.stderr));
     assert!(!checks(&out).is_empty());
     assert!(!Path::new(&env.data).exists(), "data dir was created");
     assert!(!env.project.join(".mcp.json").exists());
-    let home_entries: Vec<_> = std::fs::read_dir(&env.home).expect("read home").collect();
-    assert!(home_entries.is_empty(), "home not empty: {home_entries:?}");
+    assert_eq!(below(&env.home), before, "doctor changed the home folder");
 }
 
 #[test]
@@ -137,6 +247,30 @@ fn doctor_in_container_skips_daemon_service_and_processes() {
         rows.iter()
             .any(|r| str_of(r, "detail") == "running in a container: serve is the daemon"),
         "container note missing: {rows:?}"
+    );
+}
+
+// Git Bash sets `HOME` and PowerShell does not: both must mean the same home folder.
+#[cfg(windows)]
+#[test]
+fn the_home_folder_is_userprofile_whatever_home_says() {
+    let env = env();
+    // `doctor` names a folder only where something is set up.
+    let skill = env.home.join(".agents/skills/citadel");
+    std::fs::create_dir_all(&skill).expect("skill dir");
+    std::fs::write(skill.join("SKILL.md"), "old").expect("write skill");
+    let elsewhere = env.tmp.path().join("elsewhere");
+    let out = doctor_with(
+        &env,
+        &env.project,
+        &[("HOME", elsewhere.as_os_str())],
+        &["--json"],
+    );
+    let rows = checks(&out);
+    let home = env.home.display().to_string();
+    assert!(
+        rows.iter().any(|r| str_of(r, "detail").contains(&home)),
+        "no row names {home}: {rows:?}"
     );
 }
 

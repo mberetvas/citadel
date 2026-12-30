@@ -58,7 +58,7 @@ pub fn scan(root: &Path, excludes: &[String]) -> Result<Scan> {
     if metadata.is_dir() {
         walk(root, root, "", &excludes, &mut scan);
     } else if metadata.is_file() {
-        let shown = root.to_string_lossy();
+        let shown = shown_path(root, "");
         // Named by the user, so say why it was not read: silence would pass `--check`.
         if let Some(why) = read_file(root, &shown, &mut scan) {
             scan.warnings.push(format!("skipped {shown}: {why}"));
@@ -85,7 +85,13 @@ impl Exclude {
     fn parse(raw: &str) -> Result<Self> {
         let invalid =
             |why: &str| VaultError::Validation(format!("invalid exclude pattern '{raw}': {why}"));
-        let mut relative = raw;
+        // On Windows `\` separates folders; elsewhere it can be part of a name.
+        let slashed = if cfg!(windows) {
+            raw.replace('\\', "/")
+        } else {
+            raw.to_string()
+        };
+        let mut relative = slashed.as_str();
         while let Some(rest) = relative.strip_prefix("./") {
             relative = rest;
         }
@@ -94,11 +100,13 @@ impl Exclude {
         if pattern
             .split('/')
             .any(|part| matches!(part, "" | "." | ".."))
+            || (cfg!(windows) && starts_with_drive(pattern))
         {
-            return Err(invalid(
-                "patterns are relative to PATH, without a leading `/` or an empty, `.` or \
-                 `..` segment",
-            ));
+            let drive = if cfg!(windows) { "a drive, " } else { "" };
+            return Err(invalid(&format!(
+                "patterns are relative to PATH, without {drive}a leading `/` or an empty, `.` \
+                 or `..` segment"
+            )));
         }
         Ok(Self {
             pattern: Pattern::new(pattern).map_err(|err| invalid(&err.to_string()))?,
@@ -109,6 +117,11 @@ impl Exclude {
     fn matches(&self, relative: &str, is_dir: bool) -> bool {
         (is_dir || !self.directories_only) && self.pattern.matches(relative)
     }
+}
+
+/// Whether `pattern` starts like a Windows path with a drive, as in `C:`.
+fn starts_with_drive(pattern: &str) -> bool {
+    matches!(pattern.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
 }
 
 /// Scan `dir`, found at `relative` under `root` (`""` for `root` itself).
@@ -158,14 +171,20 @@ fn walk(root: &Path, dir: &Path, relative: &str, excludes: &[Exclude], scan: &mu
     }
 }
 
-/// `relative` under `root` as the user wrote it; a plain `.` prefix is left out.
+/// `relative` under `root` as the user wrote it; a plain `.` prefix is left out. On Windows
+/// every separator is shown as `/`.
 fn shown_path(root: &Path, relative: &str) -> String {
-    if relative.is_empty() {
+    let shown = if relative.is_empty() {
         root.to_string_lossy().into_owned()
     } else if root == Path::new(".") {
         relative.to_string()
     } else {
         root.join(relative).to_string_lossy().into_owned()
+    };
+    if cfg!(windows) {
+        shown.replace('\\', "/")
+    } else {
+        shown
     }
 }
 
@@ -307,7 +326,7 @@ mod tests {
     }
 
     fn files(scan: &Scan, root: &Path) -> Vec<String> {
-        let prefix = format!("{}/", root.display());
+        let prefix = shown_path(root, "") + "/";
         scan.urls
             .iter()
             .map(|u| u.file.trim_start_matches(&prefix).to_string())
@@ -558,7 +577,49 @@ mod tests {
         assert_eq!(scan(&root, &[]).expect("dir").urls.len(), 1);
         let file = root.join("x.md");
         let scan = scan(&file, &[]).expect("file");
-        assert_eq!(scan.urls[0].file, file.to_string_lossy());
+        assert_eq!(scan.urls[0].file, shown_path(&file, ""));
+    }
+
+    #[test]
+    fn a_bad_exclude_names_a_drive_only_on_windows() {
+        let drive = if cfg!(windows) { "a drive, " } else { "" };
+        let err = Exclude::parse("/docs").err().expect("a leading `/`");
+        assert_eq!(
+            err.to_string(),
+            VaultError::Validation(format!(
+                "invalid exclude pattern '/docs': patterns are relative to PATH, without \
+                 {drive}a leading `/` or an empty, `.` or `..` segment"
+            ))
+            .to_string()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_are_shown_and_excluded_with_either_slash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "docs/a.md", "https://ex.com/a");
+        write(dir.path(), "src/b.md", "https://ex.com/b");
+        let found = scan(dir.path(), &[r".\docs\".to_string()]).expect("scan");
+        assert_eq!(found.urls.len(), 1);
+        let shown = &found.urls[0].file;
+        assert!(shown.ends_with("/src/b.md"), "{shown}");
+        assert!(!shown.contains('\\'), "{shown}");
+        // No path under PATH starts with a drive, so this would exclude nothing.
+        assert!(scan(dir.path(), &[r"C:\docs".to_string()]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backslash_and_drive_are_ordinary_characters_in_an_exclude() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for rel in [r"d\a.md", "c:b.md", "d/a.md"] {
+            write(root, rel, "https://ex.com/a");
+        }
+        let excluded = [r"d\a.md".to_string(), "c:b.md".to_string()];
+        let kept = scan(root, &excluded).expect("scan");
+        assert_eq!(files(&kept, root), ["d/a.md"]);
     }
 
     #[cfg(unix)]

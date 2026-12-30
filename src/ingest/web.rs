@@ -2115,6 +2115,8 @@ mod tests {
 
     use tokio::net::TcpListener;
 
+    #[cfg(feature = "chrome")]
+    use super::super::browser::chrome_slots;
     use super::{WebAccess, connect};
     use crate::config::VaultConfig;
     use crate::db::open_rw_db;
@@ -2669,20 +2671,6 @@ mod tests {
                 "warning must explain chrome feature requirement, got: {combined}"
             );
         }
-    }
-
-    /// One permit per Chrome a test launches: at most two browsers run at once, so they do not
-    /// starve timing-sensitive tests running in parallel (CI runners have 3 to 4 vCPUs).
-    #[cfg(feature = "chrome")]
-    static CHROME_TEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-
-    /// Wait for `browsers` Chrome slots; hold the returned permit for the whole test.
-    #[cfg(feature = "chrome")]
-    async fn chrome_slots(browsers: u32) -> tokio::sync::SemaphorePermit<'static> {
-        CHROME_TEST_SLOTS
-            .acquire_many(browsers)
-            .await
-            .expect("CHROME_TEST_SLOTS is never closed")
     }
 
     /// Fixture site whose only links to `/docs/a` and `/docs/b` are added by JavaScript after a
@@ -4009,6 +3997,8 @@ new MutationObserver(function () {{
         for (host, pinned) in [("pinned.test", true), ("unpinned.test", false)] {
             let state = FixtureState::default();
             state.set_html("/docs/", StatusCode::OK, &raw_page("pinnedtoken", &[]));
+            // See `render_js_behind_a_proxy_never_connects_directly`.
+            state.set_text("/favicon.ico", StatusCode::OK, "icon");
             let (addr, server) = spawn_fixture_server(state.clone()).await;
             let origin =
                 url::Url::parse(&format!("http://{host}:{}/docs/", addr.port())).expect("origin");
@@ -4103,6 +4093,9 @@ new MutationObserver(function () {{
         let _chrome = chrome_slots(1).await;
         let state = FixtureState::default();
         state.set_html("/docs/", StatusCode::OK, &raw_page("privatetoken", &[]));
+        // A busy Chrome can report the status of its own `/favicon.ico` request for the page.
+        // Citadel then asks the server again, which it cannot do for a name only Chrome resolves.
+        state.set_text("/favicon.ico", StatusCode::OK, "icon");
         let (addr, server) = spawn_fixture_server(state.clone()).await;
 
         let behind_proxy = proxied(&format!("http://{}", closed_address().await));

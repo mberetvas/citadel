@@ -16,7 +16,8 @@ fn env(pid: i64, token: &str, clock: &Arc<AtomicI64>, alive: bool) -> ClaimEnv {
         pid,
         token: token.to_string(),
         now: Arc::new(move || clock.load(Ordering::SeqCst)),
-        pid_alive: Arc::new(move |_| alive),
+        pid_alive: Arc::new(move |_, _| alive),
+        started_at: None,
         on_late_release: Arc::new(|_| {}),
         live: LiveGuards::default(),
     }
@@ -107,13 +108,63 @@ fn same_pid_other_token_is_taken_over() {
 #[test]
 fn real_liveness_check_sees_dead_and_live_pids() {
     let env = ClaimEnv::current();
-    assert!((env.pid_alive)(env.pid), "this process is running");
-    let mut child = std::process::Command::new("true")
-        .spawn()
-        .expect("spawn true");
-    let pid = i64::from(child.id());
-    child.wait().expect("wait true");
-    assert!(!(env.pid_alive)(pid), "exited child is not running");
+    let claimed_at = (env.now)();
+    assert!(
+        (env.pid_alive)(env.pid, claimed_at),
+        "this process is running"
+    );
+    let mut child = crate::testing::LiveProcess::start();
+    assert!(
+        (env.pid_alive)(child.pid(), claimed_at),
+        "a live child is running"
+    );
+    child.end();
+    assert!(
+        !(env.pid_alive)(child.pid(), claimed_at),
+        "exited child is not running"
+    );
+}
+
+/// Windows soon gives an old pid to a new process: it cannot have taken a claim before it started.
+#[cfg(windows)]
+#[test]
+fn a_process_that_started_after_the_claim_does_not_hold_it() {
+    use crate::windows::Process;
+    let started = |started_at| holds_claim(Process::Running { started_at }, T0);
+    assert!(
+        started(T0 - 5) && started(T0 + 120),
+        "two minutes for a corrected clock"
+    );
+    assert!(!started(T0 + 121));
+    assert!(!holds_claim(Process::Gone, T0));
+    assert!(
+        holds_claim(Process::Unknown, T0),
+        "the 6-hour limit ends it"
+    );
+}
+
+/// The clock was set back after the holder started: its claim must still count as its own.
+#[cfg(windows)]
+#[test]
+fn a_claim_is_never_dated_before_its_holder_started() {
+    use crate::windows::Process;
+    let (_dir, conn, id) = vault_with_source();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let started_at = T0 + 3_600;
+    let mut holder = env(100, "a", &clock, false);
+    holder.started_at = Some(started_at);
+    let mut second = env(200, "b", &clock, true);
+    second.pid_alive =
+        Arc::new(move |_, claimed_at| holds_claim(Process::Running { started_at }, claimed_at));
+
+    assert!(try_acquire(&conn, id, &holder).expect("claim"));
+    assert!(!try_acquire(&conn, id, &second).expect("refused"));
+
+    release(&conn, id, &holder).expect("release");
+    let crashed = env(300, "c", &clock, true);
+    assert!(try_acquire(&conn, id, &crashed).expect("claim"));
+    assert!(try_acquire(&conn, id, &holder).expect("takeover"));
+    assert!(!try_acquire(&conn, id, &second).expect("refused after a takeover"));
 }
 
 #[test]

@@ -512,6 +512,21 @@ fn an_odd_output_path_never_reaches_the_file_behind_it() {
     assert!(!vault.dir.path().join("new.md").exists());
 }
 
+#[test]
+fn a_hard_link_to_the_database_is_never_overwritten() {
+    let vault = two_sources();
+    let linked = vault.dir.path().join("hard.db");
+    std::fs::hard_link(vault.config().db_path(), &linked).expect("link");
+    let before = db_hash(&vault);
+    let target = linked.to_string_lossy().into_owned();
+    let err = fails(
+        &vault,
+        &["pack", "build", "merge", "--output", &target, "--force"],
+    );
+    assert!(err.contains("is the vault database"), "{err}");
+    assert_eq!(db_hash(&vault), before);
+}
+
 #[cfg(unix)]
 #[test]
 fn the_database_is_never_overwritten_wherever_it_lives() {
@@ -1147,4 +1162,24 @@ fn a_manifest_term_with_nothing_to_search_stops_refresh_only() {
     );
     let (report, _) = vault.run(&["pack", "check", &file]);
     assert!(report.contains("3 current"), "{report}");
+}
+
+/// `same_file` guards the vault database, so an error must not read as "another file".
+#[cfg(windows)]
+#[test]
+fn a_file_nobody_else_may_open_is_still_the_same_file() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("vault.db");
+    std::fs::write(&file, "x").expect("write");
+    let _held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .expect("open for ourselves only");
+    assert!(super::same_file(
+        &file,
+        &dir.path().join(".").join("vault.db")
+    ));
 }

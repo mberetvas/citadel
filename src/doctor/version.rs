@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::config::VaultConfig;
 use crate::daemon::info::{DaemonInfo, file_mtime_secs, read_daemon_info};
-use crate::daemon::supervision::RESTART_HINT;
+use crate::daemon::supervision::restart_hint;
 use crate::daemon::{DaemonStatus, daemon_status};
 use crate::doctor::report::{Check, Section};
 use crate::doctor::running::ServeProbe;
@@ -13,6 +13,7 @@ use crate::error::Result;
 use crate::update::check::{
     fetch_release, is_newer_version, normalize_version_str, read_cache_entry, release_http_client,
 };
+use crate::update::upgrade_hint;
 
 const LIVE_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -72,7 +73,7 @@ pub fn cli_version_check(current: &str, latest: &LatestRelease) -> Check {
     };
     let detail = format!("citadel {current}, latest: {version}{source}");
     if is_newer_version(current, version) {
-        Check::warn(Section::Version, name, detail).with_hint("citadel update")
+        Check::warn(Section::Version, name, detail).with_hint(&upgrade_hint(version))
     } else {
         Check::ok(Section::Version, name, detail)
     }
@@ -106,11 +107,13 @@ pub fn gather_daemon_facts(config: &VaultConfig) -> Result<DaemonFacts> {
 
 /// Compare the running daemon with this CLI; `None` unless a daemon is running.
 pub fn daemon_version_check(current: &str, facts: &DaemonFacts) -> Option<Check> {
-    if !matches!(facts.status, DaemonStatus::Running(_)) {
+    let DaemonStatus::Running(pid) = facts.status else {
         return None;
-    }
+    };
     let name = "daemon version";
-    let warn = |detail: String| Check::warn(Section::Version, name, detail).with_hint(RESTART_HINT);
+    let warn = |detail: String| {
+        Check::warn(Section::Version, name, detail).with_hint(&restart_hint(Some(pid)))
+    };
     let Some(info) = &facts.info else {
         return Some(warn(
             "daemon started by an older citadel (version unknown)".to_string(),
@@ -193,7 +196,7 @@ mod tests {
     fn cli_behind_is_warn_with_update_hint() {
         let check = cli_version_check("0.3.0", &LatestRelease::Live("0.4.0".into()));
         assert_eq!(check.status, CheckStatus::Warn);
-        assert_eq!(check.hint.as_deref(), Some("citadel update"));
+        assert_eq!(check.hint, Some(upgrade_hint("0.4.0")));
     }
 
     #[test]
@@ -252,10 +255,12 @@ mod tests {
             daemon_version_check("0.3.0", &facts(Some(info("0.2.0", Some(100))), Some(100)))
                 .expect("a version row");
         assert_eq!(check.status, CheckStatus::Warn);
-        assert_eq!(
-            check.hint.as_deref(),
-            Some("citadel daemon stop && citadel daemon start")
-        );
+        let expected = if cfg!(windows) {
+            "taskkill /PID 5 /T /F, then citadel daemon start"
+        } else {
+            "citadel daemon stop && citadel daemon start"
+        };
+        assert_eq!(check.hint.as_deref(), Some(expected));
     }
 
     #[test]
@@ -284,12 +289,7 @@ mod tests {
             let check = daemon_version_check("0.3.0", &facts(info, now)).expect("a version row");
             assert_eq!(check.status, CheckStatus::Warn);
             // `citadel daemon stop && start` go through the daemon's service when it has one.
-            assert_eq!(
-                check.hint.as_deref(),
-                Some(RESTART_HINT),
-                "{}",
-                check.detail
-            );
+            assert_eq!(check.hint, Some(restart_hint(Some(5))), "{}", check.detail);
         }
     }
 

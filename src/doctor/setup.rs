@@ -3,13 +3,13 @@
 //! Read-only: nothing here creates or modifies a file.
 
 use std::ffi::OsStr;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::report::{Check, Section};
 use super::running::ServeProbe;
+use crate::programs::candidates;
 use crate::setup::agents::{AgentKind, SetupScope, agent_mcp_config, agent_skill_path};
 use crate::setup::merge::{json_citadel_entry, toml_citadel_entry};
 use crate::skill::ROUTER_SKILL_MD;
@@ -210,14 +210,34 @@ pub enum StdioResolution {
     Relative,
 }
 
-const CITADEL_FILE_NAME: &str = "citadel";
+/// Whether `found` is named as Citadel's own program on this system.
+fn is_named_citadel(found: &Path) -> bool {
+    found.file_name().is_some_and(|name| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case("citadel.exe")
+        } else {
+            name == "citadel"
+        }
+    })
+}
+
+/// Whether `path` names a server or a device rather than a drive; never so off Windows.
+fn is_off_this_computer(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
+}
 
 /// Resolve `command` (absolute, or a bare name searched on the absolute
-/// directories of `path_env`) and compare it with `current_exe`.
+/// directories of `path_env`) as the system would start it, and compare it with
+/// `current_exe`.
 ///
-/// Doctor only runs `--version` on a binary named exactly `citadel`, reached
-/// as the bare name `citadel` or an absolute path; it never runs any other
-/// program named in an agent config.
+/// Doctor only runs `--version` on a file named `citadel` (`citadel.exe` on
+/// Windows), reached by a bare name or an absolute path; it never runs any
+/// other program named in an agent config, and never looks for one on a server
+/// or a device.
 pub fn resolve_stdio_command(
     command: &str,
     path_env: Option<&OsStr>,
@@ -225,29 +245,38 @@ pub fn resolve_stdio_command(
 ) -> StdioResolution {
     let as_written = Path::new(command);
     let absolute = as_written.is_absolute();
-    if !absolute && command.contains(['/', std::path::MAIN_SEPARATOR]) {
+    // A drive without a root (`C:x`) is relative to that drive's current folder.
+    let has_path = command.contains(['/', std::path::MAIN_SEPARATOR])
+        || matches!(as_written.components().next(), Some(Component::Prefix(_)));
+    if !absolute && has_path {
         return StdioResolution::Relative;
     }
+    // Before any file access: looking up a file on a server signs the user in to it.
+    if absolute && is_off_this_computer(as_written) {
+        return StdioResolution::NotChecked {
+            path: as_written.to_path_buf(),
+        };
+    }
     let found = if absolute {
-        Some(as_written.to_path_buf())
+        candidates(as_written).into_iter().find(|p| p.exists())
     } else {
         path_env.and_then(|paths| {
             std::env::split_paths(paths)
                 .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join(command))
+                .flat_map(|dir| candidates(&dir.join(command)))
                 .find(|candidate| candidate.is_file())
         })
     };
-    let Some(resolved) = found.and_then(|p| std::fs::canonicalize(p).ok()) else {
+    let Some(found) = found else {
+        return StdioResolution::NotFound;
+    };
+    let Ok(resolved) = std::fs::canonicalize(&found) else {
         return StdioResolution::NotFound;
     };
     if crate::fsutil::same_path(&resolved, current_exe) {
         return StdioResolution::SameAsDoctor;
     }
-    let named_citadel = as_written
-        .file_name()
-        .is_some_and(|name| name == CITADEL_FILE_NAME);
-    if !named_citadel {
+    if !is_named_citadel(&found) {
         return StdioResolution::NotChecked { path: resolved };
     }
     let version = binary_version(&resolved);
@@ -259,40 +288,17 @@ pub fn resolve_stdio_command(
 
 /// Run `<path> --version` with a hard timeout and parse `citadel X.Y.Z`.
 fn binary_version(path: &Path) -> Option<String> {
-    let mut child = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // Read stdout on its own thread: a child that exits but leaves a grandchild
-    // holding the pipe open must not block doctor past the timeout.
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut out = String::new();
-        let _ = tx.send(stdout.read_to_string(&mut out).ok().map(|_| out));
-    });
-    let deadline = Instant::now() + VERSION_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) | Err(_) => return None,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-    let out = rx
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()??;
-    out.trim()
+    let mut command = Command::new(path);
+    command.arg("--version").stdin(Stdio::null());
+    super::output_within(&mut command, VERSION_TIMEOUT)?
+        .trim()
         .strip_prefix("citadel ")
         .map(|v| v.trim().to_string())
+}
+
+/// A resolved path for a row: without the `\\?\` prefix where Windows can do without it.
+fn shown_path(path: &Path) -> std::path::Display<'_> {
+    dunce::simplified(path).display()
 }
 
 /// The value clap accepts for `v` on the command line (e.g. `claude`, `global`).
@@ -404,11 +410,12 @@ pub fn setup_checks(
                 }) => Check::warn(
                     Section::Setup,
                     "mcp",
-                    format!("{base} — could not read its version: {})", path.display()),
+                    format!("{base} — could not read its version: {})", shown_path(path)),
                 )
                 .with_hint(&format!(
-                    "run {} --version; if it fails, reinstall citadel (citadel update)",
-                    path.display()
+                    "run {} --version; if it fails, reinstall citadel ({})",
+                    shown_path(path),
+                    crate::update::upgrade_hint(current)
                 )),
                 Some(StdioResolution::Citadel {
                     path,
@@ -417,13 +424,17 @@ pub fn setup_checks(
                     != crate::update::check::normalize_version_str(current) =>
                 {
                     Check::warn(
-                    Section::Setup,
-                    "mcp",
-                    format!("{base} — {} is {found}, doctor is {current})", path.display()),
-                )
-                .with_hint(
-                    "update the citadel on PATH (citadel update) so the agent runs the same version",
-                )
+                        Section::Setup,
+                        "mcp",
+                        format!(
+                            "{base} — {} is {found}, doctor is {current})",
+                            shown_path(path)
+                        ),
+                    )
+                    .with_hint(&format!(
+                        "update the citadel on PATH ({}) so the agent runs the same version",
+                        crate::update::upgrade_hint(current)
+                    ))
                 }
                 Some(StdioResolution::NotChecked { .. }) => Check::info(
                     Section::Setup,
@@ -465,11 +476,13 @@ pub fn local_scope_note(cwd: &Path) -> Check {
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::doctor::report::CheckStatus;
     use crate::skill::ROUTER_SKILL_MD;
+    use crate::testing::link_dir;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
 
@@ -510,7 +523,7 @@ mod tests {
         std::fs::create_dir_all(&canonical).unwrap();
         std::fs::write(canonical.join("SKILL.md"), ROUTER_SKILL_MD).unwrap();
         let link = dir.path().join("link");
-        symlink(&canonical, &link).unwrap();
+        link_dir(&canonical, &link);
         assert_eq!(
             inspect_skill(&link),
             SkillState::Present {
@@ -547,7 +560,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let link = dir.path().join("link");
         let gone = dir.path().join("gone");
-        symlink(&gone, &link).unwrap();
+        link_dir(&gone, &link);
         assert_eq!(
             inspect_skill(&link),
             SkillState::Dangling {
@@ -632,6 +645,7 @@ mod tests {
         assert!(read_mcp_entry(&file, true).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn stdio_command_symlinked_to_current_exe_is_same() {
         let dir = tempdir().unwrap();
@@ -661,6 +675,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn stdio_other_binary_reports_its_version() {
         let dir = tempdir().unwrap();
@@ -679,12 +694,14 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn exec_script(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_citadel_commands_are_never_run() {
         let dir = tempdir().unwrap();
@@ -725,6 +742,7 @@ mod tests {
         assert!(!marker.exists(), "doctor ran a program it must not run");
     }
 
+    #[cfg(unix)]
     #[test]
     fn citadel_with_unreadable_version_is_none() {
         let dir = tempdir().unwrap();
@@ -743,6 +761,35 @@ mod tests {
                 },
                 "{body}"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_resolved_path_is_shown_without_the_verbatim_prefix() {
+        let dir = tempdir().unwrap();
+        let l = loc(AgentKind::Claude, SetupScope::Local, dir.path());
+        let entry = Ok(Some(McpEntry::Stdio {
+            command: "citadel".into(),
+            args: Vec::new(),
+        }));
+        for version in [None, Some("0.0.1".to_string())] {
+            let stdio = StdioResolution::Citadel {
+                path: PathBuf::from(r"\\?\C:\bin\citadel.exe"),
+                version,
+            };
+            let rows = setup_checks(
+                &l,
+                &SkillState::Missing,
+                &entry,
+                Some(&stdio),
+                None,
+                "1.0.0",
+            );
+            let mcp = row(&rows, "mcp");
+            let text = format!("{} {}", mcp.detail, mcp.hint.as_deref().unwrap());
+            assert!(text.contains(r"C:\bin\citadel.exe"), "{text}");
+            assert!(!text.contains(r"\\?\"), "{text}");
         }
     }
 
@@ -986,6 +1033,36 @@ mod tests {
         assert_eq!(mcp.status, CheckStatus::Warn);
         assert!(mcp.detail.contains("not answering"));
         assert!(mcp.hint.is_some());
+    }
+
+    #[test]
+    fn hints_name_an_upgrade_that_works_on_this_platform() {
+        let l = loc(AgentKind::Claude, SetupScope::Global, Path::new("/h"));
+        let entry = Ok(Some(McpEntry::Stdio {
+            command: "/usr/bin/citadel".to_string(),
+            args: vec!["mcp".to_string()],
+        }));
+        for version in [None, Some("0.9.0".to_string())] {
+            let stdio = StdioResolution::Citadel {
+                path: PathBuf::from("/usr/bin/citadel"),
+                version,
+            };
+            let rows = setup_checks(&l, &present(), &entry, Some(&stdio), None, "1.0.0");
+            let hint = row(&rows, "mcp").hint.clone().expect("a hint");
+            if cfg!(windows) {
+                assert!(
+                    hint.contains("Close the agents that use Citadel and stop any running citadel"),
+                    "{hint}"
+                );
+                assert!(
+                    hint.contains("cargo install") && hint.contains("--tag v1.0.0"),
+                    "{hint}"
+                );
+                assert!(!hint.contains("citadel update"), "{hint}");
+            } else if cfg!(not(target_env = "musl")) {
+                assert!(hint.contains("(citadel update)"), "{hint}");
+            }
+        }
     }
 
     #[test]

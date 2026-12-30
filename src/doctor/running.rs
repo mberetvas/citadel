@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::report::{Check, Section};
 use crate::daemon::DaemonStatus;
-use crate::daemon::supervision::{RESTART_HINT, ServiceState};
+use crate::daemon::supervision::{ServiceState, kill_command, restart_hint};
 
 /// Map the daemon pid-file status to a check row.
 pub fn daemon_running_check(status: DaemonStatus, pid_path: &Path) -> Check {
@@ -41,7 +41,11 @@ pub fn service_checks(
         ServiceState::Unsupported => vec![Check::info(
             Section::Running,
             NAME,
-            "not supported on this platform",
+            if cfg!(windows) {
+                "background service not supported on Windows yet"
+            } else {
+                "not supported on this platform"
+            },
         )],
         ServiceState::NotInstalled => {
             vec![
@@ -76,11 +80,11 @@ pub fn service_checks(
                 let hint = if this_vault && daemon_running {
                     // A detached daemon (e.g. one an older citadel spawned beside the
                     // service) holds the lock, so `start` alone would refuse.
-                    RESTART_HINT
+                    restart_hint(None)
                 } else if this_vault {
-                    "citadel daemon start"
+                    "citadel daemon start".to_string()
                 } else {
-                    "citadel daemon install"
+                    "citadel daemon install".to_string()
                 };
                 checks.push(
                     Check::info(
@@ -91,7 +95,7 @@ pub fn service_checks(
                             file.path.display()
                         ),
                     )
-                    .with_hint(hint),
+                    .with_hint(&hint),
                 );
             }
             if let Some(reason) = &file.unreadable {
@@ -170,30 +174,99 @@ fn parse_ps_line(line: &str) -> Option<CitadelProcess> {
     if Path::new(argv0).file_name()? != "citadel" {
         return None;
     }
-    let args: Vec<&str> = tokens.collect();
-    let kind = if args.windows(2).any(|w| w == ["daemon", "start"]) {
-        ProcessKind::Daemon
-    } else if args.contains(&"serve") {
-        ProcessKind::Serve
-    } else {
-        return None;
-    };
+    let kind = process_kind(&tokens.collect::<Vec<_>>())?;
     Some(CitadelProcess { pid, kind })
 }
 
-/// Run `ps` and parse it; any failure yields an empty list.
-pub fn gather_processes() -> Vec<CitadelProcess> {
-    std::process::Command::new("ps")
+/// What the arguments of a citadel process make it, if it is one that runs Syncs.
+fn process_kind(args: &[&str]) -> Option<ProcessKind> {
+    if args.windows(2).any(|w| w == ["daemon", "start"]) {
+        Some(ProcessKind::Daemon)
+    } else if args.contains(&"serve") {
+        Some(ProcessKind::Serve)
+    } else {
+        None
+    }
+}
+
+/// Parse the JSON list of `citadel.exe` processes that PowerShell prints; `None` if `text`
+/// is something else.
+#[cfg(any(windows, test))]
+fn parse_process_json(text: &str) -> Option<Vec<CitadelProcess>> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Row {
+        process_id: u32,
+        /// `None` for a process of another account.
+        command_line: Option<String>,
+    }
+
+    let rows: Vec<Row> = serde_json::from_str(text.trim_start_matches('\u{feff}').trim()).ok()?;
+    let process = |row: Row| {
+        let line = row.command_line?;
+        // The program may be quoted, with spaces in its path.
+        let args = match line.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"')?.1,
+            None => line.split_once(char::is_whitespace)?.1,
+        };
+        let kind = process_kind(&args.split_whitespace().collect::<Vec<_>>())?;
+        Some(CitadelProcess {
+            pid: row.process_id,
+            kind,
+        })
+    };
+    Some(rows.into_iter().filter_map(process).collect())
+}
+
+/// The running daemon and serve processes. `None`: the system gave no list.
+#[cfg(not(windows))]
+pub fn gather_processes() -> Option<Vec<CitadelProcess>> {
+    let out = std::process::Command::new("ps")
         .args(["-axo", "pid=,command="])
         .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| parse_ps_output(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or_default()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse_ps_output(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The running daemon and serve processes. `None`: the system gave no list.
+#[cfg(windows)]
+pub fn gather_processes() -> Option<Vec<CitadelProcess>> {
+    query_processes("Win32_Process")
+}
+
+/// Ask PowerShell for the `citadel.exe` entries of the CIM class `class`.
+#[cfg(windows)]
+fn query_processes(class: &str) -> Option<Vec<CitadelProcess>> {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+    let script = format!(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; \
+         ConvertTo-Json -Compress -InputObject @(Get-CimInstance {class} \
+         -Filter 'Name=''citadel.exe''' | Select-Object ProcessId,CommandLine)"
+    );
+    // By full path: a `powershell.exe` elsewhere must not stand in for the system's.
+    let powershell = Path::new(&std::env::var_os("SystemRoot")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = std::process::Command::new(powershell);
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(std::process::Stdio::null())
+        // PowerShell 7 puts its own module folders first in it, which Windows PowerShell
+        // cannot load; without it, Windows PowerShell builds its own.
+        .env_remove("PSModulePath");
+    parse_process_json(&super::output_within(&mut command, LIMIT)?)
 }
 
 /// Summarize running citadel processes.
-pub fn process_check(procs: &[CitadelProcess]) -> Check {
+pub fn process_check(procs: Option<&[CitadelProcess]>) -> Check {
+    let Some(procs) = procs else {
+        return Check::info(
+            Section::Running,
+            "processes",
+            "could not list citadel processes",
+        );
+    };
     let count = |kind| procs.iter().filter(|p| p.kind == kind).count();
     let (daemons, serves) = (count(ProcessKind::Daemon), count(ProcessKind::Serve));
     let plural = |n: usize| if n == 1 { "" } else { "es" };
@@ -215,7 +288,15 @@ pub fn process_check(procs: &[CitadelProcess]) -> Check {
             "processes",
             format!("{summary}; if they share a vault, both run scheduled Syncs"),
         )
-        .with_hint("stop one of them (citadel daemon stop, or stop the serve process)")
+        .with_hint(&{
+            let stop = if cfg!(windows) {
+                let daemon = procs.iter().find(|p| p.kind == ProcessKind::Daemon);
+                kill_command(daemon.map(|p| p.pid))
+            } else {
+                "citadel daemon stop".to_string()
+            };
+            format!("stop one of them ({stop}, or stop the serve process)")
+        })
     } else {
         Check::ok(Section::Running, "processes", summary)
     }
@@ -328,7 +409,12 @@ mod tests {
         );
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].status, CheckStatus::Info);
-        assert_eq!(checks[0].detail, "not supported on this platform");
+        let expected = if cfg!(windows) {
+            "background service not supported on Windows yet"
+        } else {
+            "not supported on this platform"
+        };
+        assert_eq!(checks[0].detail, expected);
     }
 
     #[test]
@@ -378,7 +464,7 @@ mod tests {
             Path::new("/bin/c"),
             true,
         );
-        assert_eq!(checks[0].hint.as_deref(), Some(RESTART_HINT), "{checks:?}");
+        assert_eq!(checks[0].hint, Some(restart_hint(None)), "{checks:?}");
     }
 
     #[test]
@@ -505,8 +591,45 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_process_list_is_not_zero_processes() {
+        let c = process_check(None);
+        assert_eq!(c.status, CheckStatus::Info);
+        assert_eq!(c.detail, "could not list citadel processes");
+    }
+
+    #[test]
+    fn the_windows_list_finds_daemon_and_serve_only() {
+        let json = r#"[{"ProcessId":7,"CommandLine":"\"C:\\Users\\Zoë Müller\\citadel.exe\" daemon start --foreground"},
+        {"ProcessId":8,"CommandLine":"citadel serve"},{"ProcessId":9,"CommandLine":"citadel mcp"},
+        {"ProcessId":10,"CommandLine":null}]"#;
+        let found: Vec<_> = parse_process_json(&format!("\u{feff}{json}"))
+            .expect("json")
+            .iter()
+            .map(|process| (process.pid, process.kind))
+            .collect();
+        assert_eq!(found, [(7, ProcessKind::Daemon), (8, ProcessKind::Serve)]);
+        assert_eq!(parse_process_json("[]"), Some(Vec::new()));
+        assert_eq!(parse_process_json("Access denied"), None);
+    }
+
+    // An empty list from a query that failed would read as "nothing runs".
+    #[cfg(windows)]
+    #[test]
+    fn a_failing_process_query_is_no_list() {
+        assert_eq!(query_processes("Citadel_NoSuchClass"), None);
+        // A busy machine can take longer than one query waits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while query_processes("Win32_Process").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the real query never worked"
+            );
+        }
+    }
+
+    #[test]
     fn two_daemons_warn_may_differ() {
-        let c = process_check(&procs(2, 0));
+        let c = process_check(Some(&procs(2, 0)));
         assert_eq!(c.status, CheckStatus::Warn);
         assert!(c.detail.contains("2 daemon processes, 0 serve processes"));
         assert!(c.detail.contains("may be different data dirs"));
@@ -515,21 +638,23 @@ mod tests {
 
     #[test]
     fn daemon_and_serve_warn_both_sync() {
-        let c = process_check(&procs(1, 1));
+        let c = process_check(Some(&procs(1, 1)));
         assert_eq!(c.status, CheckStatus::Warn);
         assert!(
             c.detail
                 .contains("if they share a vault, both run scheduled Syncs")
         );
-        assert_eq!(
-            c.hint.as_deref(),
-            Some("stop one of them (citadel daemon stop, or stop the serve process)")
-        );
+        let expected = if cfg!(windows) {
+            "stop one of them (taskkill /PID 100 /T /F, or stop the serve process)"
+        } else {
+            "stop one of them (citadel daemon stop, or stop the serve process)"
+        };
+        assert_eq!(c.hint.as_deref(), Some(expected));
     }
 
     #[test]
     fn one_daemon_is_ok() {
-        let c = process_check(&procs(1, 0));
+        let c = process_check(Some(&procs(1, 0)));
         assert_eq!(c.status, CheckStatus::Ok);
         assert_eq!(c.detail, "1 daemon process, 0 serve processes");
     }

@@ -2,8 +2,8 @@
 //! stop and restart the daemon so a replaced binary takes over.
 //!
 //! Two ports keep the rules testable: [`ServiceManager`] (launchd, systemd, or none) and
-//! [`DaemonProcess`] (signal and spawn a process). The daemon lock itself is always read
-//! through the real `daemon.pid`.
+//! [`DaemonProcess`] (signal and spawn a process). The daemon lock is never faked: it is the
+//! real one, on `daemon.pid` or, on Windows, on `daemon.lock`.
 
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
@@ -15,8 +15,23 @@ use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 
 /// Restart command for the daemon. Right whether or not a service supervises it, because
-/// `citadel daemon stop` and `start` go through this module.
-pub const RESTART_HINT: &str = "citadel daemon stop && citadel daemon start";
+/// `citadel daemon stop` and `start` go through this module. Windows has no `daemon stop`
+/// yet, so there it ends the process `pid`; an unknown pid (`None` or 0) reads `<pid>`.
+pub fn restart_hint(pid: Option<u32>) -> String {
+    if cfg!(windows) {
+        format!("{}, then citadel daemon start", kill_command(pid))
+    } else {
+        "citadel daemon stop && citadel daemon start".to_string()
+    }
+}
+
+/// The Windows command that ends the daemon `pid` and, with `/T`, a browser a crawl started.
+pub(crate) fn kill_command(pid: Option<u32>) -> String {
+    let pid = pid
+        .filter(|&pid| pid != 0)
+        .map_or_else(|| "<pid>".to_string(), |pid| pid.to_string());
+    format!("taskkill /PID {pid} /T /F")
+}
 
 /// How long a stop waits for the daemon to release its lock.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -304,9 +319,18 @@ impl Supervision {
                 return Ok(Stopped::NotRunning);
             }
             DaemonStatus::Running(0) => {
-                return Err(VaultError::Other(
-                    "daemon lock is held, but daemon.pid does not contain a valid PID".into(),
-                ));
+                let way_out = if cfg!(windows) {
+                    format!(
+                        "; end the daemon with: {} (Task Manager shows the pid of citadel.exe \
+                         on its Details tab)",
+                        kill_command(None)
+                    )
+                } else {
+                    String::new()
+                };
+                return Err(VaultError::Other(format!(
+                    "daemon lock is held, but daemon.pid does not contain a valid PID{way_out}"
+                )));
             }
             DaemonStatus::Running(pid) => pid,
         };
@@ -461,7 +485,8 @@ impl DaemonProcess for OsProcess {
     #[cfg(not(unix))]
     fn terminate(&self, pid: u32) -> Result<()> {
         Err(VaultError::Other(format!(
-            "stopping daemon pid {pid} via signal is not supported on this platform"
+            "stopping the daemon (pid {pid}) is not supported on Windows yet; end it with: {}",
+            kill_command(Some(pid))
         )))
     }
 
@@ -489,12 +514,11 @@ impl DaemonProcess for OsProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
-    use std::io::Write;
+    use crate::daemon::PidLock;
     use std::sync::{Arc, Mutex, MutexGuard};
     use tempfile::{TempDir, tempdir};
 
-    /// A daemon process of the fake: holds the real `daemon.pid` lock under a fake pid.
+    /// A daemon process of the fake: holds the real daemon lock under a fake pid.
     struct FakeDaemon {
         pid: u32,
         binary: u32,
@@ -503,7 +527,7 @@ mod tests {
         finishing_sync: bool,
         /// Got `SIGTERM` while finishing a Sync: it exits once the Sync is done.
         sigterm_pending: bool,
-        _lock: File,
+        _lock: PidLock,
     }
 
     struct FakeService {
@@ -550,26 +574,19 @@ mod tests {
         fn launch(&mut self, by_service: bool) -> u32 {
             let pid = self.next_pid;
             self.next_pid += 1;
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&self.pid_path)
-                .expect("open daemon.pid");
-            if file.try_lock().is_err() {
-                // A real daemon would exit on `AlreadyRunning`.
-                return pid;
-            }
-            file.set_len(0).expect("truncate");
-            writeln!(file, "{pid}").expect("write pid");
+            let lock = match PidLock::acquire_as(&self.pid_path, pid) {
+                Ok(lock) => lock,
+                // Another daemon runs: a real one would exit.
+                Err(VaultError::AlreadyRunning(_)) => return pid,
+                Err(err) => panic!("the fake daemon could not take the lock: {err}"),
+            };
             self.daemon = Some(FakeDaemon {
                 pid,
                 binary: self.binary,
                 by_service,
                 finishing_sync: false,
                 sigterm_pending: false,
-                _lock: file,
+                _lock: lock,
             });
             pid
         }
@@ -578,9 +595,8 @@ mod tests {
         /// at once (`relaunch_delay` zero) it is relaunched here. launchd refuses a replaced
         /// binary.
         fn exit(&mut self) -> bool {
-            if self.daemon.take().is_some() {
-                let _ = fs::remove_file(&self.pid_path);
-            }
+            // Dropping its lock removes daemon.pid.
+            self.daemon = None;
             if !self.relaunches() {
                 return false;
             }
@@ -847,17 +863,11 @@ mod tests {
             "a stopped (unloaded) service still owns this vault's daemon"
         );
 
-        #[cfg(unix)]
-        {
-            let rig = Rig::new();
-            let link = rig.config.data_dir.with_file_name("vault-link");
-            std::os::unix::fs::symlink(&rig.config.data_dir, &link).expect("symlink");
-            let rig = rig.with_service_for(link);
-            assert!(
-                rig.supervision().supervised(),
-                "same vault through a symlink"
-            );
-        }
+        let rig = Rig::new();
+        let link = rig.config.data_dir.with_file_name("vault-link");
+        crate::testing::link_dir(&rig.config.data_dir, &link);
+        let rig = rig.with_service_for(link);
+        assert!(rig.supervision().supervised(), "same vault through a link");
     }
 
     #[test]
@@ -1099,7 +1109,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(150));
             fs::write(pid_path, format!("{pid}\n")).expect("write pid");
         });
-        let stopped = rig.supervision().stop(&mut |_| Wait::Continue);
+        let mut supervision = rig.supervision();
+        // The writer must land within it, on a busy computer too.
+        supervision.stop_timeout = Duration::from_secs(5);
+        let stopped = supervision.stop(&mut |_| Wait::Continue);
         writer.join().expect("writer");
         assert_eq!(stopped.expect("stop"), Stopped::Stopped(pid));
     }
@@ -1264,7 +1277,7 @@ mod tests {
         // Real processes: launchd (`KeepAlive`) relaunches the job as soon as it exits, so
         // the lock is held again, by another pid, before the first poll.
         let rig = Rig::new();
-        let _lock = super::super::PidLock::acquire(&rig.config.pid_path()).expect("lock");
+        let _lock = PidLock::acquire(&rig.config.pid_path()).expect("lock");
         let mut child = Command::new("sleep")
             .arg("60")
             .spawn()
@@ -1307,6 +1320,58 @@ mod tests {
         assert!(
             matches!(err, VaultError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
             "{err}"
+        );
+    }
+
+    // Nothing is run for the pid, so a made-up one is safe.
+    #[cfg(windows)]
+    #[test]
+    fn terminate_says_how_to_end_the_daemon_on_windows() {
+        let process = OsProcess {
+            config: VaultConfig::new("unused"),
+            exe: PathBuf::from("unused"),
+        };
+        let err = process.terminate(4242).expect_err("not supported yet");
+        assert_eq!(
+            err.to_string(),
+            "stopping the daemon (pid 4242) is not supported on Windows yet; end it with: \
+             taskkill /PID 4242 /T /F"
+        );
+    }
+
+    #[test]
+    fn kill_command_without_a_known_pid_leaves_it_to_the_user() {
+        for unknown in [None, Some(0)] {
+            assert_eq!(kill_command(unknown), "taskkill /PID <pid> /T /F");
+        }
+        assert_eq!(kill_command(Some(7)), "taskkill /PID 7 /T /F");
+    }
+
+    #[test]
+    fn stop_without_a_readable_pid_says_how_to_end_the_daemon_on_windows_only() {
+        let rig = Rig::new();
+        let pid_path = rig.config.pid_path();
+        let lock_path = if cfg!(windows) {
+            pid_path.with_extension("lock")
+        } else {
+            pid_path
+        };
+        let lock = fs::File::create(lock_path).expect("lock file");
+        lock.try_lock().expect("lock");
+
+        let err = rig
+            .supervision()
+            .stop(&mut |_| Wait::Continue)
+            .expect_err("no pid to stop");
+        let way_out = if cfg!(windows) {
+            "; end the daemon with: taskkill /PID <pid> /T /F (Task Manager shows the pid of \
+             citadel.exe on its Details tab)"
+        } else {
+            ""
+        };
+        assert_eq!(
+            err.to_string(),
+            format!("daemon lock is held, but daemon.pid does not contain a valid PID{way_out}")
         );
     }
 }

@@ -39,9 +39,12 @@ jobs:
           DOCS_ONLY: '^(Docs/(AtomicTasks|NewFeatures|adr|assets|superpowers)/|Docs/(PRD|VERIFICATION|resource-usage)\.md$|CONTEXT\.md$|REVIEW\.md$|AGENTS\.md$|CLAUDE\.md$)'
         run: |
           code=true
-          if [ "$EVENT" = pull_request ] \
-            && ! git diff --name-only HEAD^1 HEAD | grep -qvE "$DOCS_ONLY"; then
-            code=false
+          if [ "$EVENT" = pull_request ]; then
+            # A plain assignment, so that a failing git diff ends the step.
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            if [ -n "$changed" ] && ! grep -qvE "$DOCS_ONLY" <<< "$changed"; then
+              code=false
+            fi
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
@@ -99,6 +102,40 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked --no-default-features
 
+  lint-windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --locked --no-default-features -- -D warnings
+
+  test-windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Default features include chrome; the render_js tests use the runner's preinstalled Chrome.
+      - run: cargo test --locked
+
   # One macOS job: macOS runners queue longest, so it does only what Linux cannot cover, the
   # target_os = "macos" code (launchd, update) under clippy and the default-feature tests.
   # `ci-ok` does not wait for it: check its result on main before tagging a release.
@@ -124,7 +161,7 @@ jobs:
   # job always runs and fails itself when a job it needs failed or was cancelled. Skipped jobs
   # (a prose-only PR) pass.
   ci-ok:
-    needs: [changes, lint, test, test-lite]
+    needs: [changes, lint, test, test-lite, lint-windows, test-windows]
     if: always()
     runs-on: ubuntu-latest
     steps:
