@@ -3997,6 +3997,8 @@ new MutationObserver(function () {{
         for (host, pinned) in [("pinned.test", true), ("unpinned.test", false)] {
             let state = FixtureState::default();
             state.set_html("/docs/", StatusCode::OK, &raw_page("pinnedtoken", &[]));
+            // See `render_js_behind_a_proxy_never_connects_directly`.
+            state.set_text("/favicon.ico", StatusCode::OK, "icon");
             let (addr, server) = spawn_fixture_server(state.clone()).await;
             let origin =
                 url::Url::parse(&format!("http://{host}:{}/docs/", addr.port())).expect("origin");
