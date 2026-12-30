@@ -71,18 +71,34 @@ fn windows_is_linted_and_tested_before_a_merge() {
         let (_, rest) = ci
             .split_once(&format!("\n  {job}:\n"))
             .unwrap_or_else(|| panic!("ci.yml must define the job {job}"));
-        let body = rest.split("\n\n").next().unwrap_or_default();
+        // Up to the next job's key, or the comment above it.
+        let body: Vec<&str> = rest
+            .lines()
+            .take_while(|line| line.is_empty() || line.starts_with("    "))
+            .map(str::trim)
+            .collect();
+        let conditions: Vec<&str> = body
+            .iter()
+            .map(|line| line.trim_start_matches("- "))
+            .filter(|line| line.starts_with("if:"))
+            .collect();
+        assert_eq!(
+            conditions,
+            ["if: needs.changes.outputs.code == 'true'"],
+            "{job} must run whenever code changes"
+        );
+        assert!(body.contains(&"needs: changes"), "{job} must need changes");
         assert!(
-            body.contains("runs-on: windows-latest"),
+            body.contains(&"runs-on: windows-latest"),
             "{job} must run on Windows"
         );
-        assert!(!body.contains("continue-on-error"), "{job} must block");
+        assert!(
+            !body.iter().any(|line| line.contains("continue-on-error")),
+            "{job} must block"
+        );
         for command in commands {
             let step = format!("- run: {command}");
-            assert!(
-                body.lines().any(|line| line.trim() == step),
-                "{job} must run {command:?}"
-            );
+            assert!(body.contains(&step.as_str()), "{job} must run {command:?}");
         }
     }
 }

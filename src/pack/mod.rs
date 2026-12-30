@@ -353,7 +353,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 #[cfg(windows)]
 fn same_file(a: &Path, b: &Path) -> bool {
-    same_file::is_same_file(a, b).unwrap_or(false)
+    same_file::is_same_file(a, b).unwrap_or_else(|_| crate::fsutil::resolves_to_same_path(a, b))
 }
 
 /// What the target must still hold when the pack is put there.

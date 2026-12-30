@@ -156,8 +156,8 @@ fn serve(env: &Env) -> Server {
 /// process list.
 const PATIENCE: Duration = Duration::from_secs(90);
 
-/// Run `doctor` until its `processes` row satisfies `right`.
-fn wait_for_processes_row(env: &Env, vars: &[(&str, &OsStr)], right: impl Fn(&str) -> bool) {
+/// Run `doctor` until its `processes` row lists a server.
+fn wait_for_processes_row(env: &Env, vars: &[(&str, &OsStr)]) {
     let deadline = Instant::now() + PATIENCE;
     loop {
         let rows = checks(&doctor_with(env, &env.project, vars, &["--json"]));
@@ -166,7 +166,7 @@ fn wait_for_processes_row(env: &Env, vars: &[(&str, &OsStr)], right: impl Fn(&st
             .find(|r| str_of(r, "name") == "processes")
             .expect("processes row");
         let detail = str_of(row, "detail");
-        if right(detail) {
+        if lists_the_server(detail) {
             return;
         }
         assert!(
@@ -185,7 +185,7 @@ fn lists_the_server(detail: &str) -> bool {
 fn doctor_sees_a_server_that_runs() {
     let env = env();
     let _server = serve(&env);
-    wait_for_processes_row(&env, &[], lists_the_server);
+    wait_for_processes_row(&env, &[]);
 }
 
 // PowerShell 7 puts its own module folders first in `PSModulePath`, and Windows PowerShell,
@@ -204,14 +204,10 @@ fn doctor_lists_processes_whatever_module_path_it_inherits() {
     )
     .expect("write manifest");
     std::fs::write(module.join("CimCmdlets.psm1"), "throw 'broken module'").expect("write module");
-    // A module that does not load leaves an empty list behind, so only a server that is
-    // listed shows that the list is real.
+    // A module that does not load gives no list. The server runs so that an empty list
+    // cannot pass either.
     let _server = serve(&env);
-    wait_for_processes_row(
-        &env,
-        &[("PSModulePath", modules.as_os_str())],
-        lists_the_server,
-    );
+    wait_for_processes_row(&env, &[("PSModulePath", modules.as_os_str())]);
 }
 
 #[test]

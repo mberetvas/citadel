@@ -2,8 +2,8 @@
 //! stop and restart the daemon so a replaced binary takes over.
 //!
 //! Two ports keep the rules testable: [`ServiceManager`] (launchd, systemd, or none) and
-//! [`DaemonProcess`] (signal and spawn a process). The daemon lock itself is always read
-//! through the real `daemon.pid`.
+//! [`DaemonProcess`] (signal and spawn a process). The daemon lock is never faked: it is the
+//! real one, on `daemon.pid` or, on Windows, on `daemon.lock`.
 
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
@@ -550,9 +550,11 @@ mod tests {
         fn launch(&mut self, by_service: bool) -> u32 {
             let pid = self.next_pid;
             self.next_pid += 1;
-            let Ok(lock) = PidLock::acquire_as(&self.pid_path, pid) else {
-                // A real daemon would exit on `AlreadyRunning`.
-                return pid;
+            let lock = match PidLock::acquire_as(&self.pid_path, pid) {
+                Ok(lock) => lock,
+                // Another daemon runs: a real one would exit.
+                Err(VaultError::AlreadyRunning(_)) => return pid,
+                Err(err) => panic!("the fake daemon could not take the lock: {err}"),
             };
             self.daemon = Some(FakeDaemon {
                 pid,

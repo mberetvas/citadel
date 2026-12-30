@@ -2410,14 +2410,56 @@ async fn an_older_row_still_holds_the_posture_floor() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn a_very_deep_folder_still_meets_the_posture_floor() {
+async fn a_parent_of_an_older_row_still_meets_the_posture_floor() {
     let vault_dir = tempdir().expect("vault tempdir");
     let docs_dir = tempdir().expect("docs tempdir");
-    let mut deep = docs_dir.path().to_path_buf();
+    let child = docs_dir.path().join("child");
+    std::fs::create_dir(&child).expect("child dir");
+    let config = VaultConfig::new(vault_dir.path());
+    let lifecycle = SourceLifecycle::new(config.clone());
+    let mut older = folder(&child, SafetyLevel::High);
+    older.name = Some("older".into());
+    add_ok(&lifecycle, older, HUMAN).await;
+    store_as_older_version(&config, "older", &child);
+
+    assert_eq!(
+        add_err(&lifecycle, folder(docs_dir.path(), SafetyLevel::Low), AGENT).await,
+        policy_reason::POSTURE_FLOOR_VIOLATION
+    );
+}
+
+/// A folder below `top` whose path is too long for the short form.
+#[cfg(windows)]
+fn very_deep_folder(top: &std::path::Path) -> std::path::PathBuf {
+    let mut deep = top.to_path_buf();
     while deep.as_os_str().len() <= 300 {
         deep.push("a-folder-name-of-forty-characters-xxxxxx");
     }
     std::fs::create_dir_all(&deep).expect("deep dir");
+    deep
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_parent_of_a_very_deep_folder_still_meets_the_posture_floor() {
+    let vault_dir = tempdir().expect("vault tempdir");
+    let docs_dir = tempdir().expect("docs tempdir");
+    let deep = very_deep_folder(docs_dir.path());
+    let lifecycle = SourceLifecycle::new(VaultConfig::new(vault_dir.path()));
+    add_ok(&lifecycle, folder(&deep, SafetyLevel::High), HUMAN).await;
+
+    assert_eq!(
+        add_err(&lifecycle, folder(docs_dir.path(), SafetyLevel::Low), AGENT).await,
+        policy_reason::POSTURE_FLOOR_VIOLATION
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_very_deep_folder_still_meets_the_posture_floor() {
+    let vault_dir = tempdir().expect("vault tempdir");
+    let docs_dir = tempdir().expect("docs tempdir");
+    let deep = very_deep_folder(docs_dir.path());
     let lifecycle = SourceLifecycle::new(VaultConfig::new(vault_dir.path()));
     add_ok(
         &lifecycle,

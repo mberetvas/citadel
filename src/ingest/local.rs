@@ -1206,9 +1206,9 @@ mod tests {
             assert_eq!(pages(&vault), vec![]);
         }
 
-        #[cfg(unix)]
         /// `dirlink` sorts first, so the walk indexes the folder under that name and skips
         /// `real`, the name the outside text was stored under.
+        #[cfg(unix)]
         #[tokio::test]
         async fn an_escaped_page_is_purged_under_the_name_the_walk_skips() {
             let folders = Folders::new();
@@ -1229,8 +1229,8 @@ mod tests {
             assert_eq!((summary.pruned, summary.pages_stale), (1, 1));
         }
 
-        #[cfg(unix)]
         /// The URIs reported as escaped by a walk of the Source, in the order they come.
+        #[cfg(unix)]
         fn escaped_uris(folders: &Folders) -> Vec<String> {
             collect("docs", &folders.root, &[], &[], SafetyLevel::Low, false)
                 .expect("collect")
@@ -1271,8 +1271,8 @@ mod tests {
             );
         }
 
-        #[cfg(unix)]
         /// Every level doubles the names of the folders under it: 2^40 for the last one.
+        #[cfg(unix)]
         #[test]
         fn folders_with_too_many_names_do_not_hang_the_walk() {
             let folders = Folders::new();
@@ -1307,8 +1307,8 @@ mod tests {
             assert_eq!(pages(&vault), vec![]);
         }
 
-        #[cfg(unix)]
         /// `gone.md` points at another link of the root, and that one leaves it.
+        #[cfg(unix)]
         #[tokio::test]
         async fn broken_link_leaving_through_a_second_link_is_purged() {
             let folders = Folders::new();

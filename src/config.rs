@@ -81,7 +81,7 @@ impl VaultConfig {
         self.data_dir.join("vault.db")
     }
 
-    /// Path to the daemon PID lockfile (`daemon.pid`).
+    /// Path to the daemon's PID file (`daemon.pid`); on macOS and Linux also its lockfile.
     pub fn pid_path(&self) -> PathBuf {
         self.data_dir.join("daemon.pid")
     }

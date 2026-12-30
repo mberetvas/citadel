@@ -1995,24 +1995,30 @@ mod tests {
         // Steps along the chains. A place, at most one a byte: one pass of the loop in `unnamed`
         // and one link walked and shortened in `unsettled` (3). A name, found and settled once:
         // the same again, with room for the two checks (5).
+        const NAMES: usize = 500;
         let steps_stay_bounded = |text: &str, check: &dyn Fn(&str)| {
             CHAIN_STEPS.set(0);
             check(text);
-            let (steps, bound) = (CHAIN_STEPS.get(), 3 * text.len() as u64 + 5 * 500);
+            let (steps, bound) = (CHAIN_STEPS.get(), 3 * text.len() as u64 + 5 * NAMES as u64);
+            assert!(steps > 0, "no step counted");
             assert!(steps <= bound, "{steps} steps, more than {bound}");
         };
         // Each one found at its first chance.
-        let found: BTreeSet<String> = (1..=500).map(|n| format!("a{}", "/a".repeat(n))).collect();
+        let found: BTreeSet<String> = (1..=NAMES)
+            .map(|n| format!("a{}", "/a".repeat(n)))
+            .collect();
         let text = |quarters: usize| "a/".repeat(quarters * 200_000);
         let (short, long) = (text(1), text(4));
         let check = |text: &str| assert_eq!(unnamed(found.clone(), text), BTreeSet::new());
         assert_time_ratio("names found at once", 8, || check(&short), || check(&long));
         steps_stay_bounded(&long, &check);
         // None ever found: each starts inside a word, wherever it ends.
-        let lost: BTreeSet<String> = (1..=500).map(|n| format!("a{}", "/aa".repeat(n))).collect();
+        let lost: BTreeSet<String> = (1..=NAMES)
+            .map(|n| format!("a{}", "/aa".repeat(n)))
+            .collect();
         let text = |quarters: usize| "aa/".repeat(quarters * 100_000);
         let (short, long) = (text(1), text(4));
-        let check = |text: &str| assert_eq!(unnamed(lost.clone(), text).len(), 500);
+        let check = |text: &str| assert_eq!(unnamed(lost.clone(), text).len(), NAMES);
         assert_time_ratio("names never found", 8, || check(&short), || check(&long));
         steps_stay_bounded(&long, &check);
     }

@@ -190,15 +190,46 @@ fn a_global_install_goes_to_userprofile() {
     let profile = tempdir().expect("profile");
     let elsewhere = tempdir().expect("elsewhere");
     let data = tempdir().expect("data");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_citadel"))
-        .args(["skill", "install", "--global", "--target", "claude"])
-        .env("USERPROFILE", profile.path())
-        .env("HOME", elsewhere.path())
-        // A scratch profile has no `AppData`, so Citadel would find no data folder.
-        .env("CITADEL_HOME", data.path())
-        .env("CITADEL_NO_UPDATE_CHECK", "1")
-        .output()
-        .expect("run citadel skill install");
+    let project = tempdir().expect("project");
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_citadel"))
+            .args(args)
+            .env("USERPROFILE", profile.path())
+            .env("HOME", elsewhere.path())
+            // A scratch profile has no `AppData`, so Citadel would find no data folder.
+            .env("CITADEL_HOME", data.path())
+            .env("CITADEL_NO_UPDATE_CHECK", "1")
+            .env_remove("CITADEL_CONTAINER")
+            .current_dir(project.path())
+            .output()
+            .expect("run citadel")
+    };
+    // Every Windows profile has it, and the PowerShell that doctor starts creates it where
+    // it is missing.
+    std::fs::create_dir_all(profile.path().join("AppData/Roaming")).expect("app data");
+    let old = profile.path().join(".claude/skills/citadel");
+    std::fs::create_dir_all(&old).expect("old skill dir");
+    std::fs::write(old.join("SKILL.md"), "old skill").expect("old skill");
+
+    // Look before writing: should `USERPROFILE` ever be ignored, the install would write into
+    // somebody's real home folder.
+    let out = run(&["doctor", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor json");
+    let slashed = |text: &str| text.replace('\\', "/");
+    let expected = slashed(&old.to_string_lossy());
+    assert!(
+        report["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .filter_map(|row| row["detail"].as_str())
+            .any(|detail| slashed(detail).contains(&expected)),
+        "doctor does not look into {expected}: {report}"
+    );
+
+    let out = run(&[
+        "skill", "install", "--global", "--target", "claude", "--force",
+    ]);
     assert!(out.status.success(), "{out:?}");
     assert!(
         profile

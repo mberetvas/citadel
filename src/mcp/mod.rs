@@ -128,7 +128,8 @@ fn loggable_origin(origin: Option<&str>) -> String {
         return String::new();
     };
     // Before the URL parser, which reads the drive of `C:\notes` as a scheme.
-    if std::path::Path::new(raw).is_absolute() {
+    // Windows also reads `a://host` as a path on a drive, with its userinfo and query.
+    if !raw.contains("://") && std::path::Path::new(raw).is_absolute() {
         return raw.to_string();
     }
     match url::Url::parse(raw) {
@@ -1479,6 +1480,11 @@ pub(crate) mod safety_tests {
         for path in [r"C:\notes", "C:/notes", r"\\server\share\notes"] {
             assert_eq!(loggable_origin(Some(path)), path);
         }
+        // Windows reads `a:` as a drive, but a text with `://` is a URL.
+        assert_eq!(
+            loggable_origin(Some("a://user:secret@host?x=1")),
+            "a://host"
+        );
         assert_eq!(loggable_origin(Some("relative/dir")), "");
         assert_eq!(loggable_origin(None), "");
     }

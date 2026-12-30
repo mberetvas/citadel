@@ -110,9 +110,10 @@ fn lock_file(path: &Path) -> Result<Option<File>> {
     }
 }
 
-fn already_running(pid_path: &Path) -> VaultError {
-    let lockfile = pid_path.display();
-    VaultError::AlreadyRunning(match read_pid_from_path(pid_path) {
+/// `lockfile` is the file the running daemon holds its lock on.
+fn already_running(pid: Option<u32>, lockfile: &Path) -> VaultError {
+    let lockfile = lockfile.display();
+    VaultError::AlreadyRunning(match pid {
         Some(pid) => format!("daemon is already running (pid {pid}, lockfile {lockfile})"),
         None => format!("daemon is already running (lockfile {lockfile})"),
     })
@@ -124,7 +125,7 @@ fn lock_and_record(path: &Path, pid: u32) -> Result<File> {
     use std::io::{Seek, SeekFrom, Write};
 
     let Some(mut file) = lock_file(path)? else {
-        return Err(already_running(path));
+        return Err(already_running(read_pid_from_path(path), path));
     };
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
@@ -138,12 +139,14 @@ fn lock_and_record(path: &Path, pid: u32) -> Result<File> {
 /// returned file holds the lock.
 #[cfg(windows)]
 fn lock_and_record(path: &Path, pid: u32) -> Result<File> {
-    let Some(lock) = lock_file(&path.with_extension("lock"))? else {
-        return Err(already_running(path));
+    let lock_path = path.with_extension("lock");
+    let Some(lock) = lock_file(&lock_path)? else {
+        return Err(already_running(read_pid_from_path(path), &lock_path));
     };
-    // A daemon up to 0.12.1 locks the pid file itself.
+    // A daemon up to 0.12.1 locks the pid file itself; only `daemon.json` then names it.
     if is_locked(path)? {
-        return Err(already_running(path));
+        let info = info::read_daemon_info(&path.with_file_name("daemon.json"));
+        return Err(already_running(info.map(|info| info.pid), path));
     }
     fs::write(path, format!("{pid}\n"))?;
     Ok(lock)
@@ -214,6 +217,9 @@ pub fn daemon_status(config: &VaultConfig) -> Result<DaemonStatus> {
 #[cfg(windows)]
 pub fn daemon_status(config: &VaultConfig) -> Result<DaemonStatus> {
     let pid_path = config.pid_path();
+    // Before the locks are looked at: a daemon that starts right after writes this file, and
+    // must not read as `Stale`.
+    let left_behind = pid_path.exists();
     if is_locked(&pid_path.with_extension("lock"))? {
         let pid = read_pid_from_path(&pid_path).unwrap_or(0);
         return Ok(DaemonStatus::Running(pid));
@@ -223,7 +229,7 @@ pub fn daemon_status(config: &VaultConfig) -> Result<DaemonStatus> {
         let pid = info::read_daemon_info(&config.daemon_info_path()).map_or(0, |info| info.pid);
         return Ok(DaemonStatus::Running(pid));
     }
-    Ok(if pid_path.exists() {
+    Ok(if left_behind {
         DaemonStatus::Stale
     } else {
         DaemonStatus::Stopped
@@ -758,6 +764,13 @@ mod tests {
             "expected AlreadyRunning mentioning PID, got: {err:?}"
         );
 
+        let holder = if cfg!(windows) {
+            "daemon.lock"
+        } else {
+            "daemon.pid"
+        };
+        assert!(err.to_string().contains(holder), "{err}");
+
         drop(lock);
         assert!(!pid_path.exists(), "daemon.pid should be removed on drop");
         assert_eq!(
@@ -812,6 +825,11 @@ mod tests {
 
         let err = PidLock::acquire(&pid_path).expect_err("the old daemon runs");
         assert!(matches!(err, VaultError::AlreadyRunning(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(
+            text.contains("pid 4321") && text.contains("daemon.pid"),
+            "{text}"
+        );
         drop(old);
         PidLock::acquire(&pid_path).expect("lock once the old daemon is gone");
     }
@@ -997,9 +1015,10 @@ mod tests {
         #[cfg(unix)]
         {
             fs::remove_file(root.join("notes.txt")).expect("remove notes");
-            assert!(affected(root.join("notes.txt")));
         }
         fs::remove_dir_all(root.join(".store/docs")).expect("remove docs");
+        #[cfg(unix)]
+        assert!(affected(root.join("notes.txt")));
         assert!(affected(root.join(".store/docs/guide.md")));
     }
 

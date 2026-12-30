@@ -195,7 +195,8 @@ pub(crate) fn classify_origin(raw_origin: &str) -> Result<(SourceKind, String)> 
 }
 
 /// A folder Origin in the one spelling to compare by. Up to 0.12.1 Windows Origins were stored as
-/// `\\?\C:\docs`, and a path too long for the short form still is.
+/// `\\?\C:\docs`, and a path Windows accepts only in the
+/// long form still is.
 pub(crate) fn comparable_folder(origin: &str) -> &Path {
     match origin.strip_prefix(r"\\?\") {
         Some(plain) if !plain.starts_with(r"UNC\") => Path::new(plain),

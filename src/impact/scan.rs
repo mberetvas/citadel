@@ -596,6 +596,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn backslash_and_drive_are_ordinary_characters_in_an_exclude() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for rel in [r"d\a.md", "c:b.md", "d/a.md"] {
+            write(root, rel, "https://ex.com/a");
+        }
+        let excluded = [r"d\a.md".to_string(), "c:b.md".to_string()];
+        let kept = scan(root, &excluded).expect("scan");
+        assert_eq!(files(&kept, root), ["d/a.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn skips_symlinks_but_follows_an_explicit_one() {
         let dir = tempfile::tempdir().expect("tempdir");
         let outside = tempfile::tempdir().expect("tempdir");

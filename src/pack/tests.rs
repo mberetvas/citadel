@@ -1163,3 +1163,23 @@ fn a_manifest_term_with_nothing_to_search_stops_refresh_only() {
     let (report, _) = vault.run(&["pack", "check", &file]);
     assert!(report.contains("3 current"), "{report}");
 }
+
+/// `same_file` guards the vault database, so an error must not read as "another file".
+#[cfg(windows)]
+#[test]
+fn a_file_nobody_else_may_open_is_still_the_same_file() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("vault.db");
+    std::fs::write(&file, "x").expect("write");
+    let _held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .expect("open for ourselves only");
+    assert!(super::same_file(
+        &file,
+        &dir.path().join(".").join("vault.db")
+    ));
+}
