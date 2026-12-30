@@ -45,12 +45,45 @@ fn ci_workflow_gates_merges_through_one_aggregate_job() {
     for needle in [
         "  ci-ok:",
         "  test-macos:",
-        "needs: [changes, lint, test, test-lite]",
+        "needs: [changes, lint, test, test-lite, lint-windows, test-windows]",
         "if: always()",
         "contains(needs.*.result, 'failure')",
         "contains(needs.*.result, 'cancelled')",
     ] {
         assert!(ci.contains(needle), "ci.yml must contain {needle:?}");
+    }
+}
+
+/// What fails on Windows must not merge: both jobs run there, and neither may fail quietly.
+#[test]
+fn windows_is_linted_and_tested_before_a_merge() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    for (job, commands) in [
+        (
+            "lint-windows",
+            &[
+                "cargo clippy --all-targets --locked -- -D warnings",
+                "cargo clippy --all-targets --locked --no-default-features -- -D warnings",
+            ][..],
+        ),
+        ("test-windows", &["cargo test --locked"][..]),
+    ] {
+        let (_, rest) = ci
+            .split_once(&format!("\n  {job}:\n"))
+            .unwrap_or_else(|| panic!("ci.yml must define the job {job}"));
+        let body = rest.split("\n\n").next().unwrap_or_default();
+        assert!(
+            body.contains("runs-on: windows-latest"),
+            "{job} must run on Windows"
+        );
+        assert!(!body.contains("continue-on-error"), "{job} must block");
+        for command in commands {
+            let step = format!("- run: {command}");
+            assert!(
+                body.lines().any(|line| line.trim() == step),
+                "{job} must run {command:?}"
+            );
+        }
     }
 }
 
