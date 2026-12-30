@@ -238,7 +238,7 @@ fn find_browser_on_path(path: Option<&OsStr>) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = std::env::split_paths(path?).collect();
     BROWSER_NAMES.iter().find_map(|name| {
         dirs.iter()
-            .map(|dir| dir.join(name))
+            .flat_map(|dir| crate::programs::candidates(&dir.join(name)))
             .find(|candidate| is_executable(candidate))
     })
 }
@@ -440,7 +440,11 @@ mod tests {
     }
 
     fn fake_executable(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
-        let path = dir.join(name);
+        let path = dir.join(if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        });
         fs::write(&path, "#!/bin/sh\n").expect("write fake browser");
         #[cfg(unix)]
         {

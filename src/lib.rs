@@ -12,6 +12,7 @@ pub mod impact;
 pub mod ingest;
 pub mod mcp;
 pub mod pack;
+pub(crate) mod programs;
 pub mod serve;
 pub mod setup;
 pub(crate) mod shutdown;

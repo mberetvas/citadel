@@ -124,3 +124,43 @@ fn doctor_finds_commands_named_without_their_extension() {
         StdioResolution::NotChecked { .. }
     ));
 }
+
+#[test]
+fn doctor_never_resolves_a_drive_relative_command() {
+    let path = std::env::var_os("PATH");
+    let exe = std::env::current_exe().expect("current exe");
+    // All relative to a current folder, which a project's config must not reach into.
+    for command in [
+        "C:citadel.exe",
+        "C:citadel",
+        r"\citadel.exe",
+        r".\citadel.exe",
+    ] {
+        assert_eq!(
+            resolve_stdio_command(command, path.as_deref(), &exe),
+            StdioResolution::Relative,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn doctor_reads_the_version_of_another_citadel_exe() {
+    let bin = tempdir().expect("bin");
+    let exe = bin.path().join("citadel.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_citadel"), &exe).expect("copy citadel");
+    // Windows scans a new program at its first start, which can outlast doctor's timeout.
+    let warmed = std::process::Command::new(&exe)
+        .arg("--version")
+        .output()
+        .expect("run the copy");
+    assert!(warmed.status.success(), "{warmed:?}");
+    let current = std::env::current_exe().expect("current exe");
+    assert_eq!(
+        resolve_stdio_command("citadel", Some(bin.path().as_os_str()), &current),
+        StdioResolution::Citadel {
+            path: std::fs::canonicalize(&exe).expect("canonical"),
+            version: Some(env!("CARGO_PKG_VERSION").to_string())
+        }
+    );
+}
