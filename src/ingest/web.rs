@@ -4091,6 +4091,9 @@ new MutationObserver(function () {{
         let _chrome = chrome_slots(1).await;
         let state = FixtureState::default();
         state.set_html("/docs/", StatusCode::OK, &raw_page("privatetoken", &[]));
+        // A busy Chrome can report the status of its own `/favicon.ico` request for the page.
+        // Citadel then asks the server again, which it cannot do for a name only Chrome resolves.
+        state.set_text("/favicon.ico", StatusCode::OK, "icon");
         let (addr, server) = spawn_fixture_server(state.clone()).await;
 
         let behind_proxy = proxied(&format!("http://{}", closed_address().await));
