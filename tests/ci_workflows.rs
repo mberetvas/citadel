@@ -103,6 +103,35 @@ fn windows_is_linted_and_tested_before_a_merge() {
     }
 }
 
+/// A `git diff` that fails must end the step: behind `!` its failure would read as "no code
+/// changed", skip every Rust job and leave `ci-ok` green. An empty list runs them.
+#[test]
+fn ci_workflow_does_not_read_a_failed_diff_as_prose() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    assert!(
+        ci.lines()
+            .any(|line| line.trim() == "changed=$(git diff --name-only HEAD^1 HEAD)"),
+        "git diff must be a plain assignment, so `bash -e` sees it fail"
+    );
+    assert!(
+        ci.contains(r#"[ -n "$changed" ]"#),
+        "an empty list must run the Rust jobs"
+    );
+}
+
+/// A hung Windows job would otherwise hold a runner for GitHub's six hours.
+#[test]
+fn windows_jobs_have_a_time_limit() {
+    let ci = read_repo_file(".github/workflows/ci.yml");
+    for job in ["lint-windows", "test-windows"] {
+        let header = format!(
+            "  {job}:\n    needs: changes\n    if: needs.changes.outputs.code == 'true'\n    \
+             runs-on: windows-latest\n    timeout-minutes: 30\n"
+        );
+        assert!(ci.contains(&header), "{job} must have timeout-minutes: 30");
+    }
+}
+
 /// The repository's Actions cache is near its 10 GB limit: only main saves caches (PRs restore
 /// from main), and line-tables-only debug info keeps target/ small while panics keep file:line.
 #[test]

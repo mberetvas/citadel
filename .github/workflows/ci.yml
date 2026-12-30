@@ -39,9 +39,12 @@ jobs:
           DOCS_ONLY: '^(Docs/(AtomicTasks|NewFeatures|adr|assets|superpowers)/|Docs/(PRD|VERIFICATION|resource-usage)\.md$|CONTEXT\.md$|REVIEW\.md$|AGENTS\.md$|CLAUDE\.md$)'
         run: |
           code=true
-          if [ "$EVENT" = pull_request ] \
-            && ! git diff --name-only HEAD^1 HEAD | grep -qvE "$DOCS_ONLY"; then
-            code=false
+          if [ "$EVENT" = pull_request ]; then
+            # A plain assignment, so that a failing git diff ends the step.
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            if [ -n "$changed" ] && ! grep -qvE "$DOCS_ONLY" <<< "$changed"; then
+              code=false
+            fi
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
@@ -103,6 +106,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,6 +124,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
