@@ -86,8 +86,8 @@ fn no_download_error(latest: &str) -> VaultError {
         ""
     };
     let next = if cfg!(windows) {
-        ". Close the agents that use Citadel first (cargo cannot replace a running program), \
-         then run:"
+        ". Close the agents that use Citadel and stop any running citadel first (cargo cannot \
+         replace a running program), then run:"
     } else {
         "; to upgrade, run:"
     };
@@ -1115,7 +1115,11 @@ mod tests {
             message.ends_with("--tag v0.2.0 --locked --force"),
             "{message}"
         );
-        assert!(message.contains("Close the agents"), "{message}");
+        assert!(
+            message
+                .contains("Close the agents that use Citadel and stop any running citadel first"),
+            "{message}"
+        );
         assert_eq!(String::from_utf8_lossy(&out), "");
     }
 

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::report::{Check, Section};
 use crate::daemon::DaemonStatus;
-use crate::daemon::supervision::{RESTART_HINT, ServiceState};
+use crate::daemon::supervision::{ServiceState, kill_command, restart_hint};
 
 /// Map the daemon pid-file status to a check row.
 pub fn daemon_running_check(status: DaemonStatus, pid_path: &Path) -> Check {
@@ -80,11 +80,11 @@ pub fn service_checks(
                 let hint = if this_vault && daemon_running {
                     // A detached daemon (e.g. one an older citadel spawned beside the
                     // service) holds the lock, so `start` alone would refuse.
-                    RESTART_HINT
+                    restart_hint(None)
                 } else if this_vault {
-                    "citadel daemon start"
+                    "citadel daemon start".to_string()
                 } else {
-                    "citadel daemon install"
+                    "citadel daemon install".to_string()
                 };
                 checks.push(
                     Check::info(
@@ -95,7 +95,7 @@ pub fn service_checks(
                             file.path.display()
                         ),
                     )
-                    .with_hint(hint),
+                    .with_hint(&hint),
                 );
             }
             if let Some(reason) = &file.unreadable {
@@ -288,7 +288,15 @@ pub fn process_check(procs: Option<&[CitadelProcess]>) -> Check {
             "processes",
             format!("{summary}; if they share a vault, both run scheduled Syncs"),
         )
-        .with_hint("stop one of them (citadel daemon stop, or stop the serve process)")
+        .with_hint(&{
+            let stop = if cfg!(windows) {
+                let daemon = procs.iter().find(|p| p.kind == ProcessKind::Daemon);
+                kill_command(daemon.map(|p| p.pid))
+            } else {
+                "citadel daemon stop".to_string()
+            };
+            format!("stop one of them ({stop}, or stop the serve process)")
+        })
     } else {
         Check::ok(Section::Running, "processes", summary)
     }
@@ -456,7 +464,7 @@ mod tests {
             Path::new("/bin/c"),
             true,
         );
-        assert_eq!(checks[0].hint.as_deref(), Some(RESTART_HINT), "{checks:?}");
+        assert_eq!(checks[0].hint, Some(restart_hint(None)), "{checks:?}");
     }
 
     #[test]
@@ -636,10 +644,12 @@ mod tests {
             c.detail
                 .contains("if they share a vault, both run scheduled Syncs")
         );
-        assert_eq!(
-            c.hint.as_deref(),
-            Some("stop one of them (citadel daemon stop, or stop the serve process)")
-        );
+        let expected = if cfg!(windows) {
+            "stop one of them (taskkill /PID 100 /F, or stop the serve process)"
+        } else {
+            "stop one of them (citadel daemon stop, or stop the serve process)"
+        };
+        assert_eq!(c.hint.as_deref(), Some(expected));
     }
 
     #[test]

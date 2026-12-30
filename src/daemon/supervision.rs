@@ -15,8 +15,23 @@ use crate::config::VaultConfig;
 use crate::error::{Result, VaultError};
 
 /// Restart command for the daemon. Right whether or not a service supervises it, because
-/// `citadel daemon stop` and `start` go through this module.
-pub const RESTART_HINT: &str = "citadel daemon stop && citadel daemon start";
+/// `citadel daemon stop` and `start` go through this module. Windows has no `daemon stop`
+/// yet, so there it ends the process `pid`; an unknown pid (`None` or 0) reads `<pid>`.
+pub fn restart_hint(pid: Option<u32>) -> String {
+    if cfg!(windows) {
+        format!("{}, then citadel daemon start", kill_command(pid))
+    } else {
+        "citadel daemon stop && citadel daemon start".to_string()
+    }
+}
+
+/// The Windows command that ends the daemon `pid`.
+pub(crate) fn kill_command(pid: Option<u32>) -> String {
+    let pid = pid
+        .filter(|&pid| pid != 0)
+        .map_or_else(|| "<pid>".to_string(), |pid| pid.to_string());
+    format!("taskkill /PID {pid} /F")
+}
 
 /// How long a stop waits for the daemon to release its lock.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
