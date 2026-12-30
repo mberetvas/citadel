@@ -13,6 +13,7 @@ use crate::error::Result;
 use crate::update::check::{
     fetch_release, is_newer_version, normalize_version_str, read_cache_entry, release_http_client,
 };
+use crate::update::upgrade_command;
 
 const LIVE_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -72,7 +73,7 @@ pub fn cli_version_check(current: &str, latest: &LatestRelease) -> Check {
     };
     let detail = format!("citadel {current}, latest: {version}{source}");
     if is_newer_version(current, version) {
-        Check::warn(Section::Version, name, detail).with_hint("citadel update")
+        Check::warn(Section::Version, name, detail).with_hint(&upgrade_command(version))
     } else {
         Check::ok(Section::Version, name, detail)
     }
@@ -193,7 +194,7 @@ mod tests {
     fn cli_behind_is_warn_with_update_hint() {
         let check = cli_version_check("0.3.0", &LatestRelease::Live("0.4.0".into()));
         assert_eq!(check.status, CheckStatus::Warn);
-        assert_eq!(check.hint.as_deref(), Some("citadel update"));
+        assert_eq!(check.hint, Some(upgrade_command("0.4.0")));
     }
 
     #[test]

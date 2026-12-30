@@ -6,7 +6,10 @@ pub mod setup;
 pub mod version;
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::config::VaultConfig;
 use crate::daemon::supervision::Supervision;
@@ -55,6 +58,39 @@ async fn probe_all(urls: Vec<String>) -> HashMap<String, ServeProbe> {
         }
     }
     probes
+}
+
+/// What `command` printed when it succeeded within `limit`. It is ended when it did not.
+/// Its stdin is the caller's to set.
+fn output_within(command: &mut Command, limit: Duration) -> Option<String> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Read stdout on its own thread: a child that exits but leaves a grandchild
+    // holding the pipe open must not block doctor past the limit.
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = tx.send(stdout.read_to_string(&mut out).ok().map(|_| out));
+    });
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?
 }
 
 /// Run every check and collect the report. Read-only: creates no file or directory.
@@ -155,7 +191,9 @@ pub async fn run_doctor(config: &VaultConfig, opts: &DoctorOpts) -> Report {
             &opts.current_exe,
             daemon_running,
         ));
-        checks.push(running::process_check(&running::gather_processes()));
+        checks.push(running::process_check(
+            running::gather_processes().as_deref(),
+        ));
     } else {
         checks.push(Check::info(
             Section::Running,
@@ -217,4 +255,27 @@ pub async fn run_doctor(config: &VaultConfig, opts: &DoctorOpts) -> Report {
     checks.push(Check::info(Section::Data, "data dir", data));
 
     Report { checks }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_is_awaited_up_to_the_limit() {
+        let mut this_program = Command::new(std::env::current_exe().expect("this test program"));
+        this_program
+            .args(["--list", "no such test"])
+            .stdin(Stdio::null());
+        let listed = output_within(&mut this_program, Duration::from_secs(10)).expect("output");
+        assert!(listed.contains("0 tests"), "{listed}");
+
+        // `sort` waits for the end of its input, which the open pipe never gives.
+        let mut waits = Command::new("sort");
+        waits.stdin(Stdio::piped());
+        assert_eq!(output_within(&mut waits, Duration::from_millis(200)), None);
+
+        let mut missing = Command::new("citadel-no-such-program");
+        assert_eq!(output_within(&mut missing, Duration::from_secs(1)), None);
+    }
 }

@@ -3,10 +3,9 @@
 //! Read-only: nothing here creates or modifies a file.
 
 use std::ffi::OsStr;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::report::{Check, Section};
 use super::running::ServeProbe;
@@ -289,38 +288,10 @@ pub fn resolve_stdio_command(
 
 /// Run `<path> --version` with a hard timeout and parse `citadel X.Y.Z`.
 fn binary_version(path: &Path) -> Option<String> {
-    let mut child = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // Read stdout on its own thread: a child that exits but leaves a grandchild
-    // holding the pipe open must not block doctor past the timeout.
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut out = String::new();
-        let _ = tx.send(stdout.read_to_string(&mut out).ok().map(|_| out));
-    });
-    let deadline = Instant::now() + VERSION_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) | Err(_) => return None,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-    let out = rx
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()??;
-    out.trim()
+    let mut command = Command::new(path);
+    command.arg("--version").stdin(Stdio::null());
+    super::output_within(&mut command, VERSION_TIMEOUT)?
+        .trim()
         .strip_prefix("citadel ")
         .map(|v| v.trim().to_string())
 }

@@ -461,7 +461,8 @@ impl DaemonProcess for OsProcess {
     #[cfg(not(unix))]
     fn terminate(&self, pid: u32) -> Result<()> {
         Err(VaultError::Other(format!(
-            "stopping daemon pid {pid} via signal is not supported on this platform"
+            "stopping the daemon (pid {pid}) is not supported on Windows yet; end it with: \
+             taskkill /PID {pid} /F"
         )))
     }
 
@@ -1293,6 +1294,22 @@ mod tests {
         assert!(
             matches!(err, VaultError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
             "{err}"
+        );
+    }
+
+    // Nothing is run for the pid, so a made-up one is safe.
+    #[cfg(windows)]
+    #[test]
+    fn terminate_says_how_to_end_the_daemon_on_windows() {
+        let process = OsProcess {
+            config: VaultConfig::new("unused"),
+            exe: PathBuf::from("unused"),
+        };
+        let err = process.terminate(4242).expect_err("not supported yet");
+        assert_eq!(
+            err.to_string(),
+            "stopping the daemon (pid 4242) is not supported on Windows yet; end it with: \
+             taskkill /PID 4242 /F"
         );
     }
 }

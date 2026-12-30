@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 #[cfg(unix)]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 
 use tempfile::{TempDir, tempdir};
 
@@ -21,6 +21,10 @@ fn env() -> Env {
     let project = tmp.path().join("project");
     std::fs::create_dir_all(&home).expect("home");
     std::fs::create_dir_all(&project).expect("project");
+    // Every Windows profile has it, and the PowerShell that lists processes creates it
+    // where it is missing.
+    #[cfg(windows)]
+    std::fs::create_dir_all(home.join("AppData/Roaming")).expect("app data");
     Env {
         data: tmp.path().join("data"),
         home,
@@ -108,16 +112,70 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Every file and folder below `dir`, sorted.
+fn below(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            found.extend(below(&path));
+        }
+        found.push(path);
+    }
+    found.sort();
+    found
+}
+
+/// Ends the server when the test ends, however it ends.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+// Only a real run shows that the command for the process list works.
+#[test]
+fn doctor_sees_a_server_that_runs() {
+    let env = env();
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_citadel"))
+            .args(["serve", "--bind", "127.0.0.1:0"])
+            .env("CITADEL_HOME", env.tmp.path().join("served"))
+            .env("CITADEL_NO_UPDATE_CHECK", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn citadel serve"),
+    );
+    let mut seen = Vec::new();
+    let listed = (0..3).any(|_| {
+        let rows = checks(&doctor(&env, &["--json"]));
+        let row = rows
+            .iter()
+            .find(|r| str_of(r, "name") == "processes")
+            .expect("processes row");
+        let detail = str_of(row, "detail").to_string();
+        let ok = !detail.starts_with("could not") && !detail.contains(", 0 serve");
+        seen.push(detail);
+        ok
+    });
+    assert!(listed, "the running server was never listed: {seen:?}");
+}
+
 #[test]
 fn doctor_on_fresh_home_creates_nothing() {
     let env = env();
+    let before = below(&env.home);
     let out = doctor(&env, &["--json"]);
     assert!(out.status.success(), "stderr: {}", text(&out.stderr));
     assert!(!checks(&out).is_empty());
     assert!(!Path::new(&env.data).exists(), "data dir was created");
     assert!(!env.project.join(".mcp.json").exists());
-    let home_entries: Vec<_> = std::fs::read_dir(&env.home).expect("read home").collect();
-    assert!(home_entries.is_empty(), "home not empty: {home_entries:?}");
+    assert_eq!(below(&env.home), before, "doctor changed the home folder");
 }
 
 #[test]
