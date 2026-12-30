@@ -1,7 +1,8 @@
 //! The Windows calls std has no function for: the crate's only `unsafe` code.
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, WAIT_TIMEOUT,
+    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -46,8 +47,10 @@ pub(crate) fn process(pid: u32) -> Process {
 fn inspect(handle: HANDLE) -> Process {
     // The exit code cannot tell: a program may end with 259, `STILL_ACTIVE`.
     // SAFETY: the caller's handle is open, with the right to synchronize.
-    if unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT {
-        return Process::Gone;
+    match unsafe { WaitForSingleObject(handle, 0) } {
+        WAIT_OBJECT_0 => return Process::Gone,
+        WAIT_TIMEOUT => {}
+        _ => return Process::Unknown,
     }
     let zero = FILETIME {
         dwLowDateTime: 0,

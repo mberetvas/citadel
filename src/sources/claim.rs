@@ -41,6 +41,9 @@ pub(crate) struct ClaimEnv {
     /// Whether the process that claimed under this pid at this time (Unix seconds) still
     /// runs on this host. Unix ignores the time.
     pub(crate) pid_alive: Arc<dyn Fn(i64, i64) -> bool + Send + Sync>,
+    /// When this process started, in Unix seconds. `None` on Unix, and where Windows
+    /// does not say.
+    pub(crate) started_at: Option<i64>,
     /// Called with the Source id when a dropped [`ClaimGuard`] has to release its claim in
     /// the background instead of on the path that ended the claim. Tests count these.
     pub(crate) on_late_release: Arc<dyn Fn(i64) + Send + Sync>,
@@ -72,10 +75,31 @@ impl ClaimEnv {
             token: instance_token().to_string(),
             now: Arc::new(current_unix_secs),
             pid_alive: Arc::new(pid_is_running),
+            started_at: own_start(),
             on_late_release: Arc::new(|_| {}),
             live: process_live_guards(),
         }
     }
+}
+
+/// When this process started. Only Windows compares it with a claim's time.
+#[cfg(windows)]
+fn own_start() -> Option<i64> {
+    match crate::windows::process(std::process::id()) {
+        Process::Running { started_at } => Some(started_at),
+        Process::Gone | Process::Unknown => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn own_start() -> Option<i64> {
+    None
+}
+
+/// The time a claim is dated: never before its holder started. A clock set back since then
+/// would otherwise make this process look like a later one under a reused pid.
+fn claim_time(now: i64, started_at: Option<i64>) -> i64 {
+    started_at.map_or(now, |started_at| now.max(started_at))
 }
 
 /// The one registry of live guards for this process.
@@ -152,10 +176,11 @@ pub(crate) fn try_acquire(conn: &Connection, source_id: i64, env: &ClaimEnv) -> 
     // taking it over must not race another task of ours doing the same.
     let mut live = lock(&env.live);
     let now = (env.now)();
+    let claimed_now = claim_time(now, env.started_at);
     let inserted = conn.execute(
         "INSERT OR IGNORE INTO sync_claims (source_id, pid, instance_token, claimed_at)
          VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%SZ', ?4, 'unixepoch'))",
-        params![source_id, env.pid, env.token, now],
+        params![source_id, env.pid, env.token, claimed_now],
     )?;
     if inserted == 1 {
         *live.entry(source_id).or_default() += 1;
@@ -195,7 +220,14 @@ pub(crate) fn try_acquire(conn: &Connection, source_id: i64, env: &ClaimEnv) -> 
          SET pid = ?2, instance_token = ?3,
              claimed_at = strftime('%Y-%m-%dT%H:%M:%SZ', ?4, 'unixepoch')
          WHERE source_id = ?1 AND pid = ?5 AND instance_token = ?6",
-        params![source_id, env.pid, env.token, now, holder_pid, holder_token],
+        params![
+            source_id,
+            env.pid,
+            env.token,
+            claimed_now,
+            holder_pid,
+            holder_token
+        ],
     )?;
     if taken == 1 {
         *live.entry(source_id).or_default() += 1;

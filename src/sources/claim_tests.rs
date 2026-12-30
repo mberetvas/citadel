@@ -17,6 +17,7 @@ fn env(pid: i64, token: &str, clock: &Arc<AtomicI64>, alive: bool) -> ClaimEnv {
         token: token.to_string(),
         now: Arc::new(move || clock.load(Ordering::SeqCst)),
         pid_alive: Arc::new(move |_, _| alive),
+        started_at: None,
         on_late_release: Arc::new(|_| {}),
         live: LiveGuards::default(),
     }
@@ -140,6 +141,30 @@ fn a_process_that_started_after_the_claim_does_not_hold_it() {
         holds_claim(Process::Unknown, T0),
         "the 6-hour limit ends it"
     );
+}
+
+/// The clock was set back after the holder started: its claim must still count as its own.
+#[cfg(windows)]
+#[test]
+fn a_claim_is_never_dated_before_its_holder_started() {
+    use crate::windows::Process;
+    let (_dir, conn, id) = vault_with_source();
+    let clock = Arc::new(AtomicI64::new(T0));
+    let started_at = T0 + 3_600;
+    let mut holder = env(100, "a", &clock, false);
+    holder.started_at = Some(started_at);
+    let mut second = env(200, "b", &clock, true);
+    second.pid_alive =
+        Arc::new(move |_, claimed_at| holds_claim(Process::Running { started_at }, claimed_at));
+
+    assert!(try_acquire(&conn, id, &holder).expect("claim"));
+    assert!(!try_acquire(&conn, id, &second).expect("refused"));
+
+    release(&conn, id, &holder).expect("release");
+    let crashed = env(300, "c", &clock, true);
+    assert!(try_acquire(&conn, id, &crashed).expect("claim"));
+    assert!(try_acquire(&conn, id, &holder).expect("takeover"));
+    assert!(!try_acquire(&conn, id, &second).expect("refused after a takeover"));
 }
 
 #[test]
