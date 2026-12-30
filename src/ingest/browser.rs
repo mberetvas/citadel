@@ -233,14 +233,26 @@ impl Drop for RenderBrowser {
     }
 }
 
-/// First executable from [`BROWSER_NAMES`] found on the given `PATH` value.
+/// First executable from [`BROWSER_NAMES`] found on the given `PATH` value. On Windows only
+/// absolute folders are searched: an empty or relative entry means the current folder, which may
+/// be a repository somebody else wrote.
 fn find_browser_on_path(path: Option<&OsStr>) -> Option<PathBuf> {
-    let dirs: Vec<PathBuf> = std::env::split_paths(path?).collect();
+    let dirs: Vec<PathBuf> = std::env::split_paths(path?)
+        .filter(|dir| !cfg!(windows) || dir.is_absolute())
+        .collect();
     BROWSER_NAMES.iter().find_map(|name| {
         dirs.iter()
             .flat_map(|dir| crate::programs::candidates(&dir.join(name)))
-            .find(|candidate| is_executable(candidate))
+            .find(|candidate| is_program(candidate) && is_executable(candidate))
     })
+}
+
+/// Whether the file's name can be a browser's: on Windows a script such as `chrome.cmd` is none.
+fn is_program(path: &Path) -> bool {
+    !cfg!(windows)
+        || path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("com")
+        })
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -472,6 +484,55 @@ mod tests {
 
         assert_eq!(find_browser_on_path(Some(&path)), None);
         assert_eq!(find_browser_on_path(None), None);
+    }
+
+    /// An empty or relative `PATH` entry means the current folder, which may be a cloned
+    /// repository. The test runs itself again in a scratch folder to have one with a browser.
+    #[cfg(windows)]
+    #[test]
+    fn never_finds_a_browser_from_the_current_folder() {
+        const CHILD: &str = "BROWSER_TEST_IN_SCRATCH_FOLDER";
+        if std::env::var_os(CHILD).is_some() {
+            for path in ["", ";", ".", "sub", r".\sub"] {
+                let found = find_browser_on_path(Some(path.as_ref()));
+                assert_eq!(found, None, "PATH `{path}`");
+            }
+            return;
+        }
+        let scratch = tempfile::tempdir().expect("tempdir");
+        fake_executable(scratch.path(), "chrome");
+        fs::create_dir(scratch.path().join("sub")).expect("sub");
+        fake_executable(&scratch.path().join("sub"), "chrome");
+        let (_, module) = module_path!().split_once("::").expect("crate name");
+        let out = std::process::Command::new(std::env::current_exe().expect("current exe"))
+            .args(["--exact", "--nocapture"])
+            .arg(format!(
+                "{module}::never_finds_a_browser_from_the_current_folder"
+            ))
+            .env(CHILD, "1")
+            .current_dir(scratch.path())
+            .output()
+            .expect("run the test again");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_script_is_no_browser() {
+        let scripts = tempfile::tempdir().expect("tempdir");
+        let bin = tempfile::tempdir().expect("tempdir");
+        for name in ["chrome.cmd", "chrome.bat"] {
+            fs::write(scripts.path().join(name), "").expect("write script");
+        }
+        let chrome = fake_executable(bin.path(), "chrome");
+        let path = std::env::join_paths([scripts.path(), bin.path()]).expect("join");
+
+        assert_eq!(find_browser_on_path(Some(&path)), Some(chrome));
     }
 
     #[test]

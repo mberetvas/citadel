@@ -20,8 +20,9 @@ pub(crate) fn candidates(path: &Path) -> Vec<PathBuf> {
 #[cfg(any(windows, test))]
 fn with_extensions(path: &Path, pathext: Option<&OsStr>) -> Vec<PathBuf> {
     let pathext = pathext
-        .filter(|list| !list.is_empty())
-        .map_or(".COM;.EXE;.BAT;.CMD".into(), OsStr::to_string_lossy);
+        .map(OsStr::to_string_lossy)
+        .filter(|list| list.split(';').any(|extension| !extension.is_empty()))
+        .unwrap_or(".COM;.EXE;.BAT;.CMD".into());
     let extensions: Vec<String> = pathext
         .split(';')
         .filter(|extension| !extension.is_empty())
@@ -61,6 +62,7 @@ mod tests {
             ["citadel.com", "citadel.exe", "citadel.bat", "citadel.cmd"]
         );
         assert_eq!(tried("citadel", Some("")), tried("citadel", None));
+        assert_eq!(tried("citadel", Some(";")), tried("citadel", None));
         assert_eq!(
             tried("citadel", Some(".EXE;;.PS1")),
             ["citadel.exe", "citadel.ps1"]
