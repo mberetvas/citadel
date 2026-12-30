@@ -37,8 +37,9 @@ const BROWSER_NAMES: &[&str] = &[
 /// Cap on each step of closing the browser (close request, kill, process exit, profile deletion).
 const SHUTDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a thread of its own keeps trying to delete a profile the drop could not.
-const PROFILE_LINGER: Duration = Duration::from_secs(60);
+/// How long a thread of its own keeps trying to delete a profile the drop could not. Windows was
+/// seen to take 73 seconds to let go of a killed browser while every processor was busy.
+const PROFILE_LINGER: Duration = Duration::from_secs(180);
 
 /// How long to wait before trying again to delete a profile.
 const PROFILE_RETRY: Duration = Duration::from_millis(20);
@@ -719,7 +720,7 @@ mod tests {
     }
 
     /// How long a busy computer may take to end a browser and let go of its files.
-    const CLEAN_UP_LIMIT: Duration = Duration::from_secs(60);
+    const CLEAN_UP_LIMIT: Duration = super::PROFILE_LINGER;
 
     fn process_listed(pid: u32) -> bool {
         #[cfg(windows)]
