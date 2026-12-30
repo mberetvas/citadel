@@ -195,19 +195,43 @@ fn resolve_write_target(path: &Path) -> Result<PathBuf> {
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 let link_target = std::fs::read_link(&current)?;
-                // A relative link target is relative to the directory holding the link.
-                current = match current.parent() {
-                    Some(dir) => dir.join(link_target),
-                    None => link_target,
-                };
+                current = link_destination(&current, link_target)?;
             }
-            _ => return Ok(current),
+            Ok(_) => return Ok(current),
+            // While another process replaces a file, Windows may refuse to describe it:
+            // that is not the end of the chain.
+            Err(err) if cfg!(windows) && err.kind() != std::io::ErrorKind::NotFound => {
+                return Err(err.into());
+            }
+            Err(_) => return Ok(current),
         }
     }
     Err(VaultError::Config(format!(
         "too many levels of symbolic links at {}",
         path.display()
     )))
+}
+
+/// Where the symlink `link` leads: a relative `link_target` is relative to the directory
+/// holding the link.
+///
+/// Windows removes `..` as text before it follows a junction, so there the folder is
+/// resolved first.
+fn link_destination(link: &Path, link_target: PathBuf) -> std::io::Result<PathBuf> {
+    let Some(dir) = link.parent() else {
+        return Ok(link_target);
+    };
+    #[cfg(windows)]
+    let dir = {
+        // A bare file name has the current folder as its parent, written as "".
+        let written = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        std::fs::canonicalize(written)?
+    };
+    Ok(dir.join(link_target))
 }
 
 /// Whether `a` and `b` name the same file once symlinks are resolved; a path that
@@ -589,6 +613,30 @@ mod tests {
         let taken = |_: &Path, _: &Path| Err(std::io::ErrorKind::AlreadyExists.into());
         let never = |_: &Path, _: &Path| panic!("only a missing right leads to a junction");
         link_folder_by(&target, &link, taken, never).expect_err("another error is passed on");
+    }
+
+    /// `..` in the link's target starts at the real folder, not at the link to it.
+    #[test]
+    fn a_relative_link_below_a_linked_folder_leads_from_the_real_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (dots, home) = (dir.path().join("dots"), dir.path().join("home"));
+        for folder in [
+            dots.join("claude"),
+            dots.join("shared"),
+            home.join("shared"),
+        ] {
+            std::fs::create_dir_all(folder).expect("mkdir");
+        }
+        std::fs::write(dots.join("shared").join("s.json"), "meant").expect("write");
+        std::fs::write(home.join("shared").join("s.json"), "decoy").expect("write");
+        link_dir(&dots.join("claude"), &home.join(".claude"));
+
+        let destination = link_destination(
+            &home.join(".claude").join("s.json"),
+            Path::new("..").join("shared").join("s.json"),
+        )
+        .expect("destination");
+        assert_eq!(std::fs::read_to_string(destination).expect("read"), "meant");
     }
 
     /// Several Citadels may rewrite one file at the same moment.
