@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use citadel::doctor::setup::{StdioResolution, resolve_stdio_command};
-use citadel::setup::agents::{ActionKind, PlannedAction, SetupPlan};
+use citadel::setup::agents::{ActionKind, McpTransport, PlannedAction, SetupPlan};
 use citadel::setup::apply_plan;
 use citadel::skill::{ROUTER_SKILL_MD, SkillTarget, install_skill_with_dirs};
 use tempfile::tempdir;
@@ -26,8 +26,14 @@ fn setup_links_the_skill_and_force_replaces_the_link() {
     // Mixed separators, as `build_plan` produces them.
     let canonical = home.path().join(".agents/skills/citadel");
     let link = home.path().join(".claude/skills/citadel");
-    let action = |path: PathBuf, kind| PlannedAction { path, kind };
+    let action = |path: PathBuf, kind| PlannedAction {
+        path,
+        kind,
+        exists: false,
+        would_overwrite_citadel: false,
+    };
     let plan = SetupPlan {
+        transport: McpTransport::Stdio,
         actions: vec![
             action(canonical.join("SKILL.md"), ActionKind::WriteSkillFile),
             action(

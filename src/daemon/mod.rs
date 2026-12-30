@@ -617,9 +617,9 @@ mod tests {
     use super::*;
     use crate::db::open_rw_db;
     use crate::error::VaultError;
+    #[cfg(unix)]
     use crate::ingest::SafetyLevel;
     use crate::sources::{AddSourceParams, SourceLifecycle};
-    use std::process::Command;
     use tempfile::tempdir;
 
     fn summary_with_warnings(warnings: Vec<String>) -> SyncSummary {
@@ -934,14 +934,6 @@ mod tests {
         assert_eq!(secrets, 0, "a link that leaves the root is never followed");
     }
 
-    /// The pid of a process that has already exited.
-    fn dead_pid() -> i64 {
-        let mut child = Command::new("true").spawn().expect("spawn true");
-        let pid = i64::from(child.id());
-        child.wait().expect("wait true");
-        pid
-    }
-
     #[tokio::test]
     async fn scheduler_picks_source_with_dead_claim() {
         use axum::{Router, response::Html, routing::get};
@@ -976,6 +968,8 @@ mod tests {
             .expect("register");
 
         // A Sync that crashed: status stuck at 'syncing' and a claim held by a dead pid.
+        let mut crashed = crate::testing::LiveProcess::start();
+        crashed.end();
         let conn = open_rw_db(&config.db_path()).expect("open_rw_db");
         conn.execute(
             "UPDATE sources SET status = 'syncing' WHERE id = ?1",
@@ -985,7 +979,7 @@ mod tests {
         conn.execute(
             "INSERT INTO sync_claims (source_id, pid, instance_token, claimed_at)
              VALUES (?1, ?2, 'crashed-run', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
-            rusqlite::params![added.source.id, dead_pid()],
+            rusqlite::params![added.source.id, crashed.pid()],
         )
         .expect("dead claim");
         drop(conn);

@@ -1397,7 +1397,6 @@ pub(crate) mod safety_tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn manage_update_reports_already_syncing() {
         let dir = tempdir().expect("vault tempdir");
@@ -1415,13 +1414,14 @@ pub(crate) mod safety_tests {
             )
             .await
             .expect("add");
-        // Another live process (our parent) holds the Sync claim.
+        // Another live process holds the Sync claim.
+        let other = crate::testing::LiveProcess::start();
         let conn = open_rw_db(&config.db_path()).expect("db");
         conn.execute(
             "INSERT INTO sync_claims (source_id, pid, instance_token, claimed_at)
              SELECT id, ?1, 'other', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              FROM sources WHERE name = 'busy'",
-            [i64::from(std::os::unix::process::parent_id())],
+            [other.pid()],
         )
         .expect("claim");
 

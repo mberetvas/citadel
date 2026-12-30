@@ -1302,6 +1302,7 @@ async fn failed_remove_releases_the_claim_before_returning() {
 
 /// Make the final hop's first database open fail (as a locked or exhausted database does),
 /// and let the retry that records the failure succeed.
+#[cfg(unix)]
 fn failing_first_finish_open(lifecycle: SourceLifecycle, config: &VaultConfig) -> SourceLifecycle {
     use std::os::unix::fs::PermissionsExt;
     let db = config.db_path();
@@ -1316,11 +1317,41 @@ fn failing_first_finish_open(lifecycle: SourceLifecycle, config: &VaultConfig) -
     })
 }
 
+#[cfg(unix)]
 fn restore_db_permissions(config: &VaultConfig) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(config.db_path(), std::fs::Permissions::from_mode(0o644))
         .expect("restore vault.db");
 }
+
+/// Make the final hop's first database open fail (as a locked or exhausted database does),
+/// and let the retry that records the failure succeed.
+#[cfg(windows)]
+fn failing_first_finish_open(lifecycle: SourceLifecycle, config: &VaultConfig) -> SourceLifecycle {
+    use std::os::windows::fs::OpenOptionsExt;
+    let db = config.db_path();
+    let held = std::sync::Mutex::new(None);
+    lifecycle.with_probe(move |stage| {
+        let mut held = held.lock().expect("held vault.db");
+        match stage {
+            // Sharing nothing: while this handle is open, every other open fails.
+            Stage::Finishing => {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&db)
+                    .expect("hold vault.db");
+                *held = Some(file);
+            }
+            Stage::Recording => *held = None,
+            _ => {}
+        }
+    })
+}
+
+/// Nothing to restore: the probe drops its handle at `Stage::Recording`.
+#[cfg(windows)]
+fn restore_db_permissions(_config: &VaultConfig) {}
 
 #[tokio::test]
 async fn database_open_failure_after_the_driver_keeps_its_error_and_closes_the_run() {

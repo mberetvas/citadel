@@ -3175,6 +3175,7 @@ mod safety_cli_tests {
         ));
 
         let (vault, _docs) = vault_with_notes("low");
+        let other = crate::testing::LiveProcess::start();
         let err = run_args(vault.path(), &["edit", "notes"]).expect_err("nothing to change");
         assert!(err.to_string().contains("nothing to change"), "{err}");
 
@@ -3183,7 +3184,7 @@ mod safety_cli_tests {
             "INSERT INTO sync_claims (source_id, pid, instance_token, claimed_at)
              SELECT id, ?1, 'other', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              FROM sources WHERE name = 'notes'",
-            [i64::from(std::os::unix::process::parent_id())],
+            [other.pid()],
         )
         .expect("claim");
         let err = run_args(vault.path(), &["edit", "notes", "--safety-level", "high"])

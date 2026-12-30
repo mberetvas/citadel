@@ -139,6 +139,7 @@ impl ServiceManager for NoServiceManager {
 }
 
 /// The `CITADEL_HOME` a service file names; `None` when it is missing or unreadable.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn file_data_dir(
     path: &Path,
     parse: fn(&str) -> (Option<PathBuf>, Option<PathBuf>),
@@ -147,6 +148,7 @@ fn file_data_dir(
 }
 
 /// Read a service file and parse `(binary, CITADEL_HOME)` from it.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn inspect_file(
     path: &Path,
     parse: fn(&str) -> (Option<PathBuf>, Option<PathBuf>),

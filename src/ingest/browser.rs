@@ -307,7 +307,6 @@ fn browser_error(cause: &dyn std::fmt::Display) -> VaultError {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     use url::Url;
 
@@ -443,7 +442,11 @@ mod tests {
     fn fake_executable(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         let path = dir.join(name);
         fs::write(&path, "#!/bin/sh\n").expect("write fake browser");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
         path
     }
 

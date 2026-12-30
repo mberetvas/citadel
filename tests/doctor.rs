@@ -1,12 +1,15 @@
 //! End-to-end checks of `citadel doctor` against a throwaway home and project directory.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::{TempDir, tempdir};
 
 struct Env {
+    #[cfg_attr(not(unix), allow(dead_code))]
     tmp: TempDir,
     home: PathBuf,
     data: PathBuf,

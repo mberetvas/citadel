@@ -108,12 +108,12 @@ fn same_pid_other_token_is_taken_over() {
 fn real_liveness_check_sees_dead_and_live_pids() {
     let env = ClaimEnv::current();
     assert!((env.pid_alive)(env.pid), "this process is running");
-    let mut child = std::process::Command::new("true")
-        .spawn()
-        .expect("spawn true");
-    let pid = i64::from(child.id());
-    child.wait().expect("wait true");
-    assert!(!(env.pid_alive)(pid), "exited child is not running");
+    let mut exited = crate::testing::LiveProcess::start();
+    exited.end();
+    assert!(
+        !(env.pid_alive)(exited.pid()),
+        "exited child is not running"
+    );
 }
 
 #[test]

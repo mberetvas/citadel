@@ -1968,6 +1968,7 @@ mod safety_ui_tests {
         assert_eq!(body["source"]["name"], "notes");
 
         // Wait for that Sync to release its claim, then hold the claim from another process.
+        let other = crate::testing::LiveProcess::start();
         for _ in 0..200 {
             let detail = crate::ingest::show_source(&config, "notes").expect("show");
             if detail.source.status != "syncing" {
@@ -1983,7 +1984,7 @@ mod safety_ui_tests {
                     "INSERT OR IGNORE INTO sync_claims (source_id, pid, instance_token, claimed_at)
                      SELECT id, ?1, 'other', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                      FROM sources WHERE name = 'notes'",
-                    [i64::from(std::os::unix::process::parent_id())],
+                    [other.pid()],
                 )
                 .expect("claim")
                 == 1;
