@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use tempfile::{TempDir, tempdir};
 
@@ -136,11 +137,9 @@ impl Drop for Server {
     }
 }
 
-// Only a real run shows that the command for the process list works.
-#[test]
-fn doctor_sees_a_server_that_runs() {
-    let env = env();
-    let _server = Server(
+/// `citadel serve` with a vault of its own.
+fn serve(env: &Env) -> Server {
+    Server(
         Command::new(env!("CARGO_BIN_EXE_citadel"))
             .args(["serve", "--bind", "127.0.0.1:0"])
             .env("CITADEL_HOME", env.tmp.path().join("served"))
@@ -150,20 +149,69 @@ fn doctor_sees_a_server_that_runs() {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn citadel serve"),
-    );
-    let mut seen = Vec::new();
-    let listed = (0..3).any(|_| {
-        let rows = checks(&doctor(&env, &["--json"]));
+    )
+}
+
+/// How long a test keeps asking: a busy machine can take more than `doctor` waits for the
+/// process list.
+const PATIENCE: Duration = Duration::from_secs(90);
+
+/// Run `doctor` until its `processes` row satisfies `right`.
+fn wait_for_processes_row(env: &Env, vars: &[(&str, &OsStr)], right: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let rows = checks(&doctor_with(env, &env.project, vars, &["--json"]));
         let row = rows
             .iter()
             .find(|r| str_of(r, "name") == "processes")
             .expect("processes row");
-        let detail = str_of(row, "detail").to_string();
-        let ok = !detail.starts_with("could not") && !detail.contains(", 0 serve");
-        seen.push(detail);
-        ok
-    });
-    assert!(listed, "the running server was never listed: {seen:?}");
+        let detail = str_of(row, "detail");
+        if right(detail) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the processes row never got right: {detail}"
+        );
+    }
+}
+
+fn lists_the_server(detail: &str) -> bool {
+    !detail.starts_with("could not") && !detail.contains(", 0 serve")
+}
+
+// Only a real run shows that the command for the process list works.
+#[test]
+fn doctor_sees_a_server_that_runs() {
+    let env = env();
+    let _server = serve(&env);
+    wait_for_processes_row(&env, &[], lists_the_server);
+}
+
+// PowerShell 7 puts its own module folders first in `PSModulePath`, and Windows PowerShell,
+// which lists the processes, cannot load those.
+#[cfg(windows)]
+#[test]
+fn doctor_lists_processes_whatever_module_path_it_inherits() {
+    let env = env();
+    let modules = env.tmp.path().join("modules");
+    let module = modules.join("CimCmdlets");
+    std::fs::create_dir_all(&module).expect("module dir");
+    std::fs::write(
+        module.join("CimCmdlets.psd1"),
+        "@{ ModuleVersion = '99.0'; RootModule = 'CimCmdlets.psm1'; \
+         CmdletsToExport = @(); FunctionsToExport = @('Get-CimInstance') }",
+    )
+    .expect("write manifest");
+    std::fs::write(module.join("CimCmdlets.psm1"), "throw 'broken module'").expect("write module");
+    // A module that does not load leaves an empty list behind, so only a server that is
+    // listed shows that the list is real.
+    let _server = serve(&env);
+    wait_for_processes_row(
+        &env,
+        &[("PSModulePath", modules.as_os_str())],
+        lists_the_server,
+    );
 }
 
 #[test]

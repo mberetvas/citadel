@@ -233,17 +233,28 @@ pub fn gather_processes() -> Option<Vec<CitadelProcess>> {
 /// The running daemon and serve processes. `None`: the system gave no list.
 #[cfg(windows)]
 pub fn gather_processes() -> Option<Vec<CitadelProcess>> {
+    query_processes("Win32_Process")
+}
+
+/// Ask PowerShell for the `citadel.exe` entries of the CIM class `class`.
+#[cfg(windows)]
+fn query_processes(class: &str) -> Option<Vec<CitadelProcess>> {
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
-    const SCRIPT: &str = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
-        ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process \
-        -Filter 'Name=''citadel.exe''' | Select-Object ProcessId,CommandLine)";
+    let script = format!(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; \
+         ConvertTo-Json -Compress -InputObject @(Get-CimInstance {class} \
+         -Filter 'Name=''citadel.exe''' | Select-Object ProcessId,CommandLine)"
+    );
     // By full path: a `powershell.exe` elsewhere must not stand in for the system's.
     let powershell = Path::new(&std::env::var_os("SystemRoot")?)
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let mut command = std::process::Command::new(powershell);
     command
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .stdin(std::process::Stdio::null());
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(std::process::Stdio::null())
+        // PowerShell 7 puts its own module folders first in it, which Windows PowerShell
+        // cannot load; without it, Windows PowerShell builds its own.
+        .env_remove("PSModulePath");
     parse_process_json(&super::output_within(&mut command, LIMIT)?)
 }
 
@@ -591,6 +602,21 @@ mod tests {
         assert_eq!(found, [(7, ProcessKind::Daemon), (8, ProcessKind::Serve)]);
         assert_eq!(parse_process_json("[]"), Some(Vec::new()));
         assert_eq!(parse_process_json("Access denied"), None);
+    }
+
+    // An empty list from a query that failed would read as "nothing runs".
+    #[cfg(windows)]
+    #[test]
+    fn a_failing_process_query_is_no_list() {
+        assert_eq!(query_processes("Citadel_NoSuchClass"), None);
+        // A busy machine can take longer than one query waits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while query_processes("Win32_Process").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the real query never worked"
+            );
+        }
     }
 
     #[test]

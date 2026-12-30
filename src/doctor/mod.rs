@@ -80,20 +80,21 @@ fn output_within(command: &mut Command, limit: Duration) -> Option<String> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) | Err(_) => return None,
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) | Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .ok()?
 }
 
-/// Run every check and collect the report. Read-only: creates no file or directory.
+/// Run every check and collect the report. Read-only: creates no file or directory
+/// (on Windows, PowerShell creates `AppData\Roaming` in a profile without it).
 pub async fn run_doctor(config: &VaultConfig, opts: &DoctorOpts) -> Report {
     let current = env!("CARGO_PKG_VERSION");
     let mut checks = Vec::new();
