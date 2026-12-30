@@ -600,17 +600,30 @@ fn step(states: &[State], mut at: usize, byte: u8) -> usize {
     }
 }
 
+#[cfg(test)]
+thread_local!(static CHAIN_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// Counts a step along a `shorter` link, in test builds only.
+macro_rules! count_step {
+    () => {
+        #[cfg(test)]
+        CHAIN_STEPS.set(CHAIN_STEPS.get() + 1);
+    };
+}
+
 /// The first state from `at` down the `shorter` chain whose candidate is still unnamed,
 /// or 0. The chain is shortened on the way, so a named candidate is passed over once.
 fn unsettled(states: &mut [State], named: &[bool], mut at: usize) -> usize {
     let mut end = at;
     while end != 0 && named[states[end].ends as usize] {
         end = states[end].shorter as usize;
+        count_step!();
     }
     while at != end {
         let next = states[at].shorter as usize;
         states[at].shorter = end as u32;
         at = next;
+        count_step!();
     }
     end
 }
@@ -644,6 +657,7 @@ fn unnamed(candidates: BTreeSet<String>, text: &str) -> BTreeSet<String> {
                 named[index] = starts(index);
             }
             previous = hit;
+            count_step!();
         }
     }
     candidates
@@ -1978,18 +1992,29 @@ mod tests {
     #[test]
     fn nested_names_cost_no_more_than_their_text() {
         // Four times the text: linear work takes 4 times as long, quadratic work 16.
+        // Steps along the chains. A place, at most one a byte: one pass of the loop in `unnamed`
+        // and one link walked and shortened in `unsettled` (3). A name, found and settled once:
+        // the same again, with room for the two checks (5).
+        let steps_stay_bounded = |text: &str, check: &dyn Fn(&str)| {
+            CHAIN_STEPS.set(0);
+            check(text);
+            let (steps, bound) = (CHAIN_STEPS.get(), 3 * text.len() as u64 + 5 * 500);
+            assert!(steps <= bound, "{steps} steps, more than {bound}");
+        };
         // Each one found at its first chance.
         let found: BTreeSet<String> = (1..=500).map(|n| format!("a{}", "/a".repeat(n))).collect();
         let text = |quarters: usize| "a/".repeat(quarters * 200_000);
         let (short, long) = (text(1), text(4));
         let check = |text: &str| assert_eq!(unnamed(found.clone(), text), BTreeSet::new());
         assert_time_ratio("names found at once", 8, || check(&short), || check(&long));
+        steps_stay_bounded(&long, &check);
         // None ever found: each starts inside a word, wherever it ends.
         let lost: BTreeSet<String> = (1..=500).map(|n| format!("a{}", "/aa".repeat(n))).collect();
         let text = |quarters: usize| "aa/".repeat(quarters * 100_000);
         let (short, long) = (text(1), text(4));
         let check = |text: &str| assert_eq!(unnamed(lost.clone(), text).len(), 500);
         assert_time_ratio("names never found", 8, || check(&short), || check(&long));
+        steps_stay_bounded(&long, &check);
     }
 
     #[test]
