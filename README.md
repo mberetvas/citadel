@@ -197,6 +197,12 @@ Run these steps in order:
    citadel doctor
    ```
 
+#### Upgrading from 0.12.1
+
+- **A `\` in the `--exclude` and `--include` patterns of a local folder Source now works like `/`.** A pattern that matched nothing before, such as `docs\old`, can start to leave pages out.
+- **A stored pattern that is only `.\` or `\` now fails the Sync** as empty. Replace the list with `citadel edit <name> --exclude <pattern> --sync` (or `--include`), giving every pattern you keep, or empty it with `--clear-exclude` (or `--clear-include`).
+- **Restart your coding agents after the upgrade,** and do not keep a 0.12.1 `citadel` running beside the new one.
+
 #### Windows limitations
 
 Sources added with `--render-js` also need Google Chrome or Chromium.
@@ -377,7 +383,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel doctor [--json]` | Read-only health report: versions, what is running, and where the skill and MCP entry are set up. Exits 1 if a check fails. |
 | `citadel skill install [--global [--target T] \| --path DIR] [--force]` | Install the embedded agent router `SKILL.md`. |
 | `citadel setup [--agent A] [--scope S] [--transport T] [--only O] [--force] [-y]` | Wizard that installs the skill and MCP entry for Claude, Antigravity (`agy`), and Codex. |
-| `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux; on Windows it names the `cargo install` command when there is a newer version). |
+| `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux; on Windows, when there is a newer version, it names the `cargo install` command, but not with `--check`). |
 
 All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the vault data directory.
 
