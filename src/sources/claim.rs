@@ -2,11 +2,12 @@
 //!
 //! A claim is a row in `sync_claims`. Inserting it takes the claim and deleting it
 //! releases it, so every process sharing the vault sees the same claims. A claim left
-//! behind by a crash may be taken over when its holder pid is not running, when the pid
-//! is ours but the instance token is not (a previous run reused the pid, e.g. pid 1 in
-//! the container), or when it is older than [`MAX_CLAIM_AGE_SECS`]. A claim with our own
-//! pid and token is taken over only when no live guard of this process holds it (its
-//! release failed); the in-process registry [`LiveGuards`] judges that.
+//! behind by a crash may be taken over when its holder pid is not running, when the
+//! process under that pid started after the claim was taken (Windows soon reuses pids),
+//! when the pid is ours but the instance token is not (a previous run reused the pid,
+//! e.g. pid 1 in the container), or when it is older than [`MAX_CLAIM_AGE_SECS`]. A claim
+//! with our own pid and token is taken over only when no live guard of this process holds
+//! it (its release failed); the in-process registry [`LiveGuards`] judges that.
 //!
 //! [ADR-0001]: ../../../Docs/adr/0001-database-sync-claim.md
 
@@ -22,6 +23,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::clock::current_unix_secs;
 use crate::db::open_rw_db;
 use crate::error::Result;
+#[cfg(windows)]
+use crate::windows::Process;
 
 /// Hard age limit after which any claim may be taken over.
 pub(crate) const MAX_CLAIM_AGE_SECS: i64 = 6 * 3_600;
@@ -35,8 +38,9 @@ pub(crate) struct ClaimEnv {
     pub(crate) token: String,
     /// Current time in Unix seconds.
     pub(crate) now: Arc<dyn Fn() -> i64 + Send + Sync>,
-    /// Whether a process with this pid is running on this host.
-    pub(crate) pid_alive: Arc<dyn Fn(i64) -> bool + Send + Sync>,
+    /// Whether the process that claimed under this pid at this time (Unix seconds) still
+    /// runs on this host. Unix ignores the time.
+    pub(crate) pid_alive: Arc<dyn Fn(i64, i64) -> bool + Send + Sync>,
     /// Called with the Source id when a dropped [`ClaimGuard`] has to release its claim in
     /// the background instead of on the path that ended the claim. Tests count these.
     pub(crate) on_late_release: Arc<dyn Fn(i64) + Send + Sync>,
@@ -98,14 +102,14 @@ fn instance_token() -> &'static str {
 
 /// Whether `pid` names a running process on this host (any owner).
 #[cfg(target_os = "linux")]
-fn pid_is_running(pid: i64) -> bool {
+fn pid_is_running(pid: i64, _claimed_at: i64) -> bool {
     // The slim container image has no `ps`; `/proc` is always there on Linux.
     pid > 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// Whether `pid` names a running process on this host (any owner).
 #[cfg(all(unix, not(target_os = "linux")))]
-fn pid_is_running(pid: i64) -> bool {
+fn pid_is_running(pid: i64, _claimed_at: i64) -> bool {
     if pid <= 0 {
         return false;
     }
@@ -118,9 +122,25 @@ fn pid_is_running(pid: i64) -> bool {
         .map_or(true, |status| status.success())
 }
 
-#[cfg(not(unix))]
-fn pid_is_running(_pid: i64) -> bool {
-    true
+/// Whether the process that claimed under `pid` at `claimed_at` is still running.
+#[cfg(windows)]
+fn pid_is_running(pid: i64, claimed_at: i64) -> bool {
+    u32::try_from(pid).is_ok_and(|pid| holds_claim(crate::windows::process(pid), claimed_at))
+}
+
+/// How far a process may seem to start after its own claim, because the clock was set back.
+#[cfg(windows)]
+const CLOCK_SLACK_SECS: i64 = 120;
+
+/// Whether `process`, found under the holder's pid, can be the one that took the claim.
+#[cfg(windows)]
+fn holds_claim(process: Process, claimed_at: i64) -> bool {
+    match process {
+        Process::Gone => false,
+        Process::Running { started_at } => started_at <= claimed_at + CLOCK_SLACK_SECS,
+        // Only the age limit can end this claim.
+        Process::Unknown => true,
+    }
 }
 
 /// Try to take the claim on `source_id`. Returns `false` when another live Sync holds it.
@@ -163,7 +183,7 @@ pub(crate) fn try_acquire(conn: &Connection, source_id: i64, env: &ClaimEnv) -> 
     } else {
         let reused_pid = holder_pid == env.pid;
         let expired = now - claimed_at >= MAX_CLAIM_AGE_SECS;
-        reused_pid || expired || !(env.pid_alive)(holder_pid)
+        reused_pid || expired || !(env.pid_alive)(holder_pid, claimed_at)
     };
     if !abandoned {
         return Ok(false);

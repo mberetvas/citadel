@@ -16,7 +16,7 @@ fn env(pid: i64, token: &str, clock: &Arc<AtomicI64>, alive: bool) -> ClaimEnv {
         pid,
         token: token.to_string(),
         now: Arc::new(move || clock.load(Ordering::SeqCst)),
-        pid_alive: Arc::new(move |_| alive),
+        pid_alive: Arc::new(move |_, _| alive),
         on_late_release: Arc::new(|_| {}),
         live: LiveGuards::default(),
     }
@@ -107,12 +107,38 @@ fn same_pid_other_token_is_taken_over() {
 #[test]
 fn real_liveness_check_sees_dead_and_live_pids() {
     let env = ClaimEnv::current();
-    assert!((env.pid_alive)(env.pid), "this process is running");
-    let mut exited = crate::testing::LiveProcess::start();
-    exited.end();
+    let claimed_at = (env.now)();
     assert!(
-        !(env.pid_alive)(exited.pid()),
+        (env.pid_alive)(env.pid, claimed_at),
+        "this process is running"
+    );
+    let mut child = crate::testing::LiveProcess::start();
+    assert!(
+        (env.pid_alive)(child.pid(), claimed_at),
+        "a live child is running"
+    );
+    child.end();
+    assert!(
+        !(env.pid_alive)(child.pid(), claimed_at),
         "exited child is not running"
+    );
+}
+
+/// Windows soon gives an old pid to a new process: it cannot have taken a claim before it started.
+#[cfg(windows)]
+#[test]
+fn a_process_that_started_after_the_claim_does_not_hold_it() {
+    use crate::windows::Process;
+    let started = |started_at| holds_claim(Process::Running { started_at }, T0);
+    assert!(
+        started(T0 - 5) && started(T0 + 120),
+        "two minutes for a corrected clock"
+    );
+    assert!(!started(T0 + 121));
+    assert!(!holds_claim(Process::Gone, T0));
+    assert!(
+        holds_claim(Process::Unknown, T0),
+        "the 6-hour limit ends it"
     );
 }
 

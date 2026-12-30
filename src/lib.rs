@@ -22,6 +22,8 @@ pub(crate) mod testing;
 pub mod ui;
 pub mod update;
 pub mod verify;
+#[cfg(windows)]
+mod windows;
 
 use std::io::IsTerminal;
 
