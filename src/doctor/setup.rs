@@ -413,8 +413,9 @@ pub fn setup_checks(
                     format!("{base} — could not read its version: {})", shown_path(path)),
                 )
                 .with_hint(&format!(
-                    "run {} --version; if it fails, reinstall citadel (citadel update)",
-                    shown_path(path)
+                    "run {} --version; if it fails, reinstall citadel ({})",
+                    shown_path(path),
+                    crate::update::upgrade_hint(current)
                 )),
                 Some(StdioResolution::Citadel {
                     path,
@@ -423,13 +424,17 @@ pub fn setup_checks(
                     != crate::update::check::normalize_version_str(current) =>
                 {
                     Check::warn(
-                    Section::Setup,
-                    "mcp",
-                    format!("{base} — {} is {found}, doctor is {current})", shown_path(path)),
-                )
-                .with_hint(
-                    "update the citadel on PATH (citadel update) so the agent runs the same version",
-                )
+                        Section::Setup,
+                        "mcp",
+                        format!(
+                            "{base} — {} is {found}, doctor is {current})",
+                            shown_path(path)
+                        ),
+                    )
+                    .with_hint(&format!(
+                        "update the citadel on PATH ({}) so the agent runs the same version",
+                        crate::update::upgrade_hint(current)
+                    ))
                 }
                 Some(StdioResolution::NotChecked { .. }) => Check::info(
                     Section::Setup,
@@ -1028,6 +1033,36 @@ mod tests {
         assert_eq!(mcp.status, CheckStatus::Warn);
         assert!(mcp.detail.contains("not answering"));
         assert!(mcp.hint.is_some());
+    }
+
+    #[test]
+    fn hints_name_an_upgrade_that_works_on_this_platform() {
+        let l = loc(AgentKind::Claude, SetupScope::Global, Path::new("/h"));
+        let entry = Ok(Some(McpEntry::Stdio {
+            command: "/usr/bin/citadel".to_string(),
+            args: vec!["mcp".to_string()],
+        }));
+        for version in [None, Some("0.9.0".to_string())] {
+            let stdio = StdioResolution::Citadel {
+                path: PathBuf::from("/usr/bin/citadel"),
+                version,
+            };
+            let rows = setup_checks(&l, &present(), &entry, Some(&stdio), None, "1.0.0");
+            let hint = row(&rows, "mcp").hint.clone().expect("a hint");
+            if cfg!(windows) {
+                assert!(
+                    hint.contains("Close the agents that use Citadel and stop any running citadel"),
+                    "{hint}"
+                );
+                assert!(
+                    hint.contains("cargo install") && hint.contains("--tag v1.0.0"),
+                    "{hint}"
+                );
+                assert!(!hint.contains("citadel update"), "{hint}");
+            } else if cfg!(not(target_env = "musl")) {
+                assert!(hint.contains("(citadel update)"), "{hint}");
+            }
+        }
     }
 
     #[test]

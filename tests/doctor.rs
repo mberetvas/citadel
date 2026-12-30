@@ -158,6 +158,10 @@ const PATIENCE: Duration = Duration::from_secs(90);
 
 /// Run `doctor` until its `processes` row lists a server.
 fn wait_for_processes_row(env: &Env, vars: &[(&str, &OsStr)]) {
+    if citadel::update::is_running_in_container() {
+        eprintln!("skipped: doctor leaves the processes row out in a container");
+        return;
+    }
     let deadline = Instant::now() + PATIENCE;
     loop {
         let rows = checks(&doctor_with(env, &env.project, vars, &["--json"]));

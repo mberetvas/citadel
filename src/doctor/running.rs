@@ -645,7 +645,7 @@ mod tests {
                 .contains("if they share a vault, both run scheduled Syncs")
         );
         let expected = if cfg!(windows) {
-            "stop one of them (taskkill /PID 100 /F, or stop the serve process)"
+            "stop one of them (taskkill /PID 100 /T /F, or stop the serve process)"
         } else {
             "stop one of them (citadel daemon stop, or stop the serve process)"
         };

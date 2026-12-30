@@ -25,12 +25,12 @@ pub fn restart_hint(pid: Option<u32>) -> String {
     }
 }
 
-/// The Windows command that ends the daemon `pid`.
+/// The Windows command that ends the daemon `pid` and, with `/T`, a browser a crawl started.
 pub(crate) fn kill_command(pid: Option<u32>) -> String {
     let pid = pid
         .filter(|&pid| pid != 0)
         .map_or_else(|| "<pid>".to_string(), |pid| pid.to_string());
-    format!("taskkill /PID {pid} /F")
+    format!("taskkill /PID {pid} /T /F")
 }
 
 /// How long a stop waits for the daemon to release its lock.
@@ -319,9 +319,18 @@ impl Supervision {
                 return Ok(Stopped::NotRunning);
             }
             DaemonStatus::Running(0) => {
-                return Err(VaultError::Other(
-                    "daemon lock is held, but daemon.pid does not contain a valid PID".into(),
-                ));
+                let way_out = if cfg!(windows) {
+                    format!(
+                        "; end the daemon with: {} (Task Manager shows the pid of citadel.exe \
+                         on its Details tab)",
+                        kill_command(None)
+                    )
+                } else {
+                    String::new()
+                };
+                return Err(VaultError::Other(format!(
+                    "daemon lock is held, but daemon.pid does not contain a valid PID{way_out}"
+                )));
             }
             DaemonStatus::Running(pid) => pid,
         };
@@ -476,8 +485,8 @@ impl DaemonProcess for OsProcess {
     #[cfg(not(unix))]
     fn terminate(&self, pid: u32) -> Result<()> {
         Err(VaultError::Other(format!(
-            "stopping the daemon (pid {pid}) is not supported on Windows yet; end it with: \
-             taskkill /PID {pid} /F"
+            "stopping the daemon (pid {pid}) is not supported on Windows yet; end it with: {}",
+            kill_command(Some(pid))
         )))
     }
 
@@ -1326,7 +1335,43 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "stopping the daemon (pid 4242) is not supported on Windows yet; end it with: \
-             taskkill /PID 4242 /F"
+             taskkill /PID 4242 /T /F"
+        );
+    }
+
+    #[test]
+    fn kill_command_without_a_known_pid_leaves_it_to_the_user() {
+        for unknown in [None, Some(0)] {
+            assert_eq!(kill_command(unknown), "taskkill /PID <pid> /T /F");
+        }
+        assert_eq!(kill_command(Some(7)), "taskkill /PID 7 /T /F");
+    }
+
+    #[test]
+    fn stop_without_a_readable_pid_says_how_to_end_the_daemon_on_windows_only() {
+        let rig = Rig::new();
+        let pid_path = rig.config.pid_path();
+        let lock_path = if cfg!(windows) {
+            pid_path.with_extension("lock")
+        } else {
+            pid_path
+        };
+        let lock = fs::File::create(lock_path).expect("lock file");
+        lock.try_lock().expect("lock");
+
+        let err = rig
+            .supervision()
+            .stop(&mut |_| Wait::Continue)
+            .expect_err("no pid to stop");
+        let way_out = if cfg!(windows) {
+            "; end the daemon with: taskkill /PID <pid> /T /F (Task Manager shows the pid of \
+             citadel.exe on its Details tab)"
+        } else {
+            ""
+        };
+        assert_eq!(
+            err.to_string(),
+            format!("daemon lock is held, but daemon.pid does not contain a valid PID{way_out}")
         );
     }
 }

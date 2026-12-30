@@ -132,7 +132,7 @@
             <li><strong>A local folder:</strong> give the path of a folder with Markdown files.</li>
           </ul>
           <button type="button" id="btn-first-run-add" class="btn btn-primary">Add Source</button>
-          <p class="first-run-next">Then, in a terminal, run <code>citadel setup</code> to connect Claude Code, Antigravity or Codex, and <code>citadel daemon install</code> to keep Sources up to date in the background.</p>
+          <p class="first-run-next">Then, in a terminal, run <code>citadel setup</code> to connect Claude Code, Antigravity or Codex, and <code>citadel daemon install</code> (on Windows: <code>citadel daemon start --foreground</code> in a terminal that stays open) to keep Sources up to date in the background.</p>
         </div>
 
         <div class="panel" id="sources-panel">
@@ -458,7 +458,7 @@
             <input type="number" id="add-interval-secs" class="input" min="1" step="1" disabled>
           </label>
         </div>
-        <p class="field-hint sync-hint">Automatic Syncs need the background service: <code>citadel daemon install</code> or <code>citadel serve</code>.</p>
+        <p class="field-hint sync-hint">Automatic Syncs need the background service: <code>citadel daemon install</code> (on Windows: <code>citadel daemon start --foreground</code> in a terminal that stays open) or <code>citadel serve</code>.</p>
 
         <details class="advanced" id="add-advanced">
           <summary>Limits and safety</summary>
@@ -557,7 +557,7 @@
             <input type="number" id="edit-interval-secs" class="input" min="1" step="1" disabled>
           </label>
         </div>
-        <p class="field-hint sync-hint">Automatic Syncs need the background service: <code>citadel daemon install</code> or <code>citadel serve</code>.</p>
+        <p class="field-hint sync-hint">Automatic Syncs need the background service: <code>citadel daemon install</code> (on Windows: <code>citadel daemon start --foreground</code> in a terminal that stays open) or <code>citadel serve</code>.</p>
 
         <div class="form-row edit-web-only">
           <label class="form-field" for="edit-max-pages">

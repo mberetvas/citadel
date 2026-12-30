@@ -204,7 +204,7 @@ Sources added with `--render-js` also need Google Chrome or Chromium.
 Not supported on Windows yet:
 
 - `citadel daemon install`: run `citadel daemon start --foreground` in a terminal instead.
-- `citadel daemon stop`: press Ctrl-C in that terminal, or run `taskkill /PID <pid> /F` (`citadel daemon status` prints the pid).
+- `citadel daemon stop`: press Ctrl-C in that terminal, or run `taskkill /PID <pid> /T /F` (`citadel daemon status` prints the pid).
 - `citadel update`: when there is a newer version, it prints the `cargo install` command that upgrades. Close your agents and stop any running `citadel` first.
 
 ## Alternative: Container (Docker)

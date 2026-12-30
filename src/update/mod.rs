@@ -67,6 +67,20 @@ pub(crate) fn upgrade_command(latest: &str) -> String {
     upgrade_command_for(target_triple(), latest)
 }
 
+/// [`upgrade_command`] as a hint: on Windows it says first what cargo needs.
+pub(crate) fn upgrade_hint(latest: &str) -> String {
+    let command = upgrade_command(latest);
+    if cfg!(windows) {
+        format!("{CLOSE_BEFORE_CARGO}, then run: {command}")
+    } else {
+        command
+    }
+}
+
+/// What to do on Windows before `cargo install` can replace the binary.
+const CLOSE_BEFORE_CARGO: &str = "Close the agents that use Citadel and stop any running citadel \
+     first (cargo cannot replace a running program)";
+
 fn upgrade_command_for(triple: Option<&str>, latest: &str) -> String {
     match triple {
         Some(_) => "citadel update".to_string(),
@@ -86,10 +100,9 @@ fn no_download_error(latest: &str) -> VaultError {
         ""
     };
     let next = if cfg!(windows) {
-        ". Close the agents that use Citadel and stop any running citadel first (cargo cannot \
-         replace a running program), then run:"
+        format!(". {CLOSE_BEFORE_CARGO}, then run:")
     } else {
-        "; to upgrade, run:"
+        "; to upgrade, run:".to_string()
     };
     VaultError::Validation(format!(
         "no citadel download exists for {os}/{arch}{musl}{next} {}",

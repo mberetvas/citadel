@@ -102,10 +102,11 @@ impl Exclude {
             .any(|part| matches!(part, "" | "." | ".."))
             || (cfg!(windows) && starts_with_drive(pattern))
         {
-            return Err(invalid(
-                "patterns are relative to PATH, without a drive, a leading `/` or an empty, \
-                 `.` or `..` segment",
-            ));
+            let drive = if cfg!(windows) { "a drive, " } else { "" };
+            return Err(invalid(&format!(
+                "patterns are relative to PATH, without {drive}a leading `/` or an empty, `.` \
+                 or `..` segment"
+            )));
         }
         Ok(Self {
             pattern: Pattern::new(pattern).map_err(|err| invalid(&err.to_string()))?,
@@ -577,6 +578,20 @@ mod tests {
         let file = root.join("x.md");
         let scan = scan(&file, &[]).expect("file");
         assert_eq!(scan.urls[0].file, shown_path(&file, ""));
+    }
+
+    #[test]
+    fn a_bad_exclude_names_a_drive_only_on_windows() {
+        let drive = if cfg!(windows) { "a drive, " } else { "" };
+        let err = Exclude::parse("/docs").err().expect("a leading `/`");
+        assert_eq!(
+            err.to_string(),
+            VaultError::Validation(format!(
+                "invalid exclude pattern '/docs': patterns are relative to PATH, without \
+                 {drive}a leading `/` or an empty, `.` or `..` segment"
+            ))
+            .to_string()
+        );
     }
 
     #[cfg(windows)]
