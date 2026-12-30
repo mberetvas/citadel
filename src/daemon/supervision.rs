@@ -489,12 +489,11 @@ impl DaemonProcess for OsProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
-    use std::io::Write;
+    use crate::daemon::PidLock;
     use std::sync::{Arc, Mutex, MutexGuard};
     use tempfile::{TempDir, tempdir};
 
-    /// A daemon process of the fake: holds the real `daemon.pid` lock under a fake pid.
+    /// A daemon process of the fake: holds the real daemon lock under a fake pid.
     struct FakeDaemon {
         pid: u32,
         binary: u32,
@@ -503,7 +502,7 @@ mod tests {
         finishing_sync: bool,
         /// Got `SIGTERM` while finishing a Sync: it exits once the Sync is done.
         sigterm_pending: bool,
-        _lock: File,
+        _lock: PidLock,
     }
 
     struct FakeService {
@@ -550,26 +549,17 @@ mod tests {
         fn launch(&mut self, by_service: bool) -> u32 {
             let pid = self.next_pid;
             self.next_pid += 1;
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&self.pid_path)
-                .expect("open daemon.pid");
-            if file.try_lock().is_err() {
+            let Ok(lock) = PidLock::acquire_as(&self.pid_path, pid) else {
                 // A real daemon would exit on `AlreadyRunning`.
                 return pid;
-            }
-            file.set_len(0).expect("truncate");
-            writeln!(file, "{pid}").expect("write pid");
+            };
             self.daemon = Some(FakeDaemon {
                 pid,
                 binary: self.binary,
                 by_service,
                 finishing_sync: false,
                 sigterm_pending: false,
-                _lock: file,
+                _lock: lock,
             });
             pid
         }
@@ -578,9 +568,8 @@ mod tests {
         /// at once (`relaunch_delay` zero) it is relaunched here. launchd refuses a replaced
         /// binary.
         fn exit(&mut self) -> bool {
-            if self.daemon.take().is_some() {
-                let _ = fs::remove_file(&self.pid_path);
-            }
+            // Dropping its lock removes daemon.pid.
+            self.daemon = None;
             if !self.relaunches() {
                 return false;
             }
@@ -1099,7 +1088,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(150));
             fs::write(pid_path, format!("{pid}\n")).expect("write pid");
         });
-        let stopped = rig.supervision().stop(&mut |_| Wait::Continue);
+        let mut supervision = rig.supervision();
+        // The writer must land within it, on a busy computer too.
+        supervision.stop_timeout = Duration::from_secs(5);
+        let stopped = supervision.stop(&mut |_| Wait::Continue);
         writer.join().expect("writer");
         assert_eq!(stopped.expect("stop"), Stopped::Stopped(pid));
     }
@@ -1264,7 +1256,7 @@ mod tests {
         // Real processes: launchd (`KeepAlive`) relaunches the job as soon as it exits, so
         // the lock is held again, by another pid, before the first poll.
         let rig = Rig::new();
-        let _lock = super::super::PidLock::acquire(&rig.config.pid_path()).expect("lock");
+        let _lock = PidLock::acquire(&rig.config.pid_path()).expect("lock");
         let mut child = Command::new("sleep")
             .arg("60")
             .spawn()
