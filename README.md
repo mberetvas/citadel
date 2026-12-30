@@ -94,7 +94,7 @@ This builds the `main` branch; add `--tag <tag>` or `--branch <name>` to pin ano
 citadel --version
 
 # Register and start the background scheduler & local folder watcher
-# (launchd on macOS, systemd --user on Linux)
+# (macOS and Linux: launchd on macOS, systemd --user on Linux)
 citadel daemon install
 ```
 
@@ -204,8 +204,8 @@ Sources added with `--render-js` also need Google Chrome or Chromium.
 Not supported on Windows yet:
 
 - `citadel daemon install`: run `citadel daemon start --foreground` in a terminal instead.
-- `citadel daemon stop`: press Ctrl-C in that terminal, or run `taskkill /PID <pid> /F`.
-- `citadel update`: it prints the `cargo install` command that upgrades. Close your agents first.
+- `citadel daemon stop`: press Ctrl-C in that terminal, or run `taskkill /PID <pid> /F` (`citadel daemon status` prints the pid).
+- `citadel update`: when there is a newer version, it prints the `cargo install` command that upgrades. Close your agents and stop any running `citadel` first.
 
 ## Alternative: Container (Docker)
 
@@ -377,7 +377,7 @@ Add `--force` to overwrite an existing `SKILL.md` or symlink.
 | `citadel doctor [--json]` | Read-only health report: versions, what is running, and where the skill and MCP entry are set up. Exits 1 if a check fails. |
 | `citadel skill install [--global [--target T] \| --path DIR] [--force]` | Install the embedded agent router `SKILL.md`. |
 | `citadel setup [--agent A] [--scope S] [--transport T] [--only O] [--force] [-y]` | Wizard that installs the skill and MCP entry for Claude, Antigravity (`agy`), and Codex. |
-| `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux; on Windows it names the `cargo install` command). |
+| `citadel update [--check] [-y]` | Check for or install the latest GitHub Release binary (macOS and Linux; on Windows it names the `cargo install` command when there is a newer version). |
 
 All commands also accept `--data-dir <DIR>` (or `CITADEL_HOME`) to override the vault data directory.
 
@@ -429,7 +429,7 @@ citadel impact . --since 7d --check
 Limits:
 
 - `--since` is one window for the whole run; it does not know when each file was written.
-- `.gitignore` is not read. Below `PATH`, hidden directories (except `.github`), `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__` and symlinks are skipped. So are binary files and files over 1 MiB, with a warning when `PATH` is that file. Add more with `--exclude`, a glob relative to `PATH` (`*` also matches `/`; a leading `./` is ignored and a trailing `/` matches directories only; a pattern with a leading or doubled `/`, or a `.` or `..` part, is an error). On Windows `\` works like `/`, and a pattern that starts with a drive letter is an error. It does not apply to a file given as `PATH`.
+- `.gitignore` is not read. Below `PATH`, hidden directories (except `.github`), `target`, `node_modules`, `vendor`, `dist`, `build`, `__pycache__` and symlinks are skipped. So are binary files and files over 1 MiB, with a warning when `PATH` is that file. Add more with `--exclude`, a glob relative to `PATH` (`*` also matches `/`; a leading `./` is ignored and a trailing `/` matches directories only; a pattern with a leading or doubled `/`, or a `.` or `..` part, is an error). On Windows `\` works like `/`, and a pattern that starts with a drive letter is an error. `--exclude` does not apply to a file given as `PATH`.
 - A file or directory that cannot be read is a warning and does not fail `--check`.
 - Two addresses name one document when their paths are equal once trailing `/`, the index names `index`, `index.html` and `index.htm`, and `.md` are stripped until nothing changes. A URL with a query falls back to the pages without it.
 - A page merged into another one (a query variant or Markdown twin) is judged by the live page. A stored page that a redirect replaced cannot be told from a removed one and is reported `gone`, as is a twin at another address. A query variant or twin that really vanished is judged by the live page.

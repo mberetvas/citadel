@@ -71,8 +71,8 @@ Follow `AtomicTasks -> LLMCode -> Checks -> HumanAudit` for every change:
 - Resolve every symlink of a local Source with `target_inside_root` in `src/ingest/local.rs` and read through the path it returns; report one that leaves the root as `PageIngestOutcome::Escaped`, so pages stored through it are deleted.
 - Open every transaction that reads before it writes with `TransactionBehavior::Immediate` (as `write` in `src/sources/sync.rs` does): SQLite refuses to upgrade a deferred one while another Sync writes, at once and without `busy_timeout`, so parallel Syncs failed with "database is locked".
 - Assert on returned values (a `warnings` list) rather than on captured `tracing` output; where only a log line exists, warm its callsite up first, as `Folders::new()` does in the `src/ingest/local.rs` tests. `tracing` caches callsite interest process-wide, so a per-thread subscriber alone can capture nothing.
-- Write tests for every system with `testing::LiveProcess` and `testing::link_dir`; keep `cfg(unix)` only for modes, links to files, launchd and systemd.
-- Put Windows calls in `src/windows.rs`, the only place for `unsafe` outside `tests/shutdown.rs`.
+- Write tests for every system with `testing::LiveProcess` and `testing::link_dir`; keep `cfg(unix)` only for modes, links to files, sockets, FIFOs, devices, launchd and systemd.
+- Put the Windows calls std has no function for (the `unsafe` ones) in `src/windows.rs`, the only place for `unsafe` outside `tests/shutdown.rs`.
 - Look up programs through `programs::candidates`, which knows the `PATHEXT` extensions of Windows.
 - Compare folder Origins through `comparable_folder` in `src/sources/origin.rs`: an older version stored them as `\\?\C:\…`.
 - Prove speed with `assert_time_ratio`, not with a number of seconds.
