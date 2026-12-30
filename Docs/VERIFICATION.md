@@ -71,7 +71,7 @@ curl -sf -X POST http://127.0.0.1:4317/mcp \
 
 ## 3. Portable UI Visual Feedback Loop (`src/ui/**`)
 
-Uses standard **Google Chrome or Chromium in headless mode** (user-space, zero admin rights, works identically on macOS and Linux for any contributor).
+Uses standard **Google Chrome or Chromium in headless mode** (user-space, zero admin rights, works on macOS, Linux and Windows (Git Bash) for any contributor).
 
 The Markdown renderer (`src/ui/assets/markdown.js`) has its own tests, which need only Node; CI runs them in the `lint` job:
 ```bash
@@ -82,7 +82,7 @@ A debug build reads the assets from `src/ui/assets/` at run time: after an edit,
 
 ### Step 1 — Resolve Chrome/Chromium Binary
 ```bash
-CHROME="${CHROME_BIN:-$(command -v google-chrome || command -v chromium || command -v chromium-browser || echo '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')}"
+CHROME="${CHROME_BIN:-$(command -v google-chrome || command -v chromium || command -v chromium-browser || ls '/c/Program Files/Google/Chrome/Application/chrome.exe' 2>/dev/null || echo '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')}"
 test -x "$CHROME" && echo "Chrome ready: $CHROME" || echo "CHROME_MISSING"
 ```
 
