@@ -610,6 +610,7 @@ mod tests {
     use crate::db::open_rw_db;
     use crate::error::VaultError;
     use crate::sources::{AddSourceParams, MutationPolicy, SourceLifecycle};
+    use crate::testing::assert_time_ratio;
     use tempfile::{TempDir, tempdir};
 
     fn vault(pages: &[(&str, &str, &str, &str)]) -> (TempDir, VaultConfig) {
@@ -2342,7 +2343,6 @@ mod tests {
 
     #[test]
     fn hostile_html_takes_linear_time_and_never_panics() {
-        let started = std::time::Instant::now();
         for unit in [
             "<div>",
             "<code>",
@@ -2354,13 +2354,17 @@ mod tests {
             "```\n\n<Tab>\n",
             "    ~~~\n\n",
         ] {
-            let text = format!("<div>\n{}", unit.repeat(100_000));
-            let readings = Readings::of(&text);
-            let _ = (readings.tagged.len(), readings.written.len());
-            extract_quotes(&text);
+            let read = |times: usize| {
+                let text = format!("<div>\n{}", unit.repeat(times));
+                move || {
+                    let readings = Readings::of(&text);
+                    let _ = (readings.tagged.len(), readings.written.len());
+                    extract_quotes(&text);
+                }
+            };
+            // Four times the input: linear work takes 4 times as long, quadratic work 16.
+            assert_time_ratio(&format!("{unit:?}"), 8, read(6_250), read(25_000));
         }
-        // Linear work takes seconds even unoptimized; quadratic work takes many minutes.
-        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
 
         const TOKENS: [&str; 24] = [
             "<b>",

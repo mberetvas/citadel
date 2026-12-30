@@ -832,6 +832,7 @@ fn window(text: &str, range: Range<usize>) -> String {
 mod tests {
     use super::*;
     use crate::ingest::stored_diff::{DIFF_TRUNCATION_SUFFIX, MAX_DIFF_BYTES, unified_diff};
+    use crate::testing::assert_time_ratio;
 
     fn analyze(old: &str, new: &str) -> Analysis {
         super::analyze(&unified_diff(old, new), new)
@@ -1602,17 +1603,21 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_stored_block_is_matched_quickly() {
-        let side = |tag: &str| (0..5000).map(|i| format!("{tag}{i}\n")).collect::<String>();
-        let diff = format!(
-            "@@ -1,5000 +1,5000 @@\n{}{}",
-            side("-o").replace("\no", "\n-o"),
-            side("+n").replace("\nn", "\n+n")
+    fn matching_a_stored_block_again_costs_what_its_diff_did() {
+        let side = |tag: &str| (0..1250).map(|i| format!("{tag}{i}\n")).collect::<String>();
+        let (old, new) = (side("o"), side("n"));
+        let (old, new) = (old.trim_end(), new.trim_end());
+        let diff = unified_diff(old, new);
+        // Every line differs, so both are quadratic: `settle` may cost what the diff did.
+        assert_time_ratio(
+            "read of a stored diff",
+            3,
+            || drop(unified_diff(old, new)),
+            || {
+                let out = read(&diff, new);
+                assert_eq!((out.lines_added, out.lines_removed), (1250, 1250));
+            },
         );
-        let started = std::time::Instant::now();
-        let out = read(&diff, side("n").trim_end());
-        assert_eq!((out.lines_added, out.lines_removed), (5000, 5000));
-        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
     }
 
     #[test]
@@ -1972,17 +1977,19 @@ mod tests {
 
     #[test]
     fn nested_names_cost_no_more_than_their_text() {
-        let started = std::time::Instant::now();
+        // Four times the text: linear work takes 4 times as long, quadratic work 16.
         // Each one found at its first chance.
-        let found: BTreeSet<String> = (1..=2000).map(|n| format!("a{}", "/a".repeat(n))).collect();
-        assert_eq!(unnamed(found, &"a/".repeat(4_000_000)), BTreeSet::new());
+        let found: BTreeSet<String> = (1..=500).map(|n| format!("a{}", "/a".repeat(n))).collect();
+        let text = |quarters: usize| "a/".repeat(quarters * 200_000);
+        let (short, long) = (text(1), text(4));
+        let check = |text: &str| assert_eq!(unnamed(found.clone(), text), BTreeSet::new());
+        assert_time_ratio("names found at once", 8, || check(&short), || check(&long));
         // None ever found: each starts inside a word, wherever it ends.
-        let lost: BTreeSet<String> = (1..=2000)
-            .map(|n| format!("a{}", "/aa".repeat(n)))
-            .collect();
-        assert_eq!(unnamed(lost, &"aa/".repeat(400_000)).len(), 2000);
-        let took = started.elapsed();
-        assert!(took.as_secs() < 30, "{took:?}");
+        let lost: BTreeSet<String> = (1..=500).map(|n| format!("a{}", "/aa".repeat(n))).collect();
+        let text = |quarters: usize| "aa/".repeat(quarters * 100_000);
+        let (short, long) = (text(1), text(4));
+        let check = |text: &str| assert_eq!(unnamed(lost.clone(), text).len(), 500);
+        assert_time_ratio("names never found", 8, || check(&short), || check(&long));
     }
 
     #[test]
