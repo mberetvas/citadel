@@ -184,3 +184,28 @@ fn doctor_never_reaches_for_a_command_on_another_computer() {
         );
     }
 }
+
+#[test]
+fn a_global_install_goes_to_userprofile() {
+    let profile = tempdir().expect("profile");
+    let elsewhere = tempdir().expect("elsewhere");
+    let data = tempdir().expect("data");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_citadel"))
+        .args(["skill", "install", "--global", "--target", "claude"])
+        .env("USERPROFILE", profile.path())
+        .env("HOME", elsewhere.path())
+        // A scratch profile has no `AppData`, so Citadel would find no data folder.
+        .env("CITADEL_HOME", data.path())
+        .env("CITADEL_NO_UPDATE_CHECK", "1")
+        .output()
+        .expect("run citadel skill install");
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        profile
+            .path()
+            .join(".agents/skills/citadel/SKILL.md")
+            .is_file()
+    );
+    let stray: Vec<_> = std::fs::read_dir(elsewhere.path()).expect("read").collect();
+    assert!(stray.is_empty(), "written below HOME: {stray:?}");
+}

@@ -108,6 +108,19 @@ impl VaultConfig {
     }
 }
 
+/// The user's home folder. On Windows it is `USERPROFILE`, as std reads it.
+#[cfg(windows)]
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    std::env::home_dir()
+}
+
+/// The user's home folder. Not std's answer: for an empty `HOME` that is `""`, not
+/// the account's home.
+#[cfg(not(windows))]
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+}
+
 /// Parse a boolean environment flag: `1` or `true` (any case) enables it.
 pub(crate) fn parse_flag(raw: Option<&str>) -> bool {
     raw.map(str::trim)

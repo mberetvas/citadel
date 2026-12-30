@@ -972,7 +972,7 @@ fn dispatch_command<W: Write>(
         Commands::Doctor { json } => {
             let opts = crate::doctor::DoctorOpts {
                 cwd: std::env::current_dir()?,
-                home: directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()),
+                home: crate::config::home_dir(),
                 current_exe: std::env::current_exe()?,
                 releases_api_url: crate::update::check::DEFAULT_RELEASES_API_URL.to_string(),
                 serve_url: crate::setup::DEFAULT_HTTP_MCP_URL.to_string(),
@@ -1091,7 +1091,7 @@ fn dispatch_command<W: Write>(
         },
         Commands::Setup(args) => {
             let cwd = std::env::current_dir()?;
-            let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+            let home = crate::config::home_dir();
             let mode = setup_mode(
                 &args,
                 std::io::stdin().is_terminal(),

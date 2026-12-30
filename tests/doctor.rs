@@ -9,7 +9,6 @@ use std::process::{Command, Output};
 use tempfile::{TempDir, tempdir};
 
 struct Env {
-    #[cfg_attr(not(unix), allow(dead_code))]
     tmp: TempDir,
     home: PathBuf,
     data: PathBuf,
@@ -40,6 +39,8 @@ fn doctor_with(env: &Env, cwd: &Path, vars: &[(&str, &OsStr)], args: &[&str]) ->
     cmd.arg("doctor")
         .args(args)
         .env("HOME", &env.home)
+        // Where Windows keeps the home folder.
+        .env("USERPROFILE", &env.home)
         .env("CITADEL_HOME", &env.data)
         .env("CITADEL_NO_UPDATE_CHECK", "1")
         .env_remove("CITADEL_CONTAINER")
@@ -140,6 +141,30 @@ fn doctor_in_container_skips_daemon_service_and_processes() {
         rows.iter()
             .any(|r| str_of(r, "detail") == "running in a container: serve is the daemon"),
         "container note missing: {rows:?}"
+    );
+}
+
+// Git Bash sets `HOME` and PowerShell does not: both must mean the same home folder.
+#[cfg(windows)]
+#[test]
+fn the_home_folder_is_userprofile_whatever_home_says() {
+    let env = env();
+    // `doctor` names a folder only where something is set up.
+    let skill = env.home.join(".agents/skills/citadel");
+    std::fs::create_dir_all(&skill).expect("skill dir");
+    std::fs::write(skill.join("SKILL.md"), "old").expect("write skill");
+    let elsewhere = env.tmp.path().join("elsewhere");
+    let out = doctor_with(
+        &env,
+        &env.project,
+        &[("HOME", elsewhere.as_os_str())],
+        &["--json"],
+    );
+    let rows = checks(&out);
+    let home = env.home.display().to_string();
+    assert!(
+        rows.iter().any(|r| str_of(r, "detail").contains(&home)),
+        "no row names {home}: {rows:?}"
     );
 }
 

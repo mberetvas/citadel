@@ -36,7 +36,7 @@ pub fn install_skill(
     force: bool,
 ) -> Result<InstallReport> {
     let cwd = std::env::current_dir()?;
-    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    let home = crate::config::home_dir();
     install_skill_with_dirs(&cwd, home.as_deref(), path, global, target, force)
 }
 
